@@ -4,7 +4,7 @@ A full-stack network & host monitoring dashboard. A Python collector periodicall
 your targets (ICMP ping, HTTP endpoints, local CPU/memory), stores time-series samples,
 raises threshold alerts, and a Next.js dashboard visualizes everything live.
 
-Built as a learning project that bridges **IT infrastructure** (networking, servers) with
+A project that bridges **IT infrastructure** (networking, servers) with
 **software engineering** (APIs, databases, async Python, modern frontend, Docker, CI).
 
 ![stack](https://img.shields.io/badge/Python-FastAPI-009688) ![stack](https://img.shields.io/badge/frontend-Next.js%2015-black) ![stack](https://img.shields.io/badge/db-SQLite-003B57) ![stack](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF)
@@ -420,19 +420,6 @@ an isolated, well-documented upgrade — great resume talking points:
 4. **Auth + multi-user.** Add API keys / OAuth and per-user target sets.
 5. **Deploy.** Backend on a small VPS (Docker), frontend on Vercel — a live demo link on your resume.
 
-## What I learned
-
-- Designing a **layered backend** (collector → storage → alerting → API) with clean separation.
-- **Async Python**: keeping an event loop responsive while running blocking I/O in threads.
-- **Time-series data modeling**, indexing, and retention/pruning.
-- A **threshold alert state machine** with hysteresis (consecutive samples) to avoid flapping.
-- **Alert delivery** across multiple channels with non-blocking dispatch, per-channel failure isolation, recovery notices, and **write-only secrets** (redacted in API responses).
-- **Time-series downsampling**: hourly uptime rollups + retention so long-term SLA math survives raw-sample pruning.
-- **Runtime configuration**: making the database the source of truth (file/env as seed/defaults) so targets and settings change live without a restart.
-- Building a **typed, polling React dashboard** with Recharts.
-- **CIDR subnet math** and a semaphore-bounded, cancelable **async ping sweep** with polled progress.
-- **Interactive SVG editing**: pan/zoom coordinate transforms, pointer capture, force-directed layout, and exporting the live canvas to SVG/PNG/JSON.
-- **Containerization** (multi-stage Docker builds) and **CI** (tests + typecheck + build).
 
 ## License
 
