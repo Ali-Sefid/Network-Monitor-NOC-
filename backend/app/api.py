@@ -1,0 +1,236 @@
+"""REST API consumed by the Next.js dashboard.
+
+Targets and settings are stored in the database and editable at runtime, so the
+monitor can be reconfigured for any company from the UI without a restart.
+"""
+import json
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from . import database as db
+from . import discovery
+from . import notifications
+from . import runtime
+from . import topology
+from .targets import validate_target
+
+router = APIRouter(prefix="/api")
+
+
+def _decode_extra(sample: dict) -> dict:
+    """Turn the stored `extra` JSON string (SNMP data) back into an object."""
+    raw = sample.get("extra")
+    if isinstance(raw, str):
+        try:
+            sample["extra"] = json.loads(raw)
+        except json.JSONDecodeError:
+            sample["extra"] = None
+    return sample
+
+
+@router.get("/health")
+def health():
+    return {"status": "ok", "interval_seconds": runtime.get_runtime()["interval_seconds"]}
+
+
+# --- Targets (read) ---
+
+@router.get("/targets")
+def list_targets():
+    latest = {s["target"]: _decode_extra(s) for s in db.latest_samples()}
+    out = []
+    for t in db.list_targets():
+        sample = latest.get(t["name"], {})
+        out.append({**t, "latest": sample or None})
+    return out
+
+
+@router.get("/targets/{name}/history")
+def target_history(name: str, minutes: int = 60):
+    if db.get_target(name) is None:
+        raise HTTPException(status_code=404, detail="Unknown target")
+    minutes = max(1, min(minutes, 24 * 60))
+    samples = [_decode_extra(s) for s in db.history(name, minutes)]
+    return {"target": name, "minutes": minutes, "samples": samples}
+
+
+# --- Targets (write) ---
+
+@router.post("/targets", status_code=201)
+def create_target(payload: dict):
+    try:
+        target = validate_target(payload)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if db.get_target(target["name"]) is not None:
+        raise HTTPException(status_code=409, detail=f"Target '{target['name']}' already exists.")
+    db.upsert_target(target)
+    return target
+
+
+@router.put("/targets/{name}")
+def update_target(name: str, payload: dict):
+    if db.get_target(name) is None:
+        raise HTTPException(status_code=404, detail="Unknown target")
+    body = {**payload, "name": payload.get("name", name)}
+    try:
+        target = validate_target(body)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if target["name"] != name and db.get_target(target["name"]) is not None:
+        raise HTTPException(status_code=409, detail=f"Target '{target['name']}' already exists.")
+    if target["name"] != name:
+        db.delete_target(name)  # rename: drop old row (and its history)
+    db.upsert_target(target)
+    return target
+
+
+@router.delete("/targets/{name}", status_code=204)
+def delete_target(name: str):
+    if db.get_target(name) is None:
+        raise HTTPException(status_code=404, detail="Unknown target")
+    db.delete_target(name)
+    return None
+
+
+# --- Runtime settings ---
+
+class SettingsPayload(BaseModel):
+    interval_seconds: int | None = None
+    latency_threshold_ms: float | None = None
+    down_after_samples: int | None = None
+    sla_target_pct: float | None = None
+
+
+@router.get("/settings")
+def get_settings():
+    return runtime.get_runtime()
+
+
+@router.put("/settings")
+def update_settings(payload: SettingsPayload):
+    values = payload.model_dump(exclude_none=True)
+    if "interval_seconds" in values and values["interval_seconds"] < 1:
+        raise HTTPException(status_code=422, detail="interval_seconds must be >= 1")
+    if "down_after_samples" in values and values["down_after_samples"] < 1:
+        raise HTTPException(status_code=422, detail="down_after_samples must be >= 1")
+    if "latency_threshold_ms" in values and values["latency_threshold_ms"] <= 0:
+        raise HTTPException(status_code=422, detail="latency_threshold_ms must be > 0")
+    if "sla_target_pct" in values and not (0 < values["sla_target_pct"] <= 100):
+        raise HTTPException(status_code=422, detail="sla_target_pct must be between 0 and 100")
+    db.set_settings_overrides(values)
+    return runtime.get_runtime()
+
+
+# --- Alerts ---
+
+@router.get("/alerts")
+def list_alerts():
+    return {"active": db.active_alerts(), "recent": db.recent_alerts()}
+
+
+# --- Uptime / SLA reporting ---
+
+@router.get("/uptime")
+def uptime(hours: int = 24):
+    hours = max(1, min(hours, 24 * 30))
+    return db.uptime_report(hours, runtime.get_runtime()["sla_target_pct"])
+
+
+# --- Notification channels ("alerting that reaches you") ---
+
+@router.get("/notifications")
+def get_notifications():
+    return {"config": notifications.get_config(redact=True), "log": db.notification_log(60)}
+
+
+@router.put("/notifications")
+def update_notifications(payload: dict):
+    try:
+        config = notifications.save_config(payload)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"config": config, "log": db.notification_log(60)}
+
+
+class TestPayload(BaseModel):
+    channel: str
+
+
+@router.post("/notifications/test")
+def test_notification(payload: TestPayload):
+    try:
+        return notifications.send_test(payload.channel)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+# --- Subnet discovery (ping sweep) ---
+
+class DiscoverPayload(BaseModel):
+    cidr: str
+    concurrency: int | None = None
+    timeout: int | None = None
+
+
+@router.post("/discovery")
+async def start_discovery(payload: DiscoverPayload):
+    try:
+        return await discovery.start_scan(
+            payload.cidr,
+            payload.concurrency or discovery.DEFAULT_CONCURRENCY,
+            payload.timeout or discovery.DEFAULT_TIMEOUT,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.get("/discovery")
+def get_discovery():
+    return discovery.status()
+
+
+@router.post("/discovery/cancel")
+def cancel_discovery():
+    return discovery.cancel()
+
+
+@router.delete("/discovery/hosts", status_code=204)
+def clear_discovered():
+    discovery.clear_hosts()
+    return None
+
+
+@router.delete("/discovery/hosts/{ip}", status_code=204)
+def delete_discovered(ip: str):
+    discovery.delete_host(ip)
+    return None
+
+
+# --- Topology / rack map ---
+
+@router.get("/topology")
+def get_topology():
+    return topology.get_graph()
+
+
+@router.put("/topology")
+def put_topology(payload: dict):
+    try:
+        return topology.save_graph(payload)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/topology/auto")
+def auto_topology(payload: dict | None = None):
+    include = bool((payload or {}).get("include_discovered"))
+    return topology.auto_graph(include)
+
+
+@router.delete("/topology")
+def delete_topology():
+    return topology.clear_graph()

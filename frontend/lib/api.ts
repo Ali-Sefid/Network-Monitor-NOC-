@@ -1,0 +1,250 @@
+export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+
+export type TargetType = "ping" | "http" | "host" | "snmp" | "service";
+
+export interface SnmpInterface {
+  index: number;
+  name: string;
+  oper_status: "up" | "down";
+  in_octets: number;
+  out_octets: number;
+}
+
+export interface SnmpExtra {
+  sys_name: string | null;
+  sys_descr: string | null;
+  uptime_seconds: number | null;
+  interfaces: SnmpInterface[];
+}
+
+export interface ServiceExtra {
+  port: number;
+}
+
+export interface Sample {
+  ts: number;
+  up: number;
+  latency_ms: number | null;
+  status_code: number | null;
+  cpu: number | null;
+  mem: number | null;
+  extra?: SnmpExtra | ServiceExtra | null;
+}
+
+export interface Target {
+  name: string;
+  type: TargetType;
+  address: string;
+  transport?: "mock" | "pysnmp";
+  community?: string;
+  port?: number;
+  latest: Sample | null;
+}
+
+export interface TargetInput {
+  name: string;
+  type: TargetType;
+  address: string;
+  transport?: "mock" | "pysnmp";
+  community?: string;
+  port?: number;
+}
+
+export interface RuntimeSettings {
+  interval_seconds: number;
+  latency_threshold_ms: number;
+  down_after_samples: number;
+  sla_target_pct: number;
+}
+
+export interface Alert {
+  id: number;
+  target: string;
+  ts: number;
+  kind: string;
+  message: string;
+  active: number;
+}
+
+async function get<T>(path: string): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API ${path} -> ${res.status}`);
+  return res.json() as Promise<T>;
+}
+
+async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    method,
+    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) {
+    let detail = `API ${path} -> ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data?.detail) detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
+    } catch { /* keep default */ }
+    throw new Error(detail);
+  }
+  if (res.status === 204) return undefined as T;
+  return res.json() as Promise<T>;
+}
+
+export const fetchTargets = () => get<Target[]>("/api/targets");
+export const fetchAlerts = () => get<{ active: Alert[]; recent: Alert[] }>("/api/alerts");
+export const fetchHistory = (name: string, minutes = 60) =>
+  get<{ target: string; minutes: number; samples: Sample[] }>(
+    `/api/targets/${encodeURIComponent(name)}/history?minutes=${minutes}`,
+  );
+
+export const createTarget = (t: TargetInput) => send<Target>("POST", "/api/targets", t);
+export const updateTarget = (name: string, t: TargetInput) =>
+  send<Target>("PUT", `/api/targets/${encodeURIComponent(name)}`, t);
+export const deleteTarget = (name: string) => send<void>("DELETE", `/api/targets/${encodeURIComponent(name)}`);
+
+export const fetchSettings = () => get<RuntimeSettings>("/api/settings");
+export const updateSettings = (s: Partial<RuntimeSettings>) => send<RuntimeSettings>("PUT", "/api/settings", s);
+
+export interface UptimeHour {
+  t: number;
+  pct: number | null;
+  samples: number;
+}
+
+export interface TargetUptime {
+  name: string;
+  type: TargetType;
+  samples: number;
+  uptime_pct: number | null;
+  downtime_seconds: number;
+  outages: number;
+  longest_outage_seconds: number;
+  sla_met: boolean;
+  hours: UptimeHour[];
+}
+
+export interface UptimeReport {
+  hours: number;
+  sla_target_pct: number;
+  generated_at: number;
+  targets: TargetUptime[];
+  fleet: {
+    uptime_pct: number | null;
+    downtime_seconds: number;
+    samples: number;
+    meeting_sla: number;
+    total: number;
+  };
+}
+
+export const fetchUptime = (hours = 24) => get<UptimeReport>(`/api/uptime?hours=${hours}`);
+
+export type ChannelId = "telegram" | "slack" | "ntfy" | "email" | "webhook";
+
+export interface TelegramConfig { enabled: boolean; bot_token: string; chat_id: string; bot_token_set?: boolean }
+export interface SlackConfig { enabled: boolean; webhook_url: string; webhook_url_set?: boolean }
+export interface NtfyConfig { enabled: boolean; server: string; topic: string; priority: string }
+export interface EmailConfig {
+  enabled: boolean; host: string; port: number; username: string; password: string;
+  use_tls: boolean; to: string; password_set?: boolean;
+}
+export interface WebhookConfig { enabled: boolean; url: string; url_set?: boolean }
+
+export interface NotificationConfig {
+  enabled: boolean;
+  notify_on_recovery: boolean;
+  telegram: TelegramConfig;
+  slack: SlackConfig;
+  ntfy: NtfyConfig;
+  email: EmailConfig;
+  webhook: WebhookConfig;
+}
+
+export interface NotificationLogEntry {
+  id: number; ts: number; channel: string; target: string; kind: string;
+  message: string; ok: number; detail: string;
+}
+
+export interface NotificationsResponse { config: NotificationConfig; log: NotificationLogEntry[] }
+export interface TestResult { channel: string; ok: boolean; detail: string }
+
+export const fetchNotifications = () => get<NotificationsResponse>("/api/notifications");
+export const updateNotifications = (cfg: Partial<NotificationConfig>) =>
+  send<NotificationsResponse>("PUT", "/api/notifications", cfg);
+export const testNotification = (channel: ChannelId) =>
+  send<TestResult>("POST", "/api/notifications/test", { channel });
+
+// --- Subnet discovery ---
+
+export interface DiscoveredHost {
+  ip: string;
+  hostname: string | null;
+  latency_ms: number | null;
+  scan_id: number;
+  first_seen: number;
+  last_seen: number;
+  monitored?: boolean;
+}
+
+export type ScanStatus = "running" | "done" | "cancelled" | "error";
+
+export interface ScanState {
+  id: number;
+  cidr: string;
+  status: ScanStatus;
+  total: number;
+  scanned: number;
+  found: number;
+  started_at: number;
+  finished_at: number | null;
+  error: string | null;
+  concurrency?: number;
+  timeout?: number;
+}
+
+export interface DiscoveryResponse { scan: ScanState | null; hosts: DiscoveredHost[] }
+
+export const fetchDiscovery = () => get<DiscoveryResponse>("/api/discovery");
+export const startDiscovery = (cidr: string, concurrency?: number, timeout?: number) =>
+  send<ScanState>("POST", "/api/discovery", { cidr, concurrency, timeout });
+export const cancelDiscovery = () => send<ScanState | null>("POST", "/api/discovery/cancel");
+export const clearDiscovered = () => send<void>("DELETE", "/api/discovery/hosts");
+export const deleteDiscovered = (ip: string) =>
+  send<void>("DELETE", `/api/discovery/hosts/${encodeURIComponent(ip)}`);
+
+// --- Topology / rack map ---
+
+export type TopoNodeType =
+  | "router" | "switch" | "firewall" | "server" | "cloud" | "ap" | "host" | "service" | "generic";
+export type TopoLinkKind = "ethernet" | "fiber" | "wireless" | "logical";
+export type TopoStatus = "up" | "down" | "unknown";
+
+export interface TopoNode {
+  id: string;
+  label: string;
+  type: TopoNodeType;
+  target?: string | null;
+  address?: string;
+  x: number;
+  y: number;
+  meta?: Record<string, unknown>;
+  status?: TopoStatus;
+  latency_ms?: number | null;
+}
+
+export interface TopoLink {
+  id: string;
+  source: string;
+  target: string;
+  label?: string;
+  kind: TopoLinkKind;
+  speed?: string;
+}
+
+export interface TopoGraph { nodes: TopoNode[]; links: TopoLink[] }
+
+export const fetchTopology = () => get<TopoGraph>("/api/topology");
+export const saveTopology = (g: TopoGraph) => send<TopoGraph>("PUT", "/api/topology", g);
+export const autoTopology = (includeDiscovered = false) =>
+  send<TopoGraph>("POST", "/api/topology/auto", { include_discovered: includeDiscovered });
+export const clearTopology = () => send<TopoGraph>("DELETE", "/api/topology");

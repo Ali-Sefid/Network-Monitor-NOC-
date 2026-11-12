@@ -1,0 +1,362 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useState } from "react";
+import Icon from "@/components/Icon";
+import type { Notify } from "@/components/Toast";
+import {
+  cancelDiscovery, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery, startDiscovery,
+  type DiscoveredHost, type ScanState,
+} from "@/lib/api";
+
+const PRESETS = ["192.168.1.0/24", "192.168.0.0/24", "10.0.0.0/24", "172.16.0.0/24"];
+const CONCURRENCY = [8, 16, 24, 48, 64];
+const TIMEOUTS = [1, 2, 3];
+type SortKey = "ip" | "latency" | "hostname";
+
+function ipToNum(ip: string): number {
+  return ip.split(".").reduce((n, o) => n * 256 + (Number(o) || 0), 0);
+}
+function fmtTime(ts: number): string {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+function fmtElapsed(scan: ScanState): string {
+  const end = scan.finished_at ?? Date.now() / 1000;
+  const s = Math.max(0, end - scan.started_at);
+  return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s`;
+}
+function statusLabel(s: ScanState["status"]): string {
+  if (s === "running") return "Scanning";
+  if (s === "done") return "Complete";
+  if (s === "cancelled") return "Cancelled";
+  return "Error";
+}
+
+function exportCsv(hosts: DiscoveredHost[]) {
+  const header = ["ip", "hostname", "latency_ms", "monitored", "first_seen", "last_seen"];
+  const lines = [header.join(",")];
+  for (const h of hosts) {
+    const row = [h.ip, h.hostname || "", h.latency_ms?.toFixed(2) ?? "", String(!!h.monitored),
+      new Date(h.first_seen * 1000).toISOString(), new Date(h.last_seen * 1000).toISOString()];
+    lines.push(row.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","));
+  }
+  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `discovery-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export default function Discovery({
+  open, onClose, notify, onChanged,
+}: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void }) {
+  const [cidr, setCidr] = useState("192.168.1.0/24");
+  const [concurrency, setConcurrency] = useState(24);
+  const [timeout, setTimeoutS] = useState(1);
+  const [scan, setScan] = useState<ScanState | null>(null);
+  const [hosts, setHosts] = useState<DiscoveredHost[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState("");
+  const [hideMonitored, setHideMonitored] = useState(false);
+  const [sortBy, setSortBy] = useState<SortKey>("ip");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirmClear, setConfirmClear] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const d = await fetchDiscovery();
+      setScan(d.scan);
+      setHosts(d.hosts);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Cannot reach the discovery API");
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    load();
+    const id = setInterval(load, 1000);
+    return () => clearInterval(id);
+  }, [open, load]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (open) { setError(null); setConfirmClear(false); setSelected(new Set()); }
+  }, [open]);
+
+  const running = scan?.status === "running";
+
+  const start = async () => {
+    setBusy(true); setError(null);
+    try {
+      const s = await startDiscovery(cidr, concurrency, timeout);
+      setScan(s);
+      notify(`Sweeping ${s.cidr} · ${s.total} addresses`, "info");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start the sweep");
+    } finally { setBusy(false); }
+  };
+
+  const cancel = async () => {
+    try { await cancelDiscovery(); await load(); notify("Sweep cancelled", "info"); }
+    catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
+  };
+
+  const promote = async (h: DiscoveredHost, silent = false): Promise<boolean> => {
+    const name = (h.hostname || h.ip).trim();
+    try {
+      await createTarget({ name, type: "ping", address: h.ip });
+      if (!silent) notify(`Now monitoring “${name}”`);
+      return true;
+    } catch (e) {
+      if (!silent) notify(e instanceof Error ? e.message : `Could not add ${h.ip}`, "error");
+      return false;
+    }
+  };
+
+  const addOne = async (h: DiscoveredHost) => {
+    setBusy(true);
+    if (await promote(h)) { onChanged(); await load(); }
+    setBusy(false);
+  };
+
+  const addMany = async (list: DiscoveredHost[]) => {
+    if (!list.length) return;
+    setBusy(true);
+    let added = 0;
+    for (const h of list) if (await promote(h, true)) added++;
+    onChanged(); await load(); setSelected(new Set()); setBusy(false);
+    const msg = added ? `Added ${added} target${added === 1 ? "" : "s"} to monitoring` : "Nothing new to add";
+    notify(msg, added ? "success" : "info");
+  };
+
+  const removeHost = async (ip: string) => {
+    try {
+      await deleteDiscovered(ip);
+      setSelected((s) => { const n = new Set(s); n.delete(ip); return n; });
+      await load();
+    } catch (e) { setError(e instanceof Error ? e.message : "Delete failed"); }
+  };
+
+  const clearAll = async () => {
+    setBusy(true);
+    try {
+      await clearDiscovered(); setConfirmClear(false); setSelected(new Set()); await load();
+      notify("Cleared discovery results", "info");
+    } catch (e) { setError(e instanceof Error ? e.message : "Clear failed"); }
+    finally { setBusy(false); }
+  };
+
+  const visible = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const list = hosts.filter((h) => {
+      if (hideMonitored && h.monitored) return false;
+      if (q && !`${h.ip} ${h.hostname || ""}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    list.sort((a, b) => {
+      if (sortBy === "latency") return (a.latency_ms ?? 1e9) - (b.latency_ms ?? 1e9) || ipToNum(a.ip) - ipToNum(b.ip);
+      if (sortBy === "hostname") return (a.hostname || a.ip).localeCompare(b.hostname || b.ip);
+      return ipToNum(a.ip) - ipToNum(b.ip);
+    });
+    return list;
+  }, [hosts, query, hideMonitored, sortBy]);
+
+  const newVisible = visible.filter((h) => !h.monitored);
+  const newHosts = hosts.filter((h) => !h.monitored);
+  const selectedHosts = hosts.filter((h) => selected.has(h.ip) && !h.monitored);
+  const allSelected = newVisible.length > 0 && newVisible.every((h) => selected.has(h.ip));
+  const pct = scan && scan.total ? Math.round((scan.scanned / scan.total) * 100) : 0;
+
+  const toggle = (ip: string) => setSelected((s) => {
+    const n = new Set(s);
+    if (n.has(ip)) n.delete(ip); else n.add(ip);
+    return n;
+  });
+  const toggleAll = () => setSelected(allSelected ? new Set() : new Set(newVisible.map((h) => h.ip)));
+
+  if (!open) return null;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div className="modal dis-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Subnet discovery">
+        <div className="modal-head">
+          <div className="mh-left">
+            <span className="mh-ico dis-mh-ico"><Icon name="radar" size={19} /></span>
+            <div>
+              <h2>Subnet discovery</h2>
+              <div className="mh-sub">Ping-sweep an authorized range to find live hosts</div>
+            </div>
+          </div>
+          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" size={18} /></button>
+        </div>
+
+        <div className="modal-body">
+          {error && <div className="error-banner"><Icon name="alert-triangle" size={18} />{error}</div>}
+
+          <div className="dis-form">
+            <div className="field dis-cidr">
+              <label htmlFor="dis-cidr">CIDR range</label>
+              <div className="dis-cidr-input">
+                <Icon name="radar" size={17} />
+                <input id="dis-cidr" className="input" value={cidr} onChange={(e) => setCidr(e.target.value)}
+                  placeholder="192.168.1.0/24" spellCheck={false} disabled={running}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !running) start(); }} />
+              </div>
+              <div className="dis-presets">
+                {PRESETS.map((p) => (
+                  <button key={p} className={`dis-preset ${cidr === p ? "active" : ""}`} onClick={() => setCidr(p)} disabled={running}>{p}</button>
+                ))}
+              </div>
+            </div>
+            <div className="dis-knobs">
+              <div className="field">
+                <label htmlFor="dis-conc">Concurrency</label>
+                <select id="dis-conc" className="select" value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))} disabled={running}>
+                  {CONCURRENCY.map((c) => <option key={c} value={c}>{c} at once</option>)}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="dis-timeout">Timeout</label>
+                <select id="dis-timeout" className="select" value={timeout} onChange={(e) => setTimeoutS(Number(e.target.value))} disabled={running}>
+                  {TIMEOUTS.map((t) => <option key={t} value={t}>{t}s per host</option>)}
+                </select>
+              </div>
+              {running ? (
+                <button className="btn danger dis-go" onClick={cancel}><Icon name="pause" size={16} />Cancel sweep</button>
+              ) : (
+                <button className="btn success dis-go" onClick={start} disabled={busy || !cidr.trim()}><Icon name="play" size={16} />Start sweep</button>
+              )}
+            </div>
+            <p className="hint-text"><Icon name="shield-check" size={14} />Only sweep networks you are authorized to scan. One ICMP echo per host, rate-limited — gentle by design.</p>
+          </div>
+
+          {scan && (
+            <div className={`dis-progress st-${scan.status}`}>
+              <div className="dis-progress-top">
+                <span className={`dis-status ${scan.status}`}>
+                  {running && <span className="dis-radar" aria-hidden="true" />}
+                  <span className="dot" />{statusLabel(scan.status)}
+                </span>
+                <span className="dis-cidr-tag"><Icon name="radar" size={13} />{scan.cidr}</span>
+                <div className="dis-progress-spacer" />
+                <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(scan)}</span>
+                <span className="dis-meta found"><Icon name="check-circle" size={13} />{scan.found} alive</span>
+              </div>
+              <div className="dis-bar"><span style={{ width: `${pct}%` }} /></div>
+              <div className="dis-progress-foot">
+                <span>{scan.scanned} / {scan.total} probed</span>
+                <span>{pct}%</span>
+              </div>
+              {scan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{scan.error}</div>}
+            </div>
+          )}
+
+          <div className="dis-results-head">
+            <h3><Icon name="grid" size={16} />Discovered hosts<span className="dis-count">{hosts.length}</span></h3>
+            <div className="dis-results-actions">
+              {selectedHosts.length > 0 && (
+                <button className="btn small success" onClick={() => addMany(selectedHosts)} disabled={busy}>
+                  <Icon name="plus" size={14} />Add selected ({selectedHosts.length})
+                </button>
+              )}
+              <button className="btn small ghost" onClick={() => addMany(newHosts)} disabled={busy || newHosts.length === 0}>
+                <Icon name="plus" size={14} />Add all new ({newHosts.length})
+              </button>
+              <button className="btn small ghost" onClick={() => exportCsv(hosts)} disabled={hosts.length === 0}>
+                <Icon name="download" size={14} />CSV
+              </button>
+              {confirmClear ? (
+                <button className="btn small danger" onClick={clearAll} disabled={busy}><Icon name="trash" size={14} />Confirm clear</button>
+              ) : (
+                <button className="btn small ghost" onClick={() => setConfirmClear(true)} disabled={busy || hosts.length === 0} aria-label="Clear results">
+                  <Icon name="trash" size={14} />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="dis-toolbar">
+            <label className="search dis-search">
+              <Icon name="search" size={16} />
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter by IP or hostname…" aria-label="Filter hosts" />
+            </label>
+            <button className={`chip ${hideMonitored ? "active" : ""}`} onClick={() => setHideMonitored((v) => !v)}>
+              <Icon name="eye-off" size={13} />Hide monitored
+            </button>
+            <div className="select-wrap">
+              <select value={sortBy} onChange={(e) => setSortBy(e.target.value as SortKey)} aria-label="Sort hosts">
+                <option value="ip">Sort: IP</option>
+                <option value="hostname">Sort: Hostname</option>
+                <option value="latency">Sort: Latency</option>
+              </select>
+              <span className="chev"><Icon name="chevron-down" size={16} /></span>
+            </div>
+          </div>
+
+          {hosts.length === 0 ? (
+            <div className="empty dis-empty">
+              <span className="e-ico"><Icon name="radar" size={22} /></span>
+              {running ? "Sweeping the range — live hosts will appear here as they reply." : "No hosts discovered yet. Enter a CIDR above and start a sweep."}
+            </div>
+          ) : (
+            <div className="dis-table" role="table" aria-label="Discovered hosts">
+              <div className="dis-row dis-head" role="row">
+                <span className="dis-cell dis-check">
+                  <input type="checkbox" checked={allSelected} onChange={toggleAll} aria-label="Select all new hosts" disabled={newVisible.length === 0} />
+                </span>
+                <span className="dis-cell dis-ip">IP address</span>
+                <span className="dis-cell dis-host">Hostname</span>
+                <span className="dis-cell dis-lat">Latency</span>
+                <span className="dis-cell dis-seen">Last seen</span>
+                <span className="dis-cell dis-state">State</span>
+                <span className="dis-cell dis-act">Actions</span>
+              </div>
+              <div className="dis-body">
+                {visible.map((h) => (
+                  <div key={h.ip} className={`dis-row ${h.monitored ? "monitored" : ""} ${selected.has(h.ip) ? "sel" : ""}`} role="row">
+                    <span className="dis-cell dis-check">
+                      {!h.monitored && <input type="checkbox" checked={selected.has(h.ip)} onChange={() => toggle(h.ip)} aria-label={`Select ${h.ip}`} />}
+                    </span>
+                    <span className="dis-cell dis-ip mono">{h.ip}</span>
+                    <span className="dis-cell dis-host">{h.hostname || <span className="dis-none">—</span>}</span>
+                    <span className="dis-cell dis-lat mono">{h.latency_ms != null ? `${h.latency_ms.toFixed(1)} ms` : "—"}</span>
+                    <span className="dis-cell dis-seen mono">{fmtTime(h.last_seen)}</span>
+                    <span className="dis-cell dis-state">
+                      {h.monitored
+                        ? <span className="badge up"><span className="bdot" />Monitored</span>
+                        : <span className="dis-new">New</span>}
+                    </span>
+                    <span className="dis-cell dis-act">
+                      {!h.monitored && (
+                        <button className="btn small ghost" onClick={() => addOne(h)} disabled={busy} title="Add as a ping target">
+                          <Icon name="plus" size={14} />Monitor
+                        </button>
+                      )}
+                      <button className="icon-btn dis-del" onClick={() => removeHost(h.ip)} aria-label={`Remove ${h.ip}`} title="Remove from results">
+                        <Icon name="trash" size={14} />
+                      </button>
+                    </span>
+                  </div>
+                ))}
+                {visible.length === 0 && (
+                  <div className="dis-no-match"><Icon name="search" size={16} />No hosts match your filter.</div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

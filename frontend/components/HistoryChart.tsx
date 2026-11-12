@@ -1,0 +1,102 @@
+"use client";
+
+import {
+  Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis,
+} from "recharts";
+import type { Sample, TargetType } from "@/lib/api";
+import Icon from "@/components/Icon";
+
+function fmtTime(ts: number): string {
+  return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+interface TipEntry { dataKey?: string | number; name?: string; value?: number | string; color?: string; stroke?: string }
+interface TipProps { active?: boolean; payload?: TipEntry[]; label?: string; unit?: string }
+
+function GlassTooltip({ active, payload, label, unit }: TipProps) {
+  if (!active || !payload || payload.length === 0) return null;
+  return (
+    <div className="ctip">
+      <div className="t">{label}</div>
+      {payload.map((p) => (
+        <div className="r" key={String(p.dataKey)}>
+          <span className="sw" style={{ background: p.color || p.stroke }} />
+          <span>{p.name}</span>
+          <span className="v">{typeof p.value === "number" ? p.value.toFixed(1) : p.value}{unit}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+const HUES = { latency: "#22d3ee", cpu: "#34d399", mem: "#a78bfa" };
+
+export default function HistoryChart({ samples, type }: { samples: Sample[]; type: TargetType }) {
+  if (samples.length === 0) {
+    return (
+      <div className="empty">
+        <span className="e-ico"><Icon name="activity" size={22} /></span>
+        No history yet — waiting for the first samples…
+      </div>
+    );
+  }
+
+  const data = samples.map((s) => ({
+    time: fmtTime(s.ts),
+    latency: s.latency_ms ?? undefined,
+    cpu: s.cpu ?? undefined,
+    mem: s.mem ?? undefined,
+  }));
+
+  const isHost = type === "host" || type === "snmp";
+  const unit = isHost ? "%" : "ms";
+
+  return (
+    <div>
+      <div className="chart-wrap">
+        <ResponsiveContainer width="100%" height="100%">
+          <AreaChart data={data} margin={{ top: 10, right: 14, left: -6, bottom: 0 }}>
+            <defs>
+              <linearGradient id="gLat" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={HUES.latency} stopOpacity={0.45} />
+                <stop offset="100%" stopColor={HUES.latency} stopOpacity={0} />
+              </linearGradient>
+              <linearGradient id="gCpu" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={HUES.cpu} stopOpacity={0.42} />
+                <stop offset="100%" stopColor={HUES.cpu} stopOpacity={0} />
+              </linearGradient>
+              <linearGradient id="gMem" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor={HUES.mem} stopOpacity={0.3} />
+                <stop offset="100%" stopColor={HUES.mem} stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="4 6" vertical={false} />
+            <XAxis dataKey="time" tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={44} dy={8} />
+            <YAxis tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} unit={unit} width={46}
+              domain={isHost ? [0, 100] : [0, "auto"]} />
+            <Tooltip content={<GlassTooltip unit={unit} />} cursor={{ stroke: "rgba(255,255,255,0.18)", strokeWidth: 1 }} />
+            {isHost ? (
+              <>
+                <Area type="monotone" dataKey="cpu" name="CPU" stroke={HUES.cpu} fill="url(#gCpu)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />
+                <Area type="monotone" dataKey="mem" name="Memory" stroke={HUES.mem} fill="url(#gMem)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />
+              </>
+            ) : (
+              <Area type="monotone" dataKey="latency" name="Latency" stroke={HUES.latency} fill="url(#gLat)" strokeWidth={2.4} dot={false} activeDot={{ r: 4.5, strokeWidth: 2, stroke: "#04060f" }} />
+            )}
+          </AreaChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="legend">
+        {isHost ? (
+          <>
+            <span className="li"><span className="sw" style={{ background: HUES.cpu, color: HUES.cpu }} />CPU %</span>
+            <span className="li"><span className="sw" style={{ background: HUES.mem, color: HUES.mem }} />Memory %</span>
+          </>
+        ) : (
+          <span className="li"><span className="sw" style={{ background: HUES.latency, color: HUES.latency }} />Latency (ms)</span>
+        )}
+        <span className="li" style={{ marginLeft: "auto" }}><Icon name="clock" size={13} />{samples.length} samples</span>
+      </div>
+    </div>
+  );
+}

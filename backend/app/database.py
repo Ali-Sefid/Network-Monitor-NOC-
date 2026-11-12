@@ -1,0 +1,502 @@
+"""SQLite storage layer.
+
+Why SQLite? Zero setup, single file, perfect for learning and small labs.
+The SQL here is intentionally plain so you can later swap to TimescaleDB/Postgres
+by changing only this module (see README "Scaling up").
+"""
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+from .config import settings
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS targets (
+    name        TEXT PRIMARY KEY,
+    type        TEXT NOT NULL,
+    address     TEXT NOT NULL,
+    config      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS samples (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    target      TEXT NOT NULL,
+    ts          REAL NOT NULL,
+    up          INTEGER NOT NULL,
+    latency_ms  REAL,
+    status_code INTEGER,
+    cpu         REAL,
+    mem         REAL,
+    extra       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_samples_target_ts ON samples(target, ts);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    target      TEXT NOT NULL,
+    ts          REAL NOT NULL,
+    kind        TEXT NOT NULL,
+    message     TEXT NOT NULL,
+    active      INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(active);
+
+CREATE TABLE IF NOT EXISTS uptime_rollup (
+    target            TEXT NOT NULL,
+    bucket            INTEGER NOT NULL,   -- unix timestamp of the hour start (UTC)
+    samples           INTEGER NOT NULL,
+    up_samples        INTEGER NOT NULL,
+    down_seconds      REAL NOT NULL DEFAULT 0,
+    outages           INTEGER NOT NULL DEFAULT 0,
+    longest_outage_s  REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (target, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS notification_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          REAL NOT NULL,
+    channel     TEXT NOT NULL,
+    target      TEXT NOT NULL DEFAULT '',
+    kind        TEXT NOT NULL DEFAULT 'info',
+    message     TEXT NOT NULL,
+    ok          INTEGER NOT NULL,
+    detail      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_notif_ts ON notification_log(ts);
+
+CREATE TABLE IF NOT EXISTS scans (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    cidr        TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    total       INTEGER NOT NULL,
+    scanned     INTEGER NOT NULL DEFAULT 0,
+    found       INTEGER NOT NULL DEFAULT 0,
+    started_at  REAL NOT NULL,
+    finished_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS discovered_hosts (
+    ip          TEXT PRIMARY KEY,
+    hostname    TEXT,
+    latency_ms  REAL,
+    scan_id     INTEGER,
+    first_seen  REAL NOT NULL,
+    last_seen   REAL NOT NULL
+);
+"""
+
+
+def _connect() -> sqlite3.Connection:
+    Path(settings.db_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(settings.db_path)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+
+@contextmanager
+def get_conn():
+    conn = _connect()
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.executescript(SCHEMA)
+        # Lightweight migrations for databases created before newer columns existed.
+        sample_cols = [row[1] for row in conn.execute("PRAGMA table_info(samples)")]
+        if "extra" not in sample_cols:
+            conn.execute("ALTER TABLE samples ADD COLUMN extra TEXT")
+        target_cols = [row[1] for row in conn.execute("PRAGMA table_info(targets)")]
+        if "config" not in target_cols:
+            conn.execute("ALTER TABLE targets ADD COLUMN config TEXT")
+
+
+# --- Target CRUD (the database is the source of truth; TOML is only a first-run seed) ---
+
+def _row_to_target(row: sqlite3.Row) -> dict:
+    t = {"name": row["name"], "type": row["type"], "address": row["address"]}
+    if row["config"]:
+        try:
+            t.update(json.loads(row["config"]))
+        except json.JSONDecodeError:
+            pass
+    return t
+
+
+def list_targets() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM targets ORDER BY name").fetchall()
+    return [_row_to_target(r) for r in rows]
+
+
+def get_target(name: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM targets WHERE name=?", (name,)).fetchone()
+    return _row_to_target(row) if row else None
+
+
+def upsert_target(target: dict) -> None:
+    config = {k: v for k, v in target.items() if k not in ("name", "type", "address")}
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO targets(name, type, address, config) VALUES(?,?,?,?) "
+            "ON CONFLICT(name) DO UPDATE SET type=excluded.type, address=excluded.address, config=excluded.config",
+            (target["name"], target["type"], target["address"], json.dumps(config) if config else None),
+        )
+
+
+def delete_target(name: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM targets WHERE name=?", (name,))
+        conn.execute("DELETE FROM samples WHERE target=?", (name,))
+        conn.execute("DELETE FROM alerts WHERE target=?", (name,))
+        conn.execute("DELETE FROM uptime_rollup WHERE target=?", (name,))
+
+
+def seed_targets_if_empty(targets: list[dict]) -> None:
+    with get_conn() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM targets").fetchone()[0]
+    if count == 0:
+        for t in targets:
+            upsert_target(t)
+
+
+# --- Runtime settings (editable in-app; fall back to env defaults) ---
+
+def get_settings_overrides() -> dict:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT key, value FROM settings").fetchall()
+    out = {}
+    for r in rows:
+        try:
+            out[r["key"]] = json.loads(r["value"])
+        except json.JSONDecodeError:
+            out[r["key"]] = r["value"]
+    return out
+
+
+def set_settings_overrides(values: dict) -> None:
+    with get_conn() as conn:
+        for key, value in values.items():
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, json.dumps(value)),
+            )
+
+
+# --- Notification channel config (stored as one JSON blob in `settings`) ---
+
+def get_notification_config() -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='notification_config'").fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value"])
+    except json.JSONDecodeError:
+        return None
+
+
+def set_notification_config(config: dict) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('notification_config',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(config),),
+        )
+
+
+# --- Notification delivery log ---
+
+def log_notification(channel: str, target: str, kind: str, message: str, ok: bool, detail: str = "") -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO notification_log(ts, channel, target, kind, message, ok, detail) VALUES(?,?,?,?,?,?,?)",
+            (time.time(), channel, target, kind, message, int(ok), detail),
+        )
+
+
+def notification_log(limit: int = 50) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM notification_log ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def prune_notification_log(days: int = 7) -> None:
+    cutoff = time.time() - days * 86400
+    with get_conn() as conn:
+        conn.execute("DELETE FROM notification_log WHERE ts < ?", (cutoff,))
+
+
+def insert_sample(target: str, up: bool, latency_ms=None, status_code=None, cpu=None, mem=None, extra=None) -> None:
+    extra_json = json.dumps(extra) if extra is not None else None
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO samples(target, ts, up, latency_ms, status_code, cpu, mem, extra) VALUES(?,?,?,?,?,?,?,?)",
+            (target, time.time(), int(up), latency_ms, status_code, cpu, mem, extra_json),
+        )
+
+
+def latest_samples() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.* FROM samples s
+            JOIN (SELECT target, MAX(ts) AS mts FROM samples GROUP BY target) m
+              ON s.target = m.target AND s.ts = m.mts
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def history(target: str, minutes: int) -> list[dict]:
+    cutoff = time.time() - minutes * 60
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT ts, up, latency_ms, status_code, cpu, mem, extra FROM samples "
+            "WHERE target=? AND ts>=? ORDER BY ts ASC",
+            (target, cutoff),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def prune_samples() -> None:
+    cutoff = time.time() - settings.history_minutes * 60
+    with get_conn() as conn:
+        conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+
+
+def active_alerts() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM alerts WHERE active=1 ORDER BY ts DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def recent_alerts(limit: int = 50) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM alerts ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def open_alert(target: str, kind: str, message: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO alerts(target, ts, kind, message, active) VALUES(?,?,?,?,1)",
+            (target, time.time(), kind, message),
+        )
+
+
+def resolve_alerts(target: str, kind: str) -> None:
+    with get_conn() as conn:
+        conn.execute("UPDATE alerts SET active=0 WHERE target=? AND kind=? AND active=1", (target, kind))
+
+
+# --- Uptime / SLA rollups ---
+# Raw samples are pruned after `history_minutes`, so they cannot answer "what was
+# our availability last week?". We pre-aggregate each completed hour into a tiny
+# rollup row that is kept for `uptime_retention_days`. This is the classic
+# time-series downsampling pattern: keep raw points briefly, keep summaries forever.
+
+def _aggregate(rows: list[dict]) -> dict:
+    """Summarise time-ordered samples (dicts with `ts` and `up`).
+
+    A sample's state is assumed to hold until the next sample, so the gap after a
+    failed check counts as downtime. An outage is an up->down transition (plus one
+    if the window opens already down).
+    """
+    samples = len(rows)
+    up = sum(1 for r in rows if r["up"])
+    down_seconds = 0.0
+    outages = 0
+    longest = 0.0
+    run = 0.0
+    prev = None
+    for r in rows:
+        if prev is not None:
+            gap = max(0.0, r["ts"] - prev["ts"])
+            if prev["up"]:
+                run = 0.0
+                if not r["up"]:
+                    outages += 1
+            else:
+                down_seconds += gap
+                run += gap
+                longest = max(longest, run)
+        prev = r
+    if rows and not rows[0]["up"]:
+        outages += 1
+    return {"samples": samples, "up_samples": up, "down_seconds": down_seconds,
+            "outages": outages, "longest_outage_s": longest}
+
+
+def rollup_completed_hours() -> None:
+    """Fold every finished hour still present in `samples` into `uptime_rollup`.
+
+    Idempotent and incremental: hours already rolled up are skipped, and once an
+    hour's raw samples are pruned its summary row simply stays behind.
+    """
+    now_bucket = int(time.time() // 3600) * 3600
+    with get_conn() as conn:
+        names = [r[0] for r in conn.execute("SELECT name FROM targets")]
+        for name in names:
+            done = {r[0] for r in conn.execute("SELECT bucket FROM uptime_rollup WHERE target=?", (name,))}
+            rows = conn.execute(
+                "SELECT ts, up FROM samples WHERE target=? AND ts<? ORDER BY ts ASC", (name, now_bucket)
+            ).fetchall()
+            buckets: dict[int, list[dict]] = {}
+            for r in rows:
+                buckets.setdefault(int(r["ts"] // 3600) * 3600, []).append({"ts": r["ts"], "up": r["up"]})
+            for bucket, rs in buckets.items():
+                if bucket in done:
+                    continue
+                a = _aggregate(rs)
+                conn.execute(
+                    "INSERT INTO uptime_rollup(target,bucket,samples,up_samples,down_seconds,outages,longest_outage_s) "
+                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(target,bucket) DO UPDATE SET "
+                    "samples=excluded.samples, up_samples=excluded.up_samples, down_seconds=excluded.down_seconds, "
+                    "outages=excluded.outages, longest_outage_s=excluded.longest_outage_s",
+                    (name, bucket, a["samples"], a["up_samples"], a["down_seconds"], a["outages"], a["longest_outage_s"]),
+                )
+
+
+def prune_rollups() -> None:
+    cutoff = int(time.time() // 3600) * 3600 - settings.uptime_retention_days * 86400
+    with get_conn() as conn:
+        conn.execute("DELETE FROM uptime_rollup WHERE bucket < ?", (cutoff,))
+
+
+def uptime_report(hours: int, sla_target_pct: float) -> dict:
+    """Availability per target over the last `hours` (completed rollups + the live partial hour)."""
+    now = time.time()
+    now_bucket = int(now // 3600) * 3600
+    start_bucket = now_bucket - (hours - 1) * 3600
+    with get_conn() as conn:
+        targets = conn.execute("SELECT name, type FROM targets ORDER BY name").fetchall()
+        rows_out = []
+        fleet_samples = fleet_up = 0
+        fleet_down = 0.0
+        for t in targets:
+            name = t["name"]
+            roll = conn.execute(
+                "SELECT bucket, samples, up_samples, down_seconds, outages, longest_outage_s "
+                "FROM uptime_rollup WHERE target=? AND bucket>=? AND bucket<? ORDER BY bucket",
+                (name, start_bucket, now_bucket),
+            ).fetchall()
+            cur = conn.execute(
+                "SELECT ts, up FROM samples WHERE target=? AND ts>=? ORDER BY ts ASC", (name, now_bucket)
+            ).fetchall()
+            ca = _aggregate([{"ts": r["ts"], "up": r["up"]} for r in cur])
+            samples = sum(r["samples"] for r in roll) + ca["samples"]
+            up = sum(r["up_samples"] for r in roll) + ca["up_samples"]
+            down = sum(r["down_seconds"] for r in roll) + ca["down_seconds"]
+            outages = sum(r["outages"] for r in roll) + ca["outages"]
+            longest = max([r["longest_outage_s"] for r in roll] + [ca["longest_outage_s"]], default=0.0)
+            pct = (up / samples * 100) if samples else None
+            series = [
+                {"t": r["bucket"], "samples": r["samples"],
+                 "pct": (r["up_samples"] / r["samples"] * 100) if r["samples"] else None}
+                for r in roll
+            ]
+            series.append({"t": now_bucket, "samples": ca["samples"],
+                           "pct": (ca["up_samples"] / ca["samples"] * 100) if ca["samples"] else None})
+            rows_out.append({
+                "name": name, "type": t["type"], "samples": samples, "uptime_pct": pct,
+                "downtime_seconds": down, "outages": outages, "longest_outage_seconds": longest,
+                "sla_met": pct is not None and pct >= sla_target_pct, "hours": series,
+            })
+            fleet_samples += samples
+            fleet_up += up
+            fleet_down += down
+        fleet_pct = (fleet_up / fleet_samples * 100) if fleet_samples else None
+        return {
+            "hours": hours, "sla_target_pct": sla_target_pct, "generated_at": now, "targets": rows_out,
+            "fleet": {"uptime_pct": fleet_pct, "downtime_seconds": fleet_down, "samples": fleet_samples,
+                      "meeting_sla": sum(1 for r in rows_out if r["sla_met"]), "total": len(rows_out)},
+        }
+
+
+# --- Subnet discovery (ping-sweep results) ---
+
+def create_scan(cidr: str, total: int) -> int:
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO scans(cidr, status, total, scanned, found, started_at) VALUES(?,?,?,?,?,?)",
+            (cidr, "running", total, 0, 0, time.time()),
+        )
+        return int(cur.lastrowid)
+
+
+def finish_scan(scan_id: int, status: str, scanned: int, found: int) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE scans SET status=?, scanned=?, found=?, finished_at=? WHERE id=?",
+            (status, scanned, found, time.time(), scan_id),
+        )
+
+
+def latest_scan() -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM scans ORDER BY id DESC LIMIT 1").fetchone()
+    return dict(row) if row else None
+
+
+def upsert_discovered_host(ip: str, hostname: str | None, latency_ms: float | None, scan_id: int) -> None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO discovered_hosts(ip, hostname, latency_ms, scan_id, first_seen, last_seen) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET hostname=excluded.hostname, "
+            "latency_ms=excluded.latency_ms, scan_id=excluded.scan_id, last_seen=excluded.last_seen",
+            (ip, hostname, latency_ms, scan_id, now, now),
+        )
+
+
+def list_discovered_hosts() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM discovered_hosts ORDER BY last_seen DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_discovered_host(ip: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM discovered_hosts WHERE ip=?", (ip,))
+
+
+def clear_discovered_hosts() -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM discovered_hosts")
+
+
+# --- Topology graph (stored as one JSON blob in `settings`, like notification config) ---
+
+def get_topology_graph() -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='topology_graph'").fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value"])
+    except json.JSONDecodeError:
+        return None
+
+
+def set_topology_graph(graph: dict) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('topology_graph',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(graph),),
+        )

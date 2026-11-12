@@ -1,0 +1,30 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      MONITOR_INTERVAL_SECONDS: "10"
+      MONITOR_LATENCY_THRESHOLD_MS: "500"
+      MONITOR_DOWN_AFTER_SAMPLES: "3"
+      MONITOR_CORS_ORIGINS: "http://localhost:3000"
+    volumes:
+      - monitor-data:/app/data
+      # Edit targets.toml on the host and restart to change what you monitor:
+      - ./backend/targets.toml:/app/targets.toml:ro
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # The browser talks to the backend via the published host port:
+        NEXT_PUBLIC_API_URL: "http://localhost:8000"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - backend
+    restart: unless-stopped
+
+volumes:
+  monitor-data:

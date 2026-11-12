@@ -1,0 +1,439 @@
+# 📡 Network Monitor
+
+A full-stack network & host monitoring dashboard. A Python collector periodically checks
+your targets (ICMP ping, HTTP endpoints, local CPU/memory), stores time-series samples,
+raises threshold alerts, and a Next.js dashboard visualizes everything live.
+
+Built as a learning project that bridges **IT infrastructure** (networking, servers) with
+**software engineering** (APIs, databases, async Python, modern frontend, Docker, CI).
+
+![stack](https://img.shields.io/badge/Python-FastAPI-009688) ![stack](https://img.shields.io/badge/frontend-Next.js%2015-black) ![stack](https://img.shields.io/badge/db-SQLite-003B57) ![stack](https://img.shields.io/badge/CI-GitHub%20Actions-2088FF)
+
+---
+
+## Screenshots
+
+| Live dashboard | Topology map |
+|---|---|
+| ![Dashboard](docs/screenshots/01-dashboard.png) | ![Topology](docs/screenshots/02-topology.png) |
+
+| Topology — live status + inspector | Subnet discovery |
+|---|---|
+| ![Topology status](docs/screenshots/03-topology-status.png) | ![Discovery](docs/screenshots/04-discovery.png) |
+
+---
+
+## Features
+
+- **Five check types** — `ping` (reachability + latency), `http` (status + latency), `host` (CPU/RAM via `psutil`), `snmp` (device name/uptime/CPU/interfaces via SNMP), and `service` (TCP port reachability for things like DNS-over-TLS, SMTP, SSH).
+- **Time-series storage** in SQLite with automatic pruning of old samples.
+- **Alert engine** — consecutive-failure "down" alerts and high-latency alerts, with automatic recovery/resolution.
+- **Alerting that reaches you** — push alerts (and recoveries) to **Telegram, Slack, ntfy, email (SMTP), or a generic webhook**, plus browser desktop notifications. Configure and test each channel in-app; delivery is non-blocking and logged. See [Notifications](#notifications-alerting-that-reaches-you).
+- **Uptime / SLA reporting** — hourly availability rollups kept for 90 days, per-target uptime %, downtime, outage counts, and SLA attainment over 6h/24h/7d/30d windows, with CSV export. See [Uptime & SLA](#uptime--sla-reporting).
+- **War-room mode** — a full-screen wall display that auto-rotates a spotlight across targets with live KPIs, an alert ticker, and pause/fullscreen controls.
+- **Subnet discovery** — ping-sweep a CIDR range to find live hosts, then promote them to monitored targets in one click. See [Subnet discovery](#subnet-discovery).
+- **Interactive topology map** — drag, connect, and style your network on a live SVG canvas with four auto-layouts, per-device inspectors, and SVG/PNG/JSON export. See [Topology map](#topology-map).
+- **Live dashboard** — target cards, a 60-minute history chart, summary counters, and an alerts panel; polls every 5s.
+- **Manage everything in-app** — add/edit/delete targets and tune collection, alerting & SLA settings live from the dashboard's **Manage** panel, no restart. The database is the source of truth; a TOML file only seeds the first run, so the same build adapts to any company/lab.
+- **Docker Compose** one-command deployment and **GitHub Actions** CI (tests + typecheck + build).
+
+## Architecture
+
+```
+┌─────────────┐   check every N seconds   ┌──────────────────────────────┐
+│   Targets   │ <──────────────────────── │  FastAPI backend             │
+│ router/switch│   ping / http / psutil   │                              │
+│ web servers │ ────────────────────────> │  collector → alert engine    │
+│ this host   │        samples            │       │                      │
+└─────────────┘                           │       ▼                      │
+                                          │   SQLite (samples, alerts)   │
+                                          │       │                      │
+                                          │       ▼                      │
+                                          │   REST API  /api/*           │
+                                          └──────────────┬───────────────┘
+                                                         │ JSON (poll 5s)
+                                                         ▼
+                                          ┌──────────────────────────────┐
+                                          │  Next.js dashboard (browser) │
+                                          │  cards · chart · alerts      │
+                                          └──────────────────────────────┘
+```
+
+The collector runs as a background `asyncio` task for the app's lifetime. Blocking work
+(the `ping` subprocess, `psutil`) is moved off the event loop with `asyncio.to_thread`,
+so API requests stay responsive while checks run.
+
+---
+
+## Quick start
+
+### Option A — Docker (recommended, one command)
+
+```bash
+docker compose up --build
+```
+
+- Dashboard: http://localhost:3000
+- API docs (Swagger): http://localhost:8000/docs
+
+### Option B — Run locally
+
+**Backend** (Python 3.11+):
+
+```bash
+cd backend
+python -m venv .venv
+# Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+**Frontend** (Node 20+), in a second terminal:
+
+```bash
+cd frontend
+npm install
+cp .env.example .env.local     # optional; defaults to http://localhost:8000
+npm run dev
+```
+
+Open http://localhost:3000. Within a few seconds you'll see live samples.
+
+> **Windows note:** the ICMP collector uses the built-in `ping` command, so no admin
+> rights or extra libraries are needed. On Debian/Ubuntu Docker images we install
+> `iputils-ping` for the same reason.
+
+---
+
+## Configuration
+
+There are two layers: **live in-app management** for day-to-day changes, and **file/env
+defaults** used only to seed a brand-new database or set deployment defaults.
+
+### In-app — the Manage panel (recommended)
+
+Click **Manage** in the dashboard's top bar:
+
+- **Targets tab** — add, edit (including rename), or delete targets. Pick the type
+  (`ping`/`http`/`host`/`snmp`); for SNMP, choose `mock` or `pysnmp` transport, port, and a
+  read-only community. Deleting a target also clears its samples and alerts.
+- **Settings tab** — collection interval, latency alert threshold, how many failed
+  checks trigger a "down" alert, and the SLA availability target used by the Reports view.
+
+Changes are written to SQLite and take effect on the **next collection cycle — no restart**.
+The database is the source of truth at runtime, so one build adapts to any network: swap
+"Cloudflare DNS" for your own resolver, point SNMP at your switches, etc. The same actions
+are available over the REST API (see [API](#api)) for scripting.
+
+### First-run seed — `backend/targets.toml`
+
+On the **first launch only** (empty database), targets are seeded from this TOML file. After
+that, manage them in-app; editing the file won't overwrite targets you've already saved.
+
+```toml
+[[targets]]
+name = "Office router"
+type = "ping"
+address = "192.168.1.1"
+
+[[targets]]
+name = "Company website"
+type = "http"
+address = "https://your-company.example"
+
+[[targets]]
+name = "This machine"
+type = "host"
+address = "localhost"
+```
+
+Ideas for your own lab/company: default gateway, a managed switch's management IP, an
+internal web/file server, or a domain controller.
+
+### Defaults — environment variables (or `backend/.env`)
+
+These set the initial values; the three alerting/collection knobs can also be changed live
+in the **Settings** tab (stored in the DB, overriding the env default).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MONITOR_INTERVAL_SECONDS` | `15` | Seconds between collection cycles *(editable in-app)* |
+| `MONITOR_HISTORY_MINUTES` | `120` | How long raw samples are kept |
+| `MONITOR_DOWN_AFTER_SAMPLES` | `3` | Consecutive failures before a "down" alert *(editable in-app)* |
+| `MONITOR_LATENCY_THRESHOLD_MS` | `500` | Latency above this raises an alert *(editable in-app)* |
+| `MONITOR_SLA_TARGET_PCT` | `99.9` | Availability goal used by the Reports view *(editable in-app)* |
+| `MONITOR_UPTIME_RETENTION_DAYS` | `90` | How long hourly uptime rollups are kept |
+| `MONITOR_SNMP_COMMUNITY` | `public` | Default SNMP read community (keep read-only!) |
+| `MONITOR_SNMP_PORT` | `161` | Default SNMP UDP port |
+| `MONITOR_NOTIFY_ON_RECOVERY` | `true` | Also push a message when a target recovers *(editable in-app)* |
+| `MONITOR_ALERT_WEBHOOK_URL` | _(empty)_ | Generic webhook channel (POST JSON) |
+| `MONITOR_TELEGRAM_BOT_TOKEN` | _(empty)_ | Telegram bot token from @BotFather |
+| `MONITOR_TELEGRAM_CHAT_ID` | _(empty)_ | Telegram user/group chat id |
+| `MONITOR_SLACK_WEBHOOK_URL` | _(empty)_ | Slack incoming-webhook URL |
+| `MONITOR_NTFY_SERVER` | `https://ntfy.sh` | ntfy server (self-host or ntfy.sh) |
+| `MONITOR_NTFY_TOPIC` | _(empty)_ | ntfy topic to publish to |
+| `MONITOR_SMTP_HOST` | _(empty)_ | SMTP server host |
+| `MONITOR_SMTP_PORT` | `587` | SMTP port |
+| `MONITOR_SMTP_USERNAME` | _(empty)_ | SMTP username |
+| `MONITOR_SMTP_PASSWORD` | _(empty)_ | SMTP password / app password |
+| `MONITOR_SMTP_USE_TLS` | `true` | Use STARTTLS |
+| `MONITOR_SMTP_TO` | _(empty)_ | Recipient address |
+| `MONITOR_CORS_ORIGINS` | `http://localhost:3000` | Allowed frontend origins |
+
+> Channel secrets can be set via env **or** entered in the in-app **Notify** panel. A channel
+> whose required env values are present auto-enables on first run. Secrets stored in the DB are
+> **write-only**: the API never returns them in clear text, and leaving a secret field blank when
+> saving keeps the stored value.
+
+---
+
+## SNMP polling (Feature 1)
+
+SNMP (Simple Network Management Protocol) queries a device for health data identified by
+**OIDs** (Object Identifiers) from standard **MIBs**. This project polls:
+
+| Data | OID | MIB |
+|---|---|---|
+| System name | `1.3.6.1.2.1.1.5.0` | MIB-II |
+| Description | `1.3.6.1.2.1.1.1.0` | MIB-II |
+| Uptime (timeticks) | `1.3.6.1.2.1.1.3.0` | MIB-II |
+| Interface name / status | `1.3.6.1.2.1.2.2.1.2` / `.8` | IF-MIB |
+| Interface in/out bytes | `1.3.6.1.2.1.2.2.1.10` / `.16` | IF-MIB |
+| CPU load (per core) | `1.3.6.1.2.1.25.3.3.1.2` | HOST-RESOURCES |
+
+Interface bytes are **counters** (total since boot). Bandwidth = change in bytes ÷ change in
+time between two polls — the counters are stored now; the rate graph is Feature 6.
+
+**Mock first.** A `transport = "mock"` target uses a simulated Cisco switch whose counters
+increase each poll, so you can learn and test with no hardware. The default `targets.toml`
+includes one.
+
+**Real gear.** Install `pysnmp` (already in requirements), then add a target:
+
+```toml
+[[targets]]
+name = "Office Switch"
+type = "snmp"
+address = "192.168.1.2"
+transport = "pysnmp"
+community = "public"   # use a READ-ONLY community; prefer SNMPv3 in production
+port = 161
+```
+
+> ⚠️ Only poll devices you're authorized to monitor, and use a **read-only** community string.
+> The real `pysnmp` client (`app/snmp.py`) targets pysnmp 7; validate it against your device.
+
+SNMP samples store the extra device data (name, uptime, interfaces) in a JSON `extra` column;
+the dashboard card shows uptime and how many ports are up.
+
+---
+
+## Notifications (alerting that reaches you)
+
+The alert engine decides *that* something happened; the notification layer decides *how you
+hear about it*. Open **Notify** in the top bar to configure five independent, opt-in channels:
+
+| Channel | What you need | How it reaches you |
+|---|---|---|
+| **Telegram** | bot token (@BotFather) + chat id | push message to a Telegram chat |
+| **Slack** | incoming-webhook URL | post to a Slack channel |
+| **ntfy** | a topic (server defaults to ntfy.sh) | push to the ntfy app on your phone — no account |
+| **Email (SMTP)** | host, port, username, password, recipient | email via your mail server |
+| **Generic webhook** | any URL | `POST` JSON `{text, message, kind, target, ts}` |
+
+Each card has an enable switch, its settings, a status pill (Active / Ready / Setup needed),
+and a **Send test** button that saves your edits and fires a one-off test message. The
+**Delivery log** records every attempt with success/failure and the provider's response.
+
+Design notes worth understanding:
+
+- **Non-blocking delivery.** Alerts are detected on the asyncio collector, but sending happens
+  on a small thread pool (`app/notifications.py`), so a slow SMTP/webhook call never stalls
+  collection or the API. One failing channel never blocks the others.
+- **Recovery notices.** When a target comes back up (or latency returns to normal) a recovery
+  message is pushed too — toggle this with **Notify on recovery**.
+- **Write-only secrets.** Tokens/passwords/webhook URLs are redacted in every API response
+  (`bot_token_set: true` instead of the value). Saving with a blank secret keeps the stored one.
+- **Desktop alerts.** A browser toggle fires native notifications for newly-active alerts while
+  the tab is open (requires the browser's notification permission).
+- **Master switch.** "Delivery enabled" turns all outbound channels off without losing config;
+  alerts still record in the dashboard.
+
+Quick Telegram setup: message **@BotFather** → `/newbot` → copy the token; message your new bot
+once, then read your chat id from `https://api.telegram.org/bot<TOKEN>/getUpdates`. Enter both in
+the Notify panel, enable Telegram, and **Send test**.
+
+---
+
+## Uptime & SLA reporting
+
+Open **Reports** in the top bar. Raw samples are pruned after `history_minutes`, so they can't
+answer "what was our availability last week?". Instead the collector folds each **completed hour**
+into a tiny `uptime_rollup` row (samples, up-count, downtime seconds, outages, longest outage) kept
+for `uptime_retention_days`. This is the classic time-series **downsampling** pattern: keep raw
+points briefly, keep summaries long-term.
+
+The report sums the hourly rollups plus the live partial hour to compute, per target and for the
+fleet: uptime %, total downtime, outage count (up→down transitions), longest outage, and whether
+the **SLA target** is met. Pick a 6h / 24h / 7d / 30d window, read the hourly heatmap, and
+**Export CSV**. The SLA target itself is editable in **Manage → Settings**.
+
+---
+
+## Subnet discovery
+
+Open **Discover** in the top bar, enter a CIDR range (e.g. `192.168.1.0/24`), and the backend
+ping-sweeps it with bounded concurrency — one ICMP echo per host, rate-limited, using the same
+system `ping` as the collector (no admin rights, no raw sockets).
+
+- **Live progress** — the sweep runs as a background task; the UI polls once a second and shows
+  a progress bar, elapsed time, and hosts found. Cancel mid-sweep at any time.
+- **Results table** — IP, reverse-DNS hostname, latency, last-seen, and whether the host is
+  already monitored. Filter, sort, hide monitored, and multi-select.
+- **Promote to monitoring** — **Monitor** on a row (or **Add all new**) creates a `ping` target
+  from the discovered host, so it immediately appears on the dashboard and topology map.
+- **Export CSV** of the results; clear results with a confirm step.
+
+> ⚠️ Only sweep networks you are authorized to scan. The backend caps ranges at 1024 addresses
+> (a /22) and the sweep is deliberately gentle: one probe per host, adjustable concurrency and timeout.
+
+Concepts worth stealing: CIDR math with Python's `ipaddress` module, a semaphore-bounded
+`asyncio` worker pool, and a cancelable background job whose state is polled over REST.
+
+---
+
+## Topology map
+
+Open **Topology** in the top bar for a full-screen, editable map of your network. The graph
+(nodes + links) is stored as one JSON document in SQLite, so the database stays the source of
+truth and every edit is live — no restart.
+
+- **Auto-build** a starter map from your monitored targets (Internet cloud → core switch →
+  devices), optionally including discovered hosts. Then drag, relabel, and reconnect to match
+  reality.
+- **Live health on the map** — bind any node to a monitored target and it inherits that
+  target's up/down status and latency on every poll. Color the map by **device type** or
+  **live status**.
+- **Direct manipulation** — drag devices, drag the background to pan, scroll to zoom,
+  **Connect** mode to draw links, click a device or link to edit it in the inspector
+  (label, type, address, binding; link kind, speed, label).
+- **Four layouts** — radial, tiered, grid, and a Fruchterman–Reingold force simulation —
+  plus fit, shuffle, and reset.
+- **Style controls** — node size, link width/curve, glow, label size, grid size, and toggles
+  for labels, grid, and animated traffic flow along links.
+- **Export** the current map as standalone **SVG**, **PNG**, or **JSON**.
+
+Concepts worth stealing: screen-space vs. world-space coordinates for pan/zoom
+(`translate(x y) scale(k)`), pointer capture for smooth dragging, force-directed graph layout,
+and keeping *live* fields out of persisted state (status is merged on read, never saved).
+
+---
+
+## Project structure
+
+```
+network-monitor/
+├── backend/
+│   ├── app/
+│   │   ├── main.py         # FastAPI app + lifespan (starts/stops collector)
+│   │   ├── config.py       # env-driven settings (pydantic-settings)
+│   │   ├── collector.py    # ping / http / host / service checks
+│   │   ├── discovery.py    # CIDR ping-sweep background job (bounded, cancelable)
+│   │   ├── topology.py     # topology graph model + auto-build from targets
+│   │   ├── alerts.py       # threshold alert state machine + recovery
+│   │   ├── notifications.py# multi-channel alert delivery (non-blocking)
+│   │   ├── scheduler.py    # async background collection loop
+│   │   ├── database.py     # SQLite schema + queries (the only DB-specific module)
+│   │   ├── targets.py      # validate targets + first-run TOML seed
+│   │   ├── runtime.py      # live settings (env defaults + DB overrides)
+│   │   └── api.py          # REST endpoints (targets/settings/uptime/notifications)
+│   ├── tests/              # pytest unit tests (no network needed)
+│   ├── targets.toml        # what to monitor
+│   └── Dockerfile
+├── frontend/
+│   ├── app/                # Next.js App Router (layout, page, styles)
+│   ├── components/         # TargetCard, HistoryChart, AlertsPanel, TargetManager,
+│   │                       # Notifications, UptimeReport, WarRoom, Discovery, Topology,
+│   │                       # Icon, Toast
+│   ├── lib/api.ts          # typed API client
+│   ├── lib/topology.ts     # graph layouts, geometry, SVG/PNG export
+│   └── Dockerfile
+├── docs/screenshots/       # README screenshots (captured from the running app)
+├── docker-compose.yml
+└── .github/workflows/ci.yml
+```
+
+## API
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/health` | Liveness + current interval |
+| `GET /api/targets` | Configured targets + latest sample |
+| `POST /api/targets` | Add a target (201; 409 duplicate, 422 invalid) |
+| `PUT /api/targets/{name}` | Update or rename a target |
+| `DELETE /api/targets/{name}` | Delete a target and its samples/alerts (204) |
+| `GET /api/targets/{name}/history?minutes=60` | Time-series samples |
+| `GET /api/settings` | Current runtime settings (env defaults + DB overrides) |
+| `PUT /api/settings` | Update collection/alerting/SLA knobs live |
+| `GET /api/alerts` | Active + recent alerts |
+| `GET /api/uptime?hours=24` | Uptime/SLA report (per-target + fleet, hourly series) |
+| `GET /api/notifications` | Channel config (secrets redacted) + delivery log |
+| `PUT /api/notifications` | Save channel config (write-only secrets) |
+| `POST /api/notifications/test` | Send a test message to one channel `{channel}` |
+| `POST /api/discovery` | Start a ping sweep `{cidr, concurrency, timeout}` |
+| `GET /api/discovery` | Sweep progress + discovered hosts |
+| `POST /api/discovery/cancel` | Cancel the running sweep |
+| `DELETE /api/discovery/hosts` | Clear all discovered hosts (204) |
+| `DELETE /api/discovery/hosts/{ip}` | Remove one discovered host (204) |
+| `GET /api/topology` | Topology graph with live status merged in |
+| `PUT /api/topology` | Save the graph (live fields stripped) |
+| `POST /api/topology/auto` | Auto-build from targets `{include_discovered}` |
+| `DELETE /api/topology` | Clear the map |
+
+Interactive docs at `/docs` (auto-generated by FastAPI).
+
+## Tests
+
+```bash
+cd backend
+pytest -q
+```
+
+Tests cover ping-output parsing (Windows + Linux formats) and the alert state machine
+(down-after-threshold, recovery, latency alerts) using a temporary database — no network required.
+
+---
+
+## Scaling up (the "real production" path)
+
+This project deliberately starts simple so you can run it anywhere. Each step below is
+an isolated, well-documented upgrade — great resume talking points:
+
+1. **TimescaleDB / Postgres instead of SQLite.** Only `backend/app/database.py` knows about
+   the DB. Swap the connection + schema for Postgres/Timescale hypertables and the rest of
+   the app is unchanged. This teaches time-series databases and migration design.
+2. **SNMPv3 + traps.** SNMP polling is built in (see below). Next: add SNMPv3 (authenticated/encrypted)
+   and SNMP trap reception for device-initiated alerts — directly relevant to your CCNA/server work.
+3. **Notifications.** Built in — see [Notifications](#notifications-alerting-that-reaches-you).
+   Next: per-channel routing rules (e.g. only page Telegram for "down", Slack for latency) and
+   alert silencing/maintenance windows.
+4. **Auth + multi-user.** Add API keys / OAuth and per-user target sets.
+5. **Deploy.** Backend on a small VPS (Docker), frontend on Vercel — a live demo link on your resume.
+
+## What I learned
+
+- Designing a **layered backend** (collector → storage → alerting → API) with clean separation.
+- **Async Python**: keeping an event loop responsive while running blocking I/O in threads.
+- **Time-series data modeling**, indexing, and retention/pruning.
+- A **threshold alert state machine** with hysteresis (consecutive samples) to avoid flapping.
+- **Alert delivery** across multiple channels with non-blocking dispatch, per-channel failure isolation, recovery notices, and **write-only secrets** (redacted in API responses).
+- **Time-series downsampling**: hourly uptime rollups + retention so long-term SLA math survives raw-sample pruning.
+- **Runtime configuration**: making the database the source of truth (file/env as seed/defaults) so targets and settings change live without a restart.
+- Building a **typed, polling React dashboard** with Recharts.
+- **CIDR subnet math** and a semaphore-bounded, cancelable **async ping sweep** with polled progress.
+- **Interactive SVG editing**: pan/zoom coordinate transforms, pointer capture, force-directed layout, and exporting the live canvas to SVG/PNG/JSON.
+- **Containerization** (multi-stage Docker builds) and **CI** (tests + typecheck + build).
+
+## License
+
+MIT — free to use, learn from, and build on.

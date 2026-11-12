@@ -1,0 +1,168 @@
+"""Subnet discovery — a gentle ICMP ping-sweep that finds live hosts on a range.
+
+Learning notes
+--------------
+A "ping sweep" walks every address in a subnet and sends one ICMP echo to each.
+Hosts that reply are alive. This is the classic first step of network inventory:
+you point it at an authorized range (e.g. 192.168.1.0/24) and it reports which IPs
+respond, their round-trip latency, and — best effort — their reverse-DNS name.
+
+Design choices that keep it safe and responsive:
+  * Bounded concurrency (a semaphore) so we never flood the network or spawn a
+    thousand subprocesses at once. Default 24 in flight, 1s timeout per host.
+  * A hard cap of MAX_HOSTS addresses; bigger ranges are rejected, not scanned.
+  * The sweep runs as a background asyncio task. Blocking work (the ping
+    subprocess, reverse DNS) is pushed to threads via asyncio.to_thread, so the
+    API stays responsive and the UI can poll live progress.
+  * One sweep at a time; it can be cancelled, and results persist in the DB so
+    they survive a restart and can be promoted into monitored targets.
+
+Only sweep networks you are authorized to scan.
+"""
+import asyncio
+import ipaddress
+import logging
+import socket
+import time
+
+from . import database as db
+from .collector import ping_host
+
+log = logging.getLogger("discovery")
+
+MAX_HOSTS = 1024
+DEFAULT_CONCURRENCY = 24
+DEFAULT_TIMEOUT = 1
+
+_state: dict | None = None
+_task: asyncio.Task | None = None
+_cancel: asyncio.Event | None = None
+
+
+def parse_network(cidr: str) -> list[str]:
+    """Validate a CIDR and return the list of host addresses to probe.
+
+    Rejects non-IPv4 and ranges larger than MAX_HOSTS so a typo like /8 can never
+    launch a huge sweep. strict=False accepts 192.168.1.5/24 (host bits set).
+    """
+    cidr = (cidr or "").strip()
+    if not cidr:
+        raise ValueError("Enter a CIDR range, e.g. 192.168.1.0/24")
+    try:
+        net = ipaddress.ip_network(cidr, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"Invalid CIDR '{cidr}': {exc}") from exc
+    if net.version != 4:
+        raise ValueError("Only IPv4 ranges are supported for discovery.")
+    if net.num_addresses > MAX_HOSTS:
+        raise ValueError(
+            f"Range too large ({net.num_addresses} addresses). "
+            f"Use a /22 or smaller (max {MAX_HOSTS} hosts)."
+        )
+    hosts = [str(ip) for ip in net.hosts()]
+    return hosts or [str(net.network_address)]
+
+
+def _reverse_dns(ip: str) -> str | None:
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except OSError:
+        return None
+
+
+def _snapshot() -> dict | None:
+    if _state is None:
+        return None
+    keys = ("id", "cidr", "status", "total", "scanned", "found",
+            "started_at", "finished_at", "error", "concurrency", "timeout")
+    return {k: _state[k] for k in keys}
+
+
+async def start_scan(cidr: str, concurrency: int = DEFAULT_CONCURRENCY,
+                     timeout: int = DEFAULT_TIMEOUT) -> dict:
+    """Begin a sweep. Must be called from the running event loop (async endpoint)."""
+    global _state, _task, _cancel
+    if _state and _state["status"] == "running":
+        raise RuntimeError("A sweep is already running — cancel it first.")
+    hosts = parse_network(cidr)
+    concurrency = max(1, min(int(concurrency), 128))
+    timeout = max(1, min(int(timeout), 5))
+    network = str(ipaddress.ip_network(cidr, strict=False))
+    scan_id = db.create_scan(network, len(hosts))
+    _cancel = asyncio.Event()
+    _state = {
+        "id": scan_id, "cidr": network, "status": "running", "total": len(hosts),
+        "scanned": 0, "found": 0, "started_at": time.time(), "finished_at": None,
+        "error": None, "concurrency": concurrency, "timeout": timeout,
+    }
+    _task = asyncio.create_task(_run(hosts, concurrency, timeout))
+    return _snapshot()
+
+
+async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
+    global _state
+    sem = asyncio.Semaphore(concurrency)
+
+    async def probe(ip: str) -> None:
+        if _cancel.is_set():
+            return
+        async with sem:
+            if _cancel.is_set():
+                return
+            up, latency = await asyncio.to_thread(ping_host, ip, timeout)
+            _state["scanned"] += 1
+            if up:
+                hostname = await asyncio.to_thread(_reverse_dns, ip)
+                db.upsert_discovered_host(ip, hostname, latency, _state["id"])
+                _state["found"] += 1
+
+    try:
+        await asyncio.gather(*(probe(ip) for ip in hosts))
+        _state["status"] = "cancelled" if _cancel.is_set() else "done"
+    except asyncio.CancelledError:
+        _state["status"] = "cancelled"
+        raise
+    except Exception as exc:  # surface unexpected failures to the UI
+        _state["status"] = "error"
+        _state["error"] = f"{type(exc).__name__}: {exc}"
+        log.exception("Discovery sweep failed")
+    finally:
+        _state["finished_at"] = time.time()
+        db.finish_scan(_state["id"], _state["status"], _state["scanned"], _state["found"])
+
+
+def cancel() -> dict | None:
+    if _state and _state["status"] == "running" and _cancel is not None:
+        _cancel.set()
+    return _snapshot()
+
+
+def status() -> dict:
+    """Live progress (in memory) + persisted discovered hosts, flagged if monitored."""
+    scan = _snapshot() or db.latest_scan()
+    hosts = db.list_discovered_hosts()
+    monitored = {t["address"] for t in db.list_targets()}
+    for h in hosts:
+        h["monitored"] = h["ip"] in monitored
+    return {"scan": scan, "hosts": hosts}
+
+
+def clear_hosts() -> None:
+    db.clear_discovered_hosts()
+
+
+def delete_host(ip: str) -> None:
+    db.delete_discovered_host(ip)
+
+
+async def shutdown() -> None:
+    global _task
+    if _cancel is not None:
+        _cancel.set()
+    if _task is not None:
+        _task.cancel()
+        try:
+            await _task
+        except (asyncio.CancelledError, Exception):
+            pass
+    _task = None

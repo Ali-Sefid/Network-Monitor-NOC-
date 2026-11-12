@@ -1,0 +1,49 @@
+# Monitoring targets. Edit this file to watch your own network.
+# type = "ping" | "http" | "host" | "snmp"
+#   ping -> ICMP reachability + latency (address = IP or hostname)
+#   http -> HTTP(S) status + latency (address = full URL)
+#   host -> local machine CPU/memory (address ignored)
+#   snmp -> device health via SNMP (name/uptime/CPU/interfaces)
+#          transport = "mock" for the simulated device, or "pysnmp" for real gear.
+#          For real gear: address = device IP, optional community/port (read-only!).
+#
+# Real-world ideas for your company/lab:
+#   - your default gateway / router LAN IP
+#   - a managed switch management IP
+#   - an internal server (web app, file server, AD controller)
+
+[[targets]]
+name = "Cloudflare DNS"
+type = "ping"
+address = "1.1.1.1"
+
+[[targets]]
+name = "Google DNS"
+type = "ping"
+address = "8.8.8.8"
+
+[[targets]]
+name = "Example HTTPS"
+type = "http"
+address = "https://example.com"
+
+[[targets]]
+name = "This machine"
+type = "host"
+address = "localhost"
+
+# Simulated SNMP switch — practice without hardware.
+[[targets]]
+name = "Core Switch (SNMP)"
+type = "snmp"
+address = "mock-core-sw"
+transport = "mock"
+
+# Real SNMP device — uncomment, set the IP and a READ-ONLY community string.
+# [[targets]]
+# name = "Office Switch"
+# type = "snmp"
+# address = "192.168.1.2"
+# transport = "pysnmp"
+# community = "public"
+# port = 161
