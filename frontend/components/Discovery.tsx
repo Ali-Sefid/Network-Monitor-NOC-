@@ -4,9 +4,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 import {
-  cancelCDP, cancelDeepScan, cancelDiscovery, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery,
-  startCDP, startDeepScan, startDiscovery, type CDPNeighbor, type CDPState, type DeepScanState,
-  type DiscoveredHost, type OpenPort, type ScanState,
+  cancelCDP, cancelDeepScan, cancelDiscovery, cancelLLDP, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery,
+  startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
+  type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanState,
 } from "@/lib/api";
 
 const PRESETS = ["192.168.1.0/24", "192.168.0.0/24", "10.0.0.0/24", "172.16.0.0/24"];
@@ -89,6 +89,13 @@ export default function Discovery({
   const [cdpCommunity, setCdpCommunity] = useState("public");
   const [cdpMock, setCdpMock] = useState(false);
   const [cdpAuthorized, setCdpAuthorized] = useState(false);
+  const [lldpScan, setLldpScan] = useState<LLDPState | null>(null);
+  const [lldpNeighbors, setLldpNeighbors] = useState<LLDPNeighbor[]>([]);
+  const [showLldp, setShowLldp] = useState(false);
+  const [lldpDevice, setLldpDevice] = useState("10.0.0.1");
+  const [lldpCommunity, setLldpCommunity] = useState("public");
+  const [lldpMock, setLldpMock] = useState(false);
+  const [lldpAuthorized, setLldpAuthorized] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -99,6 +106,8 @@ export default function Discovery({
       setNmapAvailable(d.nmap_available);
       setCdpScan(d.cdp);
       setCdpNeighbors(d.cdp_neighbors);
+      setLldpScan(d.lldp);
+      setLldpNeighbors(d.lldp_neighbors);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Cannot reach the discovery API");
     }
@@ -125,6 +134,7 @@ export default function Discovery({
   const running = scan?.status === "running";
   const deepRunning = deepScan?.status === "running";
   const cdpRunning = cdpScan?.status === "running";
+  const lldpRunning = lldpScan?.status === "running";
 
   const start = async () => {
     setBusy(true); setError(null);
@@ -176,6 +186,24 @@ export default function Discovery({
 
   const cancelCdp = async () => {
     try { await cancelCDP(); await load(); notify("CDP query cancelled", "info"); }
+    catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
+  };
+
+  const startLldp = async () => {
+    setBusy(true); setError(null);
+    try {
+      const s = await startLLDP(lldpDevice.trim(), {
+        community: lldpCommunity.trim() || undefined, mock: lldpMock,
+      });
+      setLldpScan(s); setShowLldp(true);
+      notify(`Querying LLDP on ${s.device} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start the LLDP query");
+    } finally { setBusy(false); }
+  };
+
+  const cancelLldp = async () => {
+    try { await cancelLLDP(); await load(); notify("LLDP query cancelled", "info"); }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 
@@ -491,6 +519,98 @@ export default function Discovery({
                       <span className="cdp-cell cdp-plat">{n.platform || "—"}</span>
                       <span className="cdp-cell cdp-caps">
                         {n.capabilities.map((c) => <span key={c} className="cdp-cap">{c}</span>)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="dis-deep dis-lldp">
+            <div className="dis-deep-head">
+              <span className="dis-deep-ico lldp-ico"><Icon name="network" size={18} /></span>
+              <div className="dis-deep-title">
+                <h3>LLDP neighbors <span className="dis-deep-badge lldp-badge">802.1AB</span></h3>
+                <p>Read a device&apos;s LLDP remote table over SNMP (read-only)</p>
+              </div>
+              <button className={`chip ${showLldp ? "active" : ""}`} onClick={() => setShowLldp((v) => !v)} aria-expanded={showLldp}>
+                <Icon name="sliders" size={13} />{showLldp ? "Hide options" : "Options"}
+              </button>
+            </div>
+
+            <div className="dis-deep-warn">
+              <Icon name="alert-triangle" size={15} />
+              <span>LLDP is the vendor-neutral Layer-2 discovery standard (IEEE 802.1AB). We read the device&apos;s remote table via SNMP (GET only, never writes). Only query devices you manage.</span>
+            </div>
+
+            {showLldp && (
+              <div className="dis-deep-opts lldp-opts">
+                <div className="field">
+                  <label htmlFor="lldp-device">Device IP</label>
+                  <input id="lldp-device" className="input" value={lldpDevice} onChange={(e) => setLldpDevice(e.target.value)}
+                    placeholder="10.0.0.1" spellCheck={false} disabled={lldpRunning} />
+                </div>
+                <div className="field">
+                  <label htmlFor="lldp-community">SNMP community</label>
+                  <input id="lldp-community" className="input" value={lldpCommunity} onChange={(e) => setLldpCommunity(e.target.value)}
+                    placeholder="public" spellCheck={false} disabled={lldpRunning} />
+                </div>
+                <label className="dis-deep-check"><input type="checkbox" checked={lldpMock} onChange={(e) => setLldpMock(e.target.checked)} disabled={lldpRunning} />Mock mode <span className="dis-flag">no device needed</span></label>
+              </div>
+            )}
+
+            {lldpScan && (
+              <div className={`dis-progress st-${lldpScan.status} dis-deep-progress`}>
+                <div className="dis-progress-top">
+                  <span className={`dis-status ${lldpScan.status}`}>
+                    {lldpRunning && <span className="dis-radar" aria-hidden="true" />}
+                    <span className="dot" />{statusLabel(lldpScan.status)}
+                  </span>
+                  <span className="dis-cidr-tag"><Icon name="network" size={13} />{lldpScan.device}</span>
+                  <span className={`dis-mode ${lldpScan.mode}`}>{lldpScan.mode === "mock" ? "mock" : "snmp"}</span>
+                  <div className="dis-progress-spacer" />
+                  <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(lldpScan)}</span>
+                  <span className="dis-meta found"><Icon name="check-circle" size={13} />{lldpScan.found} neighbors</span>
+                </div>
+                {lldpScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{lldpScan.error}</div>}
+              </div>
+            )}
+
+            <div className="dis-deep-foot">
+              <label className="dis-deep-auth">
+                <input type="checkbox" checked={lldpAuthorized} onChange={(e) => setLldpAuthorized(e.target.checked)} disabled={lldpRunning} />
+                I manage this device / am authorized to query it
+              </label>
+              {lldpRunning ? (
+                <button className="btn danger" onClick={cancelLldp}><Icon name="pause" size={16} />Cancel LLDP query</button>
+              ) : (
+                <button className="btn success" onClick={startLldp} disabled={busy || !lldpDevice.trim() || !lldpAuthorized}>
+                  <Icon name="network" size={16} />Query LLDP
+                </button>
+              )}
+            </div>
+
+            {lldpNeighbors.length > 0 && (
+              <div className="lldp-table" role="table" aria-label="LLDP neighbors">
+                <div className="lldp-row lldp-head" role="row">
+                  <span className="lldp-cell">Local port</span>
+                  <span className="lldp-cell">Neighbor</span>
+                  <span className="lldp-cell">Remote port</span>
+                  <span className="lldp-cell">Mgmt IP</span>
+                  <span className="lldp-cell">Chassis ID</span>
+                  <span className="lldp-cell">Capabilities</span>
+                </div>
+                <div className="lldp-body">
+                  {lldpNeighbors.map((n) => (
+                    <div key={n.id} className="lldp-row" role="row">
+                      <span className="lldp-cell mono">{n.local_port}</span>
+                      <span className="lldp-cell lldp-dev" title={n.sys_desc || undefined}>{n.neighbor_device}</span>
+                      <span className="lldp-cell mono">{n.neighbor_port || "—"}</span>
+                      <span className="lldp-cell mono">{n.neighbor_ip || "—"}</span>
+                      <span className="lldp-cell mono lldp-chassis">{n.chassis_id || "—"}</span>
+                      <span className="lldp-cell lldp-caps">
+                        {n.capabilities.map((c) => <span key={c} className="lldp-cap">{c}</span>)}
                       </span>
                     </div>
                   ))}

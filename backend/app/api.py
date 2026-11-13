@@ -12,6 +12,7 @@ from . import database as db
 from . import bandwidth
 from . import cdp
 from . import discovery
+from . import lldp
 from . import nmap_scan
 from . import notifications
 from . import runtime
@@ -304,6 +305,47 @@ def get_cdp():
 @router.delete("/discovery/cdp/neighbors", status_code=204)
 def clear_cdp():
     db.clear_cdp_neighbors()
+
+
+# --- LLDP neighbor discovery (read-only SNMP LLDP-MIB query of one device) ---
+
+class LLDPPayload(BaseModel):
+    device: str
+    community: str | None = None
+    port: int | None = None
+    mock: bool = False
+    timeout: int | None = None
+
+
+@router.post("/discovery/lldp")
+async def start_lldp(payload: LLDPPayload):
+    try:
+        return await lldp.start_lldp_scan(
+            payload.device,
+            community=payload.community,
+            port=payload.port,
+            mock=payload.mock,
+            timeout=payload.timeout or lldp.DEFAULT_TIMEOUT,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.post("/discovery/lldp/cancel")
+def cancel_lldp():
+    return lldp.cancel()
+
+
+@router.get("/discovery/lldp")
+def get_lldp():
+    return {"lldp": lldp.status(), "neighbors": db.list_lldp_neighbors()}
+
+
+@router.delete("/discovery/lldp/neighbors", status_code=204)
+def clear_lldp():
+    db.clear_lldp_neighbors()
 
 
 # --- Topology / rack map ---

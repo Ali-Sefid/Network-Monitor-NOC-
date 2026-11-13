@@ -33,6 +33,10 @@ A project that bridges **IT infrastructure** (networking, servers) with
 |---|
 | ![CDP neighbors](docs/screenshots/07-cdp.png) |
 
+| LLDP neighbors — vendor-neutral Layer-2 adjacency |
+|---|
+| ![LLDP neighbors](docs/screenshots/08-lldp.png) |
+
 ---
 
 ## Features
@@ -46,6 +50,7 @@ A project that bridges **IT infrastructure** (networking, servers) with
 - **Subnet discovery** — ping-sweep a CIDR range to find live hosts, then promote them to monitored targets in one click. See [Subnet discovery](#subnet-discovery).
 - **Deep-scan discovery (nmap)** — opt-in port / service / OS enrichment layered on the ping sweep: safe defaults (top ports, connect scan, polite timing, no aggressive scripts), an authorization gate, and a mock mode when nmap isn't installed. See [Deep-scan discovery](#deep-scan-discovery-nmap).
 - **CDP neighbor discovery (Cisco)** — read a device's Cisco Discovery Protocol cache over read-only SNMP (CISCO-CDP-MIB) to see what each port is plugged into: local ↔ remote port, neighbor device/IP, platform, and decoded capabilities. Single-device, authorization-gated, with a mock topology. See [CDP neighbor discovery](#cdp-neighbor-discovery-cisco).
+- **LLDP neighbor discovery (IEEE 802.1AB)** — the vendor-neutral counterpart to CDP: read a device's LLDP remote table over read-only SNMP (LLDP-MIB) for local ↔ remote port, neighbor name/mgmt IP, chassis id, and decoded capabilities across any vendor. Single-device, authorization-gated, with a multi-vendor mock topology. See [LLDP neighbor discovery](#lldp-neighbor-discovery-ieee-8021ab).
 - **Interactive topology map** — drag, connect, and style your network on a live SVG canvas with four auto-layouts, per-device inspectors, and SVG/PNG/JSON export. See [Topology map](#topology-map).
 - **Bandwidth & latency graphs** — per-interface in/out throughput derived from SNMP counter deltas (with wrap/reboot handling), plus latency min/avg/max and selectable time windows. See [Bandwidth & latency](#bandwidth--latency-graphs).
 - **Live dashboard** — target cards, a 60-minute history chart, summary counters, and an alerts panel; polls every 5s.
@@ -392,6 +397,50 @@ capture, joining two MIB tables on an index, and decoding bitmask capabilities.
 
 ---
 
+## LLDP neighbor discovery (IEEE 802.1AB)
+
+CDP only works between Cisco gear. **LLDP (Link Layer Discovery Protocol)** is the
+**vendor-neutral IEEE 802.1AB** standard that does the same job across any mix of switches,
+routers, APs, phones, and servers — Arista, Juniper, Cisco, Ubiquiti, Linux `lldpd`, and so
+on. Like CDP it is Layer 2 (multicast MAC `01:80:C2:00:00:0E`, advertisements ~every 30s),
+so you can't sweep for it across a subnet; you **read a device's LLDP remote table over SNMP**.
+
+Open **Discover → LLDP neighbors**, enter the device's management IP and a read-only SNMP
+community, tick the authorization box, then **Query LLDP**. The backend walks the standard
+**LLDP-MIB** and joins three tables so each row is a full adjacency, not just raw indices:
+
+| Data | OID | MIB |
+|---|---|---|
+| Remote neighbors (indexed by timeMark · localPortNum · remIndex) | `1.0.8802.1.1.2.1.4.1.1` | LLDP-MIB `lldpRemTable` |
+| Local port name (join on localPortNum) | `1.0.8802.1.1.2.1.3.7.1.4` | LLDP-MIB `lldpLocPortTable` |
+| Neighbor management IP (join on timeMark · localPortNum) | `1.0.8802.1.1.2.1.4.2.1.2` | LLDP-MIB `lldpRemManAddrTable` |
+
+Each neighbor row shows **local port ↔ remote port**, the neighbor's system name, management
+IP, **chassis id** (decoded from its subtype — MAC, network address, or text), and decoded
+**capabilities** (Bridge, Router, WLAN AP, Telephone, Station…) from the LLDP capabilities
+bitmask. The management IP lives in a *separate* table keyed by the first two index components,
+so it's correlated back to each neighbor rather than read inline.
+
+**Read-only and safe by design** (same guardrails as CDP):
+
+- **GET / walk only** — never an SNMP SET; LLDP itself is never written or spoofed.
+- **Single device** — the query targets one management IP; CIDR ranges are rejected.
+- **Authorization gate** — the Query button stays disabled until you confirm you manage the device.
+- **Mock mode** — a deterministic six-neighbor, multi-vendor topology (Arista core, Juniper
+  distribution, Cisco edge router, Ubiquiti AP, Poly phone, Linux `lldpd` server) so the feature
+  is demonstrable with no hardware and shows LLDP's vendor-neutral reach.
+
+Under the hood, `backend/app/lldp.py` walks eight `lldpRemTable` columns plus the local-port
+and management-address tables with pysnmp 7, decodes chassis/port ids by subtype (MAC, IPv4/IPv6
+network address, or printable text) and the capabilities bitmask, and stores rows in an
+`lldp_neighbors` table keyed by (device, local port, neighbor, remote port).
+
+Concepts worth stealing: reading a standards-based Layer-2 protocol over SNMP, correlating a
+management-address table by a *partial* index match, and decoding subtype-tagged identifiers
+(the same field can be a MAC, an IP, or a hostname depending on a subtype byte).
+
+---
+
 ## Topology map
 
 Open **Topology** in the top bar for a full-screen, editable map of your network. The graph
@@ -461,6 +510,7 @@ network-monitor/
 │   │   ├── discovery.py    # CIDR ping-sweep background job (bounded, cancelable)
 │   │   ├── nmap_scan.py    # opt-in nmap deep scan (ports/services/OS, safe flags, mock mode)
 │   │   ├── cdp.py          # read-only Cisco CDP cache over SNMP (CISCO-CDP-MIB, mock mode)
+│   │   ├── lldp.py         # read-only LLDP remote table over SNMP (LLDP-MIB, mock mode)
 │   │   ├── bandwidth.py    # SNMP counter deltas -> per-interface bps (wrap/reboot aware)
 │   │   ├── topology.py     # topology graph model + auto-build from targets
 │   │   ├── alerts.py       # threshold alert state machine + recovery
@@ -516,6 +566,10 @@ network-monitor/
 | `GET /api/discovery/cdp` | CDP query state + stored neighbors |
 | `POST /api/discovery/cdp/cancel` | Cancel the running CDP query |
 | `DELETE /api/discovery/cdp/neighbors` | Clear stored CDP neighbors (204) |
+| `POST /api/discovery/lldp` | Query one device's LLDP remote table `{device, community, port, mock, timeout}` |
+| `GET /api/discovery/lldp` | LLDP query state + stored neighbors |
+| `POST /api/discovery/lldp/cancel` | Cancel the running LLDP query |
+| `DELETE /api/discovery/lldp/neighbors` | Clear stored LLDP neighbors (204) |
 | `GET /api/topology` | Topology graph with live status merged in |
 | `PUT /api/topology` | Save the graph (live fields stripped) |
 | `POST /api/topology/auto` | Auto-build from targets `{include_discovered}` |

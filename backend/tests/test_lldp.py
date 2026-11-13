@@ -1,0 +1,181 @@
+"""Tests for LLDP neighbor discovery (pure functions + mocked job — no real SNMP)."""
+import asyncio
+
+import pytest
+
+from app import database as db
+from app import lldp
+from app.config import settings
+
+
+@pytest.fixture()
+def temp_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "lldp.db"))
+    db.init_db()
+    lldp._state = None
+    lldp._task = None
+    lldp._cancel = None
+    yield
+    lldp._state = None
+    lldp._task = None
+    lldp._cancel = None
+
+
+# --- id / address / capability decoding ---
+
+def test_decode_chassis_id_mac_text_network():
+    assert lldp.decode_lldp_id(bytes.fromhex("aabbccddeeff"), 4, "chassis") == "aa:bb:cc:dd:ee:ff"
+    assert lldp.decode_lldp_id(b"sw-01", 6, "chassis") == "sw-01"
+    assert lldp.decode_lldp_id(b"\x01\x0a\x00\x00\x01", 5, "chassis") == "10.0.0.1"
+
+
+def test_decode_port_id_mac_and_text():
+    assert lldp.decode_lldp_id(bytes.fromhex("aabbccddeeff"), 3, "port") == "aa:bb:cc:dd:ee:ff"
+    assert lldp.decode_lldp_id(b"eth0", 5, "port") == "eth0"
+    # non-printable, non-MAC falls back to hex
+    assert lldp.decode_lldp_id(b"\x00\x01\x02", None, "port") == "000102"
+
+
+def test_decode_management_address():
+    assert lldp.decode_management_address(b"\x0a\x00\x00\x02") == "10.0.0.2"
+    assert lldp.decode_management_address(b"\x20\x01\x0d\xb8" + b"\x00" * 12) == "2001:db8::"
+    assert lldp.decode_management_address(None) is None
+
+
+def test_decode_capabilities_lldp_bits():
+    # bit2 Bridge + bit4 Router
+    assert lldp.decode_capabilities(b"\x14") == ["Bridge", "Router"]
+    assert lldp.decode_capabilities(1 << 3) == ["WLAN AP"]
+    assert lldp.decode_capabilities(b"") == []
+    assert lldp.decode_capabilities(None) == []
+
+
+# --- walk parsing / joins ---
+
+def _walks():
+    S = lldp.OID_REM_SYS_NAME
+    w = {c: {} for c in (
+        lldp.OID_REM_SYS_NAME, lldp.OID_REM_SYS_DESC, lldp.OID_REM_CHASSIS_ID,
+        lldp.OID_REM_CHASSIS_SUBTYPE, lldp.OID_REM_PORT_ID, lldp.OID_REM_PORT_SUBTYPE,
+        lldp.OID_REM_PORT_DESC, lldp.OID_REM_CAP_ENABLED)}
+    a = "0.1.1"   # timeMark.localPortNum.remIndex
+    b = "0.2.1"
+    w[lldp.OID_REM_SYS_NAME][f"{S}.{a}"] = "core-sw-01"
+    w[lldp.OID_REM_SYS_DESC][f"{lldp.OID_REM_SYS_DESC}.{a}"] = "Arista DCS-7050"
+    w[lldp.OID_REM_CHASSIS_ID][f"{lldp.OID_REM_CHASSIS_ID}.{a}"] = bytes.fromhex("aabbccddeeff")
+    w[lldp.OID_REM_CHASSIS_SUBTYPE][f"{lldp.OID_REM_CHASSIS_SUBTYPE}.{a}"] = 4
+    w[lldp.OID_REM_PORT_ID][f"{lldp.OID_REM_PORT_ID}.{a}"] = b"Gi1/0/48"
+    w[lldp.OID_REM_PORT_SUBTYPE][f"{lldp.OID_REM_PORT_SUBTYPE}.{a}"] = 5
+    w[lldp.OID_REM_PORT_DESC][f"{lldp.OID_REM_PORT_DESC}.{a}"] = "GigabitEthernet1/0/48"
+    w[lldp.OID_REM_CAP_ENABLED][f"{lldp.OID_REM_CAP_ENABLED}.{a}"] = b"\x14"
+    # second neighbor: no portDesc (falls back to portId), no locPortDesc, no mgmt addr
+    w[lldp.OID_REM_SYS_NAME][f"{S}.{b}"] = "server-01"
+    w[lldp.OID_REM_CHASSIS_ID][f"{lldp.OID_REM_CHASSIS_ID}.{b}"] = b"server-01"
+    w[lldp.OID_REM_CHASSIS_SUBTYPE][f"{lldp.OID_REM_CHASSIS_SUBTYPE}.{b}"] = 6
+    w[lldp.OID_REM_PORT_ID][f"{lldp.OID_REM_PORT_ID}.{b}"] = b"eth0"
+    w[lldp.OID_REM_PORT_SUBTYPE][f"{lldp.OID_REM_PORT_SUBTYPE}.{b}"] = 5
+    w[lldp.OID_REM_CAP_ENABLED][f"{lldp.OID_REM_CAP_ENABLED}.{b}"] = b"\x80"  # Station
+    return w
+
+
+def test_parse_walk_joins_local_port_and_mgmt_ip():
+    loc = {f"{lldp.OID_LOC_PORT_DESC}.1": "GigabitEthernet0/1"}
+    man = {f"{lldp.OID_REM_MAN_ADDR}.0.1.1.1.4.10.0.0.2": b"\x0a\x00\x00\x02"}
+    rows = lldp.parse_lldp_walk(_walks(), loc, man)
+    assert [r["neighbor_device"] for r in rows] == ["core-sw-01", "server-01"]
+    r1 = rows[0]
+    assert r1["local_port"] == "GigabitEthernet0/1"
+    assert r1["neighbor_port"] == "GigabitEthernet1/0/48"   # portDesc preferred
+    assert r1["neighbor_ip"] == "10.0.0.2"
+    assert r1["chassis_id"] == "aa:bb:cc:dd:ee:ff"
+    assert r1["capabilities"] == ["Bridge", "Router"]
+    r2 = rows[1]
+    assert r2["local_port"] == "Port 2"                    # locPortDesc fallback
+    assert r2["neighbor_port"] == "eth0"                   # portId fallback
+    assert r2["neighbor_ip"] is None
+    assert r2["capabilities"] == ["Station"]
+
+
+def test_parse_walk_skips_empty_and_bad_index():
+    w = _walks()
+    w[lldp.OID_REM_SYS_NAME][f"{lldp.OID_REM_SYS_NAME}.0.9"] = "bad-index"   # 2 parts
+    w[lldp.OID_REM_SYS_NAME][f"{lldp.OID_REM_SYS_NAME}.0.3.1"] = ""          # empty name+chassis
+    rows = lldp.parse_lldp_walk(w, {}, {})
+    assert [r["neighbor_device"] for r in rows] == ["core-sw-01", "server-01"]
+
+
+def test_parse_walk_empty_name_falls_back_to_chassis():
+    w = {c: {} for c in (lldp.OID_REM_SYS_NAME, lldp.OID_REM_CHASSIS_ID, lldp.OID_REM_CHASSIS_SUBTYPE)}
+    s = "0.1.1"
+    w[lldp.OID_REM_SYS_NAME][f"{lldp.OID_REM_SYS_NAME}.{s}"] = ""
+    w[lldp.OID_REM_CHASSIS_ID][f"{lldp.OID_REM_CHASSIS_ID}.{s}"] = b"anon-box"
+    w[lldp.OID_REM_CHASSIS_SUBTYPE][f"{lldp.OID_REM_CHASSIS_SUBTYPE}.{s}"] = 6
+    rows = lldp.parse_lldp_walk(w, {}, {})
+    assert rows[0]["neighbor_device"] == "anon-box"
+
+
+# --- mock mode ---
+
+def test_mock_results_deterministic_and_shaped():
+    a = lldp.mock_neighbors("10.0.0.1")
+    b = lldp.mock_neighbors("10.0.0.1")
+    assert a == b
+    assert len(a) == 6
+    assert all(n["chassis_id"] and n["capabilities"] and n["neighbor_ip"] for n in a)
+    assert all({"local_port", "neighbor_device", "neighbor_port"} <= set(n) for n in a)
+
+
+# --- validation / concurrency ---
+
+def test_start_rejects_bad_device(temp_db):
+    for bad in ("", "not-an-ip", "10.0.0.0/24"):
+        with pytest.raises(ValueError):
+            asyncio.run(lldp.start_lldp_scan(bad, mock=True))
+
+
+def test_concurrent_scan_rejected(temp_db):
+    async def go():
+        await lldp.start_lldp_scan("10.0.0.1", mock=True)
+        with pytest.raises(RuntimeError):
+            await lldp.start_lldp_scan("10.0.0.1", mock=True)
+        await lldp._task
+
+    asyncio.run(go())
+
+
+# --- end-to-end mock job + persistence ---
+
+def test_mock_scan_persists_neighbors(temp_db):
+    async def go():
+        snap = await lldp.start_lldp_scan("10.0.0.1", mock=True)
+        assert snap["mode"] == "mock" and snap["status"] == "running"
+        await lldp._task
+
+    asyncio.run(go())
+    assert lldp.status()["status"] == "done"
+    rows = db.list_lldp_neighbors()
+    assert len(rows) == 6
+    assert all(isinstance(r["capabilities"], list) for r in rows)
+    assert all(r["chassis_id"] and r["neighbor_ip"] for r in rows)
+
+
+def test_replace_semantics_and_multi_device(temp_db):
+    db.replace_lldp_neighbors("10.0.0.1", lldp.mock_neighbors("10.0.0.1"))
+    db.replace_lldp_neighbors("10.0.0.1", lldp.mock_neighbors("10.0.0.1")[:2])
+    assert len(db.list_lldp_neighbors("10.0.0.1")) == 2   # replaced, not accumulated
+    db.replace_lldp_neighbors("10.0.0.2", lldp.mock_neighbors("10.0.0.2"))
+    assert len(db.list_lldp_neighbors()) == 2 + 6
+    db.clear_lldp_neighbors()
+    assert db.list_lldp_neighbors() == []
+
+
+def test_init_db_creates_lldp_table(tmp_path, monkeypatch):
+    import sqlite3
+    path = str(tmp_path / "fresh.db")
+    monkeypatch.setattr(settings, "db_path", path)
+    db.init_db()
+    conn = sqlite3.connect(path)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(lldp_neighbors)")]
+    conn.close()
+    assert {"device", "local_port", "neighbor_device", "neighbor_port",
+            "neighbor_ip", "chassis_id", "sys_desc", "capabilities"} <= set(cols)

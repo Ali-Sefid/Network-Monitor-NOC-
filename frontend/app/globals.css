@@ -949,6 +949,24 @@ button { font-family: inherit; }
 .cdp-caps { display: flex; flex-wrap: wrap; gap: 4px; overflow: visible; white-space: normal; }
 .cdp-cap { display: inline-flex; align-items: center; font-size: 10px; font-weight: 700; line-height: 1; color: var(--green); background: rgba(52,211,153,0.1); border: 1px solid rgba(52,211,153,0.24); padding: 3px 6px; border-radius: 6px; white-space: nowrap; }
 
+/* --- LLDP neighbor discovery (read-only SNMP LLDP-MIB, IEEE 802.1AB) --- */
+.dis-lldp { background: linear-gradient(158deg, rgba(167,139,250,0.07), rgba(34,211,238,0.04)); border-color: rgba(167,139,250,0.22); }
+.lldp-ico { color: var(--violet); background: rgba(167,139,250,0.14); border-color: rgba(167,139,250,0.3); }
+.lldp-badge { color: var(--violet); background: rgba(167,139,250,0.14); border-color: rgba(167,139,250,0.3); }
+.lldp-opts { grid-template-columns: 1fr 1fr; }
+.lldp-table { margin-top: 12px; border: 1px solid var(--stroke-2); border-radius: 12px; overflow: hidden; background: rgba(255,255,255,0.02); }
+.lldp-row { display: grid; grid-template-columns: minmax(150px,1.2fr) minmax(110px,1.1fr) minmax(170px,1.8fr) minmax(90px,0.9fr) minmax(140px,1.2fr) minmax(120px,1.2fr); align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--stroke-2); }
+.lldp-row:last-child { border-bottom: none; }
+.lldp-head { background: rgba(255,255,255,0.04); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); }
+.lldp-body { max-height: 260px; overflow-y: auto; }
+.lldp-body .lldp-row { transition: background 0.14s; }
+.lldp-body .lldp-row:hover { background: rgba(255,255,255,0.035); }
+.lldp-cell { font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.lldp-dev { color: var(--ink); font-weight: 600; }
+.lldp-chassis { font-size: 11.5px; }
+.lldp-caps { display: flex; flex-wrap: wrap; gap: 4px; overflow: visible; white-space: normal; }
+.lldp-cap { display: inline-flex; align-items: center; font-size: 10px; font-weight: 700; line-height: 1; color: var(--violet); background: rgba(167,139,250,0.1); border: 1px solid rgba(167,139,250,0.24); padding: 3px 6px; border-radius: 6px; white-space: nowrap; }
+
 /* ============================================================
    TOPOLOGY MAP
    ============================================================ */
@@ -1077,6 +1095,8 @@ button { font-family: inherit; }
   .dis-host, .dis-seen, .dis-svc { display: none; }
   .cdp-row { grid-template-columns: minmax(90px,1fr) minmax(110px,1.3fr) minmax(90px,1fr) minmax(120px,1.2fr); }
   .cdp-row > :nth-child(3), .cdp-row > :nth-child(5) { display: none; }
+  .lldp-row { grid-template-columns: minmax(90px,1fr) minmax(110px,1.3fr) minmax(90px,1fr) minmax(120px,1.2fr); }
+  .lldp-row > :nth-child(3), .lldp-row > :nth-child(5) { display: none; }
 }
 @media (max-width: 640px) {
   .topo-top { gap: 10px; padding: 10px 12px; }
@@ -1096,6 +1116,9 @@ button { font-family: inherit; }
   .cdp-opts { grid-template-columns: 1fr; }
   .cdp-row { grid-template-columns: minmax(80px,1fr) minmax(90px,1.2fr) minmax(100px,1fr); gap: 6px; padding: 8px 10px; }
   .cdp-row > :nth-child(4) { display: none; }
+  .lldp-opts { grid-template-columns: 1fr; }
+  .lldp-row { grid-template-columns: minmax(80px,1fr) minmax(90px,1.2fr) minmax(100px,1fr); gap: 6px; padding: 8px 10px; }
+  .lldp-row > :nth-child(4) { display: none; }
   .ts-layouts { grid-template-columns: 1fr 1fr; }
 }
 

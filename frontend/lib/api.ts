@@ -282,6 +282,31 @@ export interface CDPState {
   port: number;
 }
 
+export interface LLDPNeighbor {
+  id: number;
+  device: string;
+  local_port: string;
+  neighbor_device: string;
+  neighbor_port: string;
+  neighbor_ip: string | null;
+  chassis_id: string;
+  sys_desc: string;
+  capabilities: string[];
+  seen_at: number;
+}
+
+export interface LLDPState {
+  id: number;
+  device: string;
+  status: ScanStatus;
+  found: number;
+  started_at: number;
+  finished_at: number | null;
+  error: string | null;
+  mode: "snmp" | "mock";
+  port: number;
+}
+
 export interface DiscoveryResponse {
   scan: ScanState | null;
   hosts: DiscoveredHost[];
@@ -289,6 +314,8 @@ export interface DiscoveryResponse {
   nmap_available: boolean;
   cdp: CDPState | null;
   cdp_neighbors: CDPNeighbor[];
+  lldp: LLDPState | null;
+  lldp_neighbors: LLDPNeighbor[];
 }
 
 export const fetchDiscovery = () => get<DiscoveryResponse>("/api/discovery");
@@ -308,6 +335,11 @@ export const startCDP = (device: string, opts: {
 }) => send<CDPState>("POST", "/api/discovery/cdp", { device, ...opts });
 export const cancelCDP = () => send<CDPState | null>("POST", "/api/discovery/cdp/cancel");
 export const clearCDP = () => send<void>("DELETE", "/api/discovery/cdp/neighbors");
+export const startLLDP = (device: string, opts: {
+  community?: string; port?: number; mock?: boolean; timeout?: number;
+}) => send<LLDPState>("POST", "/api/discovery/lldp", { device, ...opts });
+export const cancelLLDP = () => send<LLDPState | null>("POST", "/api/discovery/lldp/cancel");
+export const clearLLDP = () => send<void>("DELETE", "/api/discovery/lldp/neighbors");
 
 // --- Topology / rack map ---
 
