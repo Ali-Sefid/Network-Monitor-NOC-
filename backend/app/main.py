@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import database as db
+from . import cdp
 from . import discovery
 from . import nmap_scan
 from . import notifications
@@ -36,6 +37,7 @@ async def lifespan(app: FastAPI):
         await task
         await discovery.shutdown()
         await nmap_scan.shutdown()
+        await cdp.shutdown()
         notifications.shutdown()
 
 

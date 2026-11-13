@@ -93,6 +93,21 @@ CREATE TABLE IF NOT EXISTS discovered_hosts (
     os_guess    TEXT,
     deep_scanned_at REAL
 );
+
+CREATE TABLE IF NOT EXISTS cdp_neighbors (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    device          TEXT NOT NULL,
+    local_port      TEXT NOT NULL,
+    neighbor_device TEXT NOT NULL,
+    neighbor_port   TEXT NOT NULL DEFAULT '',
+    neighbor_ip     TEXT,
+    platform        TEXT NOT NULL DEFAULT '',
+    version         TEXT NOT NULL DEFAULT '',
+    capabilities    TEXT NOT NULL DEFAULT '[]',
+    seen_at         REAL NOT NULL,
+    UNIQUE(device, local_port, neighbor_device, neighbor_port)
+);
+CREATE INDEX IF NOT EXISTS idx_cdp_device ON cdp_neighbors(device);
 """
 
 
@@ -512,6 +527,48 @@ def delete_discovered_host(ip: str) -> None:
 def clear_discovered_hosts() -> None:
     with get_conn() as conn:
         conn.execute("DELETE FROM discovered_hosts")
+
+
+# --- CDP neighbors (read-only SNMP cache of a device's directly-connected peers) ---
+
+def replace_cdp_neighbors(device: str, neighbors: list[dict]) -> None:
+    """Store a fresh CDP cache snapshot for one device (replace, not accumulate)."""
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM cdp_neighbors WHERE device=?", (device,))
+        for n in neighbors:
+            conn.execute(
+                "INSERT INTO cdp_neighbors(device, local_port, neighbor_device, neighbor_port, "
+                "neighbor_ip, platform, version, capabilities, seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (device, n.get("local_port", ""), n.get("neighbor_device", ""),
+                 n.get("neighbor_port", ""), n.get("neighbor_ip"), n.get("platform", ""),
+                 n.get("version", ""), json.dumps(n.get("capabilities", [])), now),
+            )
+
+
+def list_cdp_neighbors(device: str | None = None) -> list[dict]:
+    with get_conn() as conn:
+        if device:
+            rows = conn.execute(
+                "SELECT * FROM cdp_neighbors WHERE device=? ORDER BY local_port, neighbor_device",
+                (device,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM cdp_neighbors ORDER BY device, local_port, neighbor_device").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["capabilities"] = json.loads(d["capabilities"])
+        except json.JSONDecodeError:
+            d["capabilities"] = []
+        out.append(d)
+    return out
+
+
+def clear_cdp_neighbors() -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM cdp_neighbors")
 
 
 # --- Topology graph (stored as one JSON blob in `settings`, like notification config) ---

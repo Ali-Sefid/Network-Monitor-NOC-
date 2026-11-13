@@ -257,11 +257,38 @@ export interface DeepScanState {
   options: DeepScanOptions;
 }
 
+export interface CDPNeighbor {
+  id: number;
+  device: string;
+  local_port: string;
+  neighbor_device: string;
+  neighbor_port: string;
+  neighbor_ip: string | null;
+  platform: string;
+  version: string;
+  capabilities: string[];
+  seen_at: number;
+}
+
+export interface CDPState {
+  id: number;
+  device: string;
+  status: ScanStatus;
+  found: number;
+  started_at: number;
+  finished_at: number | null;
+  error: string | null;
+  mode: "snmp" | "mock";
+  port: number;
+}
+
 export interface DiscoveryResponse {
   scan: ScanState | null;
   hosts: DiscoveredHost[];
   deep_scan: DeepScanState | null;
   nmap_available: boolean;
+  cdp: CDPState | null;
+  cdp_neighbors: CDPNeighbor[];
 }
 
 export const fetchDiscovery = () => get<DiscoveryResponse>("/api/discovery");
@@ -276,6 +303,11 @@ export const cancelDeepScan = () => send<DeepScanState | null>("POST", "/api/dis
 export const clearDiscovered = () => send<void>("DELETE", "/api/discovery/hosts");
 export const deleteDiscovered = (ip: string) =>
   send<void>("DELETE", `/api/discovery/hosts/${encodeURIComponent(ip)}`);
+export const startCDP = (device: string, opts: {
+  community?: string; port?: number; mock?: boolean; timeout?: number;
+}) => send<CDPState>("POST", "/api/discovery/cdp", { device, ...opts });
+export const cancelCDP = () => send<CDPState | null>("POST", "/api/discovery/cdp/cancel");
+export const clearCDP = () => send<void>("DELETE", "/api/discovery/cdp/neighbors");
 
 // --- Topology / rack map ---
 

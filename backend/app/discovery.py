@@ -139,6 +139,7 @@ def cancel() -> dict | None:
 
 def status() -> dict:
     """Live progress (in memory) + persisted discovered hosts, flagged if monitored."""
+    from . import cdp  # lazy import: cdp imports database only, but keep parity with nmap
     from . import nmap_scan  # lazy import: nmap_scan imports parse_network from here
     scan = _snapshot() or db.latest_scan()
     hosts = db.list_discovered_hosts()
@@ -146,7 +147,8 @@ def status() -> dict:
     for h in hosts:
         h["monitored"] = h["ip"] in monitored
     return {"scan": scan, "hosts": hosts, "deep_scan": nmap_scan.status(),
-            "nmap_available": nmap_scan.nmap_available()}
+            "nmap_available": nmap_scan.nmap_available(),
+            "cdp": cdp.status(), "cdp_neighbors": db.list_cdp_neighbors()}
 
 
 def clear_hosts() -> None:

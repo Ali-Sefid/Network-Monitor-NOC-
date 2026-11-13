@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from . import database as db
 from . import bandwidth
+from . import cdp
 from . import discovery
 from . import nmap_scan
 from . import notifications
@@ -262,6 +263,47 @@ def cancel_deep_scan():
 @router.get("/discovery/deepscan")
 def get_deep_scan():
     return {"deep_scan": nmap_scan.status(), "nmap_available": nmap_scan.nmap_available()}
+
+
+# --- CDP neighbor discovery (read-only SNMP CISCO-CDP-MIB query of one device) ---
+
+class CDPPayload(BaseModel):
+    device: str
+    community: str | None = None
+    port: int | None = None
+    mock: bool = False
+    timeout: int | None = None
+
+
+@router.post("/discovery/cdp")
+async def start_cdp(payload: CDPPayload):
+    try:
+        return await cdp.start_cdp_scan(
+            payload.device,
+            community=payload.community,
+            port=payload.port,
+            mock=payload.mock,
+            timeout=payload.timeout or cdp.DEFAULT_TIMEOUT,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.post("/discovery/cdp/cancel")
+def cancel_cdp():
+    return cdp.cancel()
+
+
+@router.get("/discovery/cdp")
+def get_cdp():
+    return {"cdp": cdp.status(), "neighbors": db.list_cdp_neighbors()}
+
+
+@router.delete("/discovery/cdp/neighbors", status_code=204)
+def clear_cdp():
+    db.clear_cdp_neighbors()
 
 
 # --- Topology / rack map ---

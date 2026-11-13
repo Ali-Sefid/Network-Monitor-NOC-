@@ -29,6 +29,10 @@ A project that bridges **IT infrastructure** (networking, servers) with
 |---|
 | ![Deep scan](docs/screenshots/06-deepscan.png) |
 
+| CDP neighbors — Cisco Layer-2 adjacency |
+|---|
+| ![CDP neighbors](docs/screenshots/07-cdp.png) |
+
 ---
 
 ## Features
@@ -41,6 +45,7 @@ A project that bridges **IT infrastructure** (networking, servers) with
 - **War-room mode** — a full-screen wall display that auto-rotates a spotlight across targets with live KPIs, an alert ticker, and pause/fullscreen controls.
 - **Subnet discovery** — ping-sweep a CIDR range to find live hosts, then promote them to monitored targets in one click. See [Subnet discovery](#subnet-discovery).
 - **Deep-scan discovery (nmap)** — opt-in port / service / OS enrichment layered on the ping sweep: safe defaults (top ports, connect scan, polite timing, no aggressive scripts), an authorization gate, and a mock mode when nmap isn't installed. See [Deep-scan discovery](#deep-scan-discovery-nmap).
+- **CDP neighbor discovery (Cisco)** — read a device's Cisco Discovery Protocol cache over read-only SNMP (CISCO-CDP-MIB) to see what each port is plugged into: local ↔ remote port, neighbor device/IP, platform, and decoded capabilities. Single-device, authorization-gated, with a mock topology. See [CDP neighbor discovery](#cdp-neighbor-discovery-cisco).
 - **Interactive topology map** — drag, connect, and style your network on a live SVG canvas with four auto-layouts, per-device inspectors, and SVG/PNG/JSON export. See [Topology map](#topology-map).
 - **Bandwidth & latency graphs** — per-interface in/out throughput derived from SNMP counter deltas (with wrap/reboot handling), plus latency min/avg/max and selectable time windows. See [Bandwidth & latency](#bandwidth--latency-graphs).
 - **Live dashboard** — target cards, a 60-minute history chart, summary counters, and an alerts panel; polls every 5s.
@@ -346,6 +351,47 @@ scan modes, bounding a dual-use tool with safe defaults, and computing enrichmen
 
 ---
 
+## CDP neighbor discovery (Cisco)
+
+Deep scan tells you what a host *is*; **CDP** tells you what it's *plugged into*. Cisco's
+**CDP (Cisco Discovery Protocol)** is a Layer-2 protocol: neighbors periodically multicast
+small advertisements (~every 60s) out of each interface, and each device keeps them in a
+**CDP cache**. Because it runs at Layer 2 (multicast MAC `01:00:0C:CC:CC:CC`, not IP), you
+can't "scan" for CDP across a subnet — instead you **read a device's cache over SNMP**.
+
+Open **Discover → CDP neighbors**, enter the device's management IP and a read-only SNMP
+community, tick the authorization box, then **Query CDP**. The backend walks the
+**CISCO-CDP-MIB** `cdpCacheTable` and joins it to IF-MIB `ifDescr` so each row shows the
+*local port name*, not just an interface index:
+
+| Data | OID | MIB |
+|---|---|---|
+| CDP cache (indexed by local ifIndex + neighbor) | `1.3.6.1.4.1.9.9.23.1.2.1.1` | CISCO-CDP-MIB |
+| Local port name (join) | `1.3.6.1.2.1.2.2.1.2` | IF-MIB |
+
+Each neighbor row shows **local port ↔ remote port**, the neighbor's device id, management
+IP, platform (e.g. `Cisco C9300`), software version, and decoded **capabilities** (Router,
+Switch, Phone, Host…) from the CDP capabilities bitmask — a ready-made adjacency table for
+drawing or verifying your physical topology.
+
+**Read-only and safe by design:**
+
+- **GET / walk only** — never an SNMP SET; CDP itself is never written or spoofed.
+- **Single device** — the query targets one management IP; CIDR ranges are rejected, so it
+  can't accidentally sweep a whole network.
+- **Authorization gate** — the Query button stays disabled until you confirm you manage the device.
+- **Mock mode** — a deterministic five-neighbor topology (edge router, two access switches,
+  an IP phone, an AP) so the feature is demonstrable with no Cisco hardware.
+
+Under the hood, `backend/app/cdp.py` walks seven `cdpCacheTable` columns plus `ifDescr` with
+pysnmp 7, decodes the raw address octets (IPv4/IPv6) and the capabilities bitmask, and stores
+rows in a `cdp_neighbors` table keyed by (device, local port, neighbor, remote port).
+
+Concepts worth stealing: reading a Layer-2 protocol's cache over SNMP instead of packet
+capture, joining two MIB tables on an index, and decoding bitmask capabilities.
+
+---
+
 ## Topology map
 
 Open **Topology** in the top bar for a full-screen, editable map of your network. The graph
@@ -414,6 +460,7 @@ network-monitor/
 │   │   ├── collector.py    # ping / http / host / service checks
 │   │   ├── discovery.py    # CIDR ping-sweep background job (bounded, cancelable)
 │   │   ├── nmap_scan.py    # opt-in nmap deep scan (ports/services/OS, safe flags, mock mode)
+│   │   ├── cdp.py          # read-only Cisco CDP cache over SNMP (CISCO-CDP-MIB, mock mode)
 │   │   ├── bandwidth.py    # SNMP counter deltas -> per-interface bps (wrap/reboot aware)
 │   │   ├── topology.py     # topology graph model + auto-build from targets
 │   │   ├── alerts.py       # threshold alert state machine + recovery
@@ -465,6 +512,10 @@ network-monitor/
 | `POST /api/discovery/deepscan` | Start an nmap deep scan `{cidr, top_ports, service_detection, os_detection, timing, mock}` |
 | `GET /api/discovery/deepscan` | Deep-scan progress/state + whether nmap is installed |
 | `POST /api/discovery/deepscan/cancel` | Cancel the running deep scan |
+| `POST /api/discovery/cdp` | Query one device's CDP cache `{device, community, port, mock, timeout}` |
+| `GET /api/discovery/cdp` | CDP query state + stored neighbors |
+| `POST /api/discovery/cdp/cancel` | Cancel the running CDP query |
+| `DELETE /api/discovery/cdp/neighbors` | Clear stored CDP neighbors (204) |
 | `GET /api/topology` | Topology graph with live status merged in |
 | `PUT /api/topology` | Save the graph (live fields stripped) |
 | `POST /api/topology/auto` | Auto-build from targets `{include_discovered}` |

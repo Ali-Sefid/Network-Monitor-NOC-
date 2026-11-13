@@ -1,0 +1,153 @@
+"""Tests for CDP neighbor discovery (pure parse/decode + mocked job — no real SNMP)."""
+import asyncio
+
+import pytest
+
+from app import cdp
+from app import database as db
+from app.config import settings
+
+
+@pytest.fixture()
+def temp_db(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "cdp.db"))
+    db.init_db()
+    cdp._state = None
+    cdp._task = None
+    cdp._cancel = None
+    yield
+    cdp._state = None
+    cdp._task = None
+    cdp._cancel = None
+
+
+def _walks():
+    D, P, A, T = cdp.OID_CDP_DEVICE_ID, cdp.OID_CDP_DEVICE_PORT, cdp.OID_CDP_ADDR, cdp.OID_CDP_ADDR_TYPE
+    PL, V, C = cdp.OID_CDP_PLATFORM, cdp.OID_CDP_VERSION, cdp.OID_CDP_CAPABILITIES
+    return {
+        D: {f"{D}.1.1": "Edge-RTR-01", f"{D}.2.1": "Access-SW-02", f"{D}.3.1": "", f"{D}.9": "bad-index"},
+        P: {f"{P}.1.1": "GigabitEthernet0/0", f"{P}.2.1": "Gi1/0/24"},
+        A: {f"{A}.1.1": bytes([10, 0, 0, 1]), f"{A}.2.1": bytes([10, 0, 0, 2])},
+        T: {f"{T}.1.1": 1, f"{T}.2.1": 1},
+        PL: {f"{PL}.1.1": "Cisco ISR4451", f"{PL}.2.1": "Cisco C9300"},
+        V: {f"{V}.1.1": "IOS-XE 17.3", f"{V}.2.1": "IOS-XE 17.6"},
+        C: {f"{C}.1.1": bytes([0x01]), f"{C}.2.1": bytes([0x08])},
+    }
+
+
+def _if_descr():
+    return {f"{cdp.OID_IF_DESCR}.1": "GigabitEthernet0/1", f"{cdp.OID_IF_DESCR}.2": "GigabitEthernet0/2"}
+
+
+# --- address / capability decoding ---
+
+def test_decode_address_ipv4_bytes_and_hex():
+    assert cdp.decode_cdp_address(bytes([192, 168, 1, 1]), 1) == "192.168.1.1"
+    assert cdp.decode_cdp_address("0xc0a80101", 1) == "192.168.1.1"
+    assert cdp.decode_cdp_address("c0:a8:01:01", 1) == "192.168.1.1"
+
+
+def test_decode_address_ipv6_and_passthrough():
+    b = bytes.fromhex("20010db8000000000000000000000001")
+    assert cdp.decode_cdp_address(b, 2) == "2001:db8::1"
+    assert cdp.decode_cdp_address("10.0.0.5", 1) == "10.0.0.5"  # already dotted
+    assert cdp.decode_cdp_address(None) is None
+
+
+def test_decode_capabilities():
+    assert cdp.decode_capabilities(bytes([0x01])) == ["Router"]
+    assert cdp.decode_capabilities(bytes([0x08])) == ["Switch"]
+    assert cdp.decode_capabilities(bytes([0x09])) == ["Router", "Switch"]
+    assert cdp.decode_capabilities(0x80) == ["Phone"]
+    assert cdp.decode_capabilities(None) == []
+    assert cdp.decode_capabilities(bytes([0x00])) == []
+
+
+# --- walk parsing / joining ---
+
+def test_parse_walk_joins_columns_and_ifdescr():
+    rows = cdp.parse_cdp_walk(_walks(), _if_descr())
+    assert len(rows) == 2  # empty device-id and bad index skipped
+    r1, r2 = rows
+    assert r1["local_port"] == "GigabitEthernet0/1"
+    assert r1["neighbor_device"] == "Edge-RTR-01"
+    assert r1["neighbor_port"] == "GigabitEthernet0/0"
+    assert r1["neighbor_ip"] == "10.0.0.1"
+    assert r1["platform"] == "Cisco ISR4451"
+    assert r1["capabilities"] == ["Router"]
+    assert r2["local_port"] == "GigabitEthernet0/2"
+    assert r2["capabilities"] == ["Switch"]
+
+
+def test_parse_walk_fallback_port_and_empty():
+    rows = cdp.parse_cdp_walk(_walks(), {})  # no ifDescr -> if<N> fallback
+    assert rows[0]["local_port"] == "if1"
+    assert cdp.parse_cdp_walk({}, {}) == []
+
+
+# --- mock mode ---
+
+def test_mock_neighbors_deterministic_and_shaped():
+    a = cdp.mock_neighbors("10.0.0.1")
+    b = cdp.mock_neighbors("10.0.0.1")
+    assert a == b
+    assert len(a) >= 3
+    assert all(n["local_port"] and n["neighbor_device"] and n["capabilities"] for n in a)
+
+
+# --- validation / concurrency ---
+
+def test_start_rejects_non_device_input(temp_db):
+    for bad in ("", "not-an-ip", "192.168.1.0/24"):  # a CIDR is not a single device
+        with pytest.raises(ValueError):
+            asyncio.run(cdp.start_cdp_scan(bad, mock=True))
+
+
+def test_concurrent_query_rejected(temp_db):
+    async def go():
+        await cdp.start_cdp_scan("10.0.0.1", mock=True)
+        with pytest.raises(RuntimeError):
+            await cdp.start_cdp_scan("10.0.0.2", mock=True)
+        await cdp._task
+
+    asyncio.run(go())
+
+
+# --- end-to-end mock job + persistence ---
+
+def test_mock_query_persists_neighbors(temp_db):
+    async def go():
+        snap = await cdp.start_cdp_scan("10.0.0.1", mock=True)
+        assert snap["mode"] == "mock" and snap["status"] == "running"
+        await cdp._task
+
+    asyncio.run(go())
+    assert cdp.status()["status"] == "done"
+    rows = db.list_cdp_neighbors("10.0.0.1")
+    assert len(rows) == len(cdp.mock_neighbors("10.0.0.1"))
+    assert all(isinstance(r["capabilities"], list) for r in rows)  # JSON parsed back
+    assert all(r["device"] == "10.0.0.1" for r in rows)
+
+
+def test_replace_semantics_and_multi_device(temp_db):
+    async def go():
+        await cdp.start_cdp_scan("10.0.0.1", mock=True)
+        await cdp._task
+        await cdp.start_cdp_scan("10.0.0.1", mock=True)  # re-query replaces, not accumulates
+        await cdp._task
+        await cdp.start_cdp_scan("10.0.0.2", mock=True)
+        await cdp._task
+
+    asyncio.run(go())
+    assert len(db.list_cdp_neighbors("10.0.0.1")) == len(cdp.mock_neighbors("10.0.0.1"))
+    assert len(db.list_cdp_neighbors()) == 2 * len(cdp.mock_neighbors("10.0.0.1"))
+    db.clear_cdp_neighbors()
+    assert db.list_cdp_neighbors() == []
+
+
+def test_init_db_creates_cdp_table(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "fresh.db"))
+    db.init_db()
+    with db.get_conn() as c:
+        tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "cdp_neighbors" in tables

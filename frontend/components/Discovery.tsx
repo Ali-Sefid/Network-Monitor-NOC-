@@ -4,8 +4,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 import {
-  cancelDeepScan, cancelDiscovery, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery,
-  startDeepScan, startDiscovery, type DeepScanState, type DiscoveredHost, type OpenPort, type ScanState,
+  cancelCDP, cancelDeepScan, cancelDiscovery, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery,
+  startCDP, startDeepScan, startDiscovery, type CDPNeighbor, type CDPState, type DeepScanState,
+  type DiscoveredHost, type OpenPort, type ScanState,
 } from "@/lib/api";
 
 const PRESETS = ["192.168.1.0/24", "192.168.0.0/24", "10.0.0.0/24", "172.16.0.0/24"];
@@ -81,6 +82,13 @@ export default function Discovery({
   const [timing, setTiming] = useState(2);
   const [mockMode, setMockMode] = useState(false);
   const [authorized, setAuthorized] = useState(false);
+  const [cdpScan, setCdpScan] = useState<CDPState | null>(null);
+  const [cdpNeighbors, setCdpNeighbors] = useState<CDPNeighbor[]>([]);
+  const [showCdp, setShowCdp] = useState(false);
+  const [cdpDevice, setCdpDevice] = useState("10.0.0.1");
+  const [cdpCommunity, setCdpCommunity] = useState("public");
+  const [cdpMock, setCdpMock] = useState(false);
+  const [cdpAuthorized, setCdpAuthorized] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -89,6 +97,8 @@ export default function Discovery({
       setHosts(d.hosts);
       setDeepScan(d.deep_scan);
       setNmapAvailable(d.nmap_available);
+      setCdpScan(d.cdp);
+      setCdpNeighbors(d.cdp_neighbors);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Cannot reach the discovery API");
     }
@@ -114,6 +124,7 @@ export default function Discovery({
 
   const running = scan?.status === "running";
   const deepRunning = deepScan?.status === "running";
+  const cdpRunning = cdpScan?.status === "running";
 
   const start = async () => {
     setBusy(true); setError(null);
@@ -147,6 +158,24 @@ export default function Discovery({
 
   const cancelDeep = async () => {
     try { await cancelDeepScan(); await load(); notify("Deep scan cancelled", "info"); }
+    catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
+  };
+
+  const startCdp = async () => {
+    setBusy(true); setError(null);
+    try {
+      const s = await startCDP(cdpDevice.trim(), {
+        community: cdpCommunity.trim() || undefined, mock: cdpMock,
+      });
+      setCdpScan(s); setShowCdp(true);
+      notify(`Querying CDP on ${s.device} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start the CDP query");
+    } finally { setBusy(false); }
+  };
+
+  const cancelCdp = async () => {
+    try { await cancelCDP(); await load(); notify("CDP query cancelled", "info"); }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 
@@ -376,6 +405,98 @@ export default function Discovery({
                 </button>
               )}
             </div>
+          </div>
+
+          <div className="dis-deep dis-cdp">
+            <div className="dis-deep-head">
+              <span className="dis-deep-ico cdp-ico"><Icon name="network" size={18} /></span>
+              <div className="dis-deep-title">
+                <h3>CDP neighbors <span className="dis-deep-badge cdp-badge">Cisco</span></h3>
+                <p>Read a device&apos;s CDP cache over SNMP (read-only)</p>
+              </div>
+              <button className={`chip ${showCdp ? "active" : ""}`} onClick={() => setShowCdp((v) => !v)} aria-expanded={showCdp}>
+                <Icon name="sliders" size={13} />{showCdp ? "Hide options" : "Options"}
+              </button>
+            </div>
+
+            <div className="dis-deep-warn">
+              <Icon name="alert-triangle" size={15} />
+              <span>CDP is a Layer-2 protocol — we read the device&apos;s neighbor cache via SNMP (GET only, never writes). Only query devices you manage.</span>
+            </div>
+
+            {showCdp && (
+              <div className="dis-deep-opts cdp-opts">
+                <div className="field">
+                  <label htmlFor="cdp-device">Device IP</label>
+                  <input id="cdp-device" className="input" value={cdpDevice} onChange={(e) => setCdpDevice(e.target.value)}
+                    placeholder="10.0.0.1" spellCheck={false} disabled={cdpRunning} />
+                </div>
+                <div className="field">
+                  <label htmlFor="cdp-community">SNMP community</label>
+                  <input id="cdp-community" className="input" value={cdpCommunity} onChange={(e) => setCdpCommunity(e.target.value)}
+                    placeholder="public" spellCheck={false} disabled={cdpRunning} />
+                </div>
+                <label className="dis-deep-check"><input type="checkbox" checked={cdpMock} onChange={(e) => setCdpMock(e.target.checked)} disabled={cdpRunning} />Mock mode <span className="dis-flag">no device needed</span></label>
+              </div>
+            )}
+
+            {cdpScan && (
+              <div className={`dis-progress st-${cdpScan.status} dis-deep-progress`}>
+                <div className="dis-progress-top">
+                  <span className={`dis-status ${cdpScan.status}`}>
+                    {cdpRunning && <span className="dis-radar" aria-hidden="true" />}
+                    <span className="dot" />{statusLabel(cdpScan.status)}
+                  </span>
+                  <span className="dis-cidr-tag"><Icon name="network" size={13} />{cdpScan.device}</span>
+                  <span className={`dis-mode ${cdpScan.mode}`}>{cdpScan.mode === "mock" ? "mock" : "snmp"}</span>
+                  <div className="dis-progress-spacer" />
+                  <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(cdpScan)}</span>
+                  <span className="dis-meta found"><Icon name="check-circle" size={13} />{cdpScan.found} neighbors</span>
+                </div>
+                {cdpScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{cdpScan.error}</div>}
+              </div>
+            )}
+
+            <div className="dis-deep-foot">
+              <label className="dis-deep-auth">
+                <input type="checkbox" checked={cdpAuthorized} onChange={(e) => setCdpAuthorized(e.target.checked)} disabled={cdpRunning} />
+                I manage this device / am authorized to query it
+              </label>
+              {cdpRunning ? (
+                <button className="btn danger" onClick={cancelCdp}><Icon name="pause" size={16} />Cancel CDP query</button>
+              ) : (
+                <button className="btn success" onClick={startCdp} disabled={busy || !cdpDevice.trim() || !cdpAuthorized}>
+                  <Icon name="network" size={16} />Query CDP
+                </button>
+              )}
+            </div>
+
+            {cdpNeighbors.length > 0 && (
+              <div className="cdp-table" role="table" aria-label="CDP neighbors">
+                <div className="cdp-row cdp-head" role="row">
+                  <span className="cdp-cell">Local port</span>
+                  <span className="cdp-cell">Neighbor</span>
+                  <span className="cdp-cell">Remote port</span>
+                  <span className="cdp-cell">Neighbor IP</span>
+                  <span className="cdp-cell">Platform</span>
+                  <span className="cdp-cell">Capabilities</span>
+                </div>
+                <div className="cdp-body">
+                  {cdpNeighbors.map((n) => (
+                    <div key={n.id} className="cdp-row" role="row">
+                      <span className="cdp-cell mono">{n.local_port}</span>
+                      <span className="cdp-cell cdp-dev">{n.neighbor_device}</span>
+                      <span className="cdp-cell mono">{n.neighbor_port || "—"}</span>
+                      <span className="cdp-cell mono">{n.neighbor_ip || "—"}</span>
+                      <span className="cdp-cell cdp-plat">{n.platform || "—"}</span>
+                      <span className="cdp-cell cdp-caps">
+                        {n.capabilities.map((c) => <span key={c} className="cdp-cap">{c}</span>)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="dis-results-head">
