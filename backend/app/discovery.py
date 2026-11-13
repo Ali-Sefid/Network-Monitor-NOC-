@@ -139,12 +139,14 @@ def cancel() -> dict | None:
 
 def status() -> dict:
     """Live progress (in memory) + persisted discovered hosts, flagged if monitored."""
+    from . import nmap_scan  # lazy import: nmap_scan imports parse_network from here
     scan = _snapshot() or db.latest_scan()
     hosts = db.list_discovered_hosts()
     monitored = {t["address"] for t in db.list_targets()}
     for h in hosts:
         h["monitored"] = h["ip"] in monitored
-    return {"scan": scan, "hosts": hosts}
+    return {"scan": scan, "hosts": hosts, "deep_scan": nmap_scan.status(),
+            "nmap_available": nmap_scan.nmap_available()}
 
 
 def clear_hosts() -> None:

@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from . import database as db
 from . import bandwidth
 from . import discovery
+from . import nmap_scan
 from . import notifications
 from . import runtime
 from . import topology
@@ -219,6 +220,48 @@ def clear_discovered():
 def delete_discovered(ip: str):
     discovery.delete_host(ip)
     return None
+
+
+# --- Deep-scan discovery (opt-in nmap port/service/OS enrichment) ---
+
+class DeepScanPayload(BaseModel):
+    cidr: str
+    top_ports: int | None = None
+    service_detection: bool = True
+    os_detection: bool = False
+    timing: int | None = None
+    mock: bool = False
+    timeout: int | None = None
+
+
+@router.post("/discovery/deepscan")
+async def start_deep_scan(payload: DeepScanPayload):
+    try:
+        return await nmap_scan.start_deep_scan(
+            payload.cidr,
+            top_ports=payload.top_ports or nmap_scan.DEFAULT_TOP_PORTS,
+            service_detection=payload.service_detection,
+            os_detection=payload.os_detection,
+            timing=payload.timing if payload.timing is not None else nmap_scan.DEFAULT_TIMING,
+            mock=payload.mock,
+            timeout=payload.timeout or nmap_scan.DEFAULT_TIMEOUT,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except nmap_scan.NmapUnavailableError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.post("/discovery/deepscan/cancel")
+def cancel_deep_scan():
+    return nmap_scan.cancel()
+
+
+@router.get("/discovery/deepscan")
+def get_deep_scan():
+    return {"deep_scan": nmap_scan.status(), "nmap_available": nmap_scan.nmap_available()}
 
 
 # --- Topology / rack map ---

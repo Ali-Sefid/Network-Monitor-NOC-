@@ -25,6 +25,10 @@ A project that bridges **IT infrastructure** (networking, servers) with
 |---|
 | ![Bandwidth](docs/screenshots/05-bandwidth.png) |
 
+| Deep scan — nmap ports / services / OS |
+|---|
+| ![Deep scan](docs/screenshots/06-deepscan.png) |
+
 ---
 
 ## Features
@@ -36,6 +40,7 @@ A project that bridges **IT infrastructure** (networking, servers) with
 - **Uptime / SLA reporting** — hourly availability rollups kept for 90 days, per-target uptime %, downtime, outage counts, and SLA attainment over 6h/24h/7d/30d windows, with CSV export. See [Uptime & SLA](#uptime--sla-reporting).
 - **War-room mode** — a full-screen wall display that auto-rotates a spotlight across targets with live KPIs, an alert ticker, and pause/fullscreen controls.
 - **Subnet discovery** — ping-sweep a CIDR range to find live hosts, then promote them to monitored targets in one click. See [Subnet discovery](#subnet-discovery).
+- **Deep-scan discovery (nmap)** — opt-in port / service / OS enrichment layered on the ping sweep: safe defaults (top ports, connect scan, polite timing, no aggressive scripts), an authorization gate, and a mock mode when nmap isn't installed. See [Deep-scan discovery](#deep-scan-discovery-nmap).
 - **Interactive topology map** — drag, connect, and style your network on a live SVG canvas with four auto-layouts, per-device inspectors, and SVG/PNG/JSON export. See [Topology map](#topology-map).
 - **Bandwidth & latency graphs** — per-interface in/out throughput derived from SNMP counter deltas (with wrap/reboot handling), plus latency min/avg/max and selectable time windows. See [Bandwidth & latency](#bandwidth--latency-graphs).
 - **Live dashboard** — target cards, a 60-minute history chart, summary counters, and an alerts panel; polls every 5s.
@@ -308,6 +313,39 @@ Concepts worth stealing: CIDR math with Python's `ipaddress` module, a semaphore
 
 ---
 
+## Deep-scan discovery (nmap)
+
+A ping sweep only answers *"is this IP alive?"*. **Deep scan** layers [nmap](https://nmap.org)
+on the same range to answer *"what is it?"* — open **ports**, running **services** (with
+versions), and a best-effort **OS** guess. Each discovered host gains a *Services / OS* column
+of port chips (`22 · ssh`, `445 · microsoft-ds`) and an OS badge, turning a list of live IPs
+into a real inventory.
+
+It is **opt-in**: open **Discover → Deep scan**, expand **Options**, tick *"I am authorized to
+scan this network"*, then **Run deep scan**. The ping sweep stays the gentle default.
+
+**Safe by design** (nmap is a dual-use tool):
+
+- **Connect scan (`-sT`)** — completes the normal TCP handshake, so no raw sockets / admin
+  rights are needed. The faster but privileged SYN scan (`-sS`) is deliberately not the default.
+- **`--top-ports N`** (default 100, max 1000) — probe only the most-common ports, not all 65,535.
+- **Polite timing (`-T2`)** — capped at `-T3`; never `-T4`/`-T5`.
+- **No aggressive scripts** — `-sC`, `--script`, and `-A` are never added. Service detection
+  (`-sV --version-light`) is on by default; OS detection (`-O`) is opt-in.
+- **Scoped + capped** — reuses the ping sweep's CIDR validation and 1024-host limit.
+- **Graceful fallback** — if the nmap binary is missing the UI says so and offers **mock mode**,
+  which simulates a plausible inventory so the feature is demonstrable with no nmap installed.
+
+Under the hood, `backend/app/nmap_scan.py` builds the safe command, runs nmap with `-oX -`
+(structured **XML** to stdout), and parses it with `ElementTree` — far more reliable than
+grepping text. The blocking subprocess runs in a thread with cancel + timeout support, and
+results are upserted onto the discovered hosts (a later ping sweep never clobbers them).
+
+Concepts worth stealing: turning a scanner's XML into typed records, choosing unprivileged
+scan modes, bounding a dual-use tool with safe defaults, and computing enrichment on read.
+
+---
+
 ## Topology map
 
 Open **Topology** in the top bar for a full-screen, editable map of your network. The graph
@@ -375,6 +413,7 @@ network-monitor/
 │   │   ├── config.py       # env-driven settings (pydantic-settings)
 │   │   ├── collector.py    # ping / http / host / service checks
 │   │   ├── discovery.py    # CIDR ping-sweep background job (bounded, cancelable)
+│   │   ├── nmap_scan.py    # opt-in nmap deep scan (ports/services/OS, safe flags, mock mode)
 │   │   ├── bandwidth.py    # SNMP counter deltas -> per-interface bps (wrap/reboot aware)
 │   │   ├── topology.py     # topology graph model + auto-build from targets
 │   │   ├── alerts.py       # threshold alert state machine + recovery
@@ -423,6 +462,9 @@ network-monitor/
 | `POST /api/discovery/cancel` | Cancel the running sweep |
 | `DELETE /api/discovery/hosts` | Clear all discovered hosts (204) |
 | `DELETE /api/discovery/hosts/{ip}` | Remove one discovered host (204) |
+| `POST /api/discovery/deepscan` | Start an nmap deep scan `{cidr, top_ports, service_detection, os_detection, timing, mock}` |
+| `GET /api/discovery/deepscan` | Deep-scan progress/state + whether nmap is installed |
+| `POST /api/discovery/deepscan/cancel` | Cancel the running deep scan |
 | `GET /api/topology` | Topology graph with live status merged in |
 | `PUT /api/topology` | Save the graph (live fields stripped) |
 | `POST /api/topology/auto` | Auto-build from targets `{include_discovered}` |

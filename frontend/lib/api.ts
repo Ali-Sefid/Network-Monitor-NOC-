@@ -200,6 +200,14 @@ export const testNotification = (channel: ChannelId) =>
 
 // --- Subnet discovery ---
 
+export interface OpenPort {
+  port: number;
+  protocol: string;
+  service: string | null;
+  product: string | null;
+  version: string | null;
+}
+
 export interface DiscoveredHost {
   ip: string;
   hostname: string | null;
@@ -208,6 +216,9 @@ export interface DiscoveredHost {
   first_seen: number;
   last_seen: number;
   monitored?: boolean;
+  open_ports?: OpenPort[];
+  os_guess?: string | null;
+  deep_scanned_at?: number | null;
 }
 
 export type ScanStatus = "running" | "done" | "cancelled" | "error";
@@ -226,12 +237,42 @@ export interface ScanState {
   timeout?: number;
 }
 
-export interface DiscoveryResponse { scan: ScanState | null; hosts: DiscoveredHost[] }
+export interface DeepScanOptions {
+  top_ports: number;
+  service_detection: boolean;
+  os_detection: boolean;
+  timing: number;
+}
+
+export interface DeepScanState {
+  id: number;
+  cidr: string;
+  status: ScanStatus;
+  total: number;
+  found: number;
+  started_at: number;
+  finished_at: number | null;
+  error: string | null;
+  mode: "nmap" | "mock";
+  options: DeepScanOptions;
+}
+
+export interface DiscoveryResponse {
+  scan: ScanState | null;
+  hosts: DiscoveredHost[];
+  deep_scan: DeepScanState | null;
+  nmap_available: boolean;
+}
 
 export const fetchDiscovery = () => get<DiscoveryResponse>("/api/discovery");
 export const startDiscovery = (cidr: string, concurrency?: number, timeout?: number) =>
   send<ScanState>("POST", "/api/discovery", { cidr, concurrency, timeout });
 export const cancelDiscovery = () => send<ScanState | null>("POST", "/api/discovery/cancel");
+export const startDeepScan = (cidr: string, opts: {
+  top_ports?: number; service_detection?: boolean; os_detection?: boolean;
+  timing?: number; mock?: boolean; timeout?: number;
+}) => send<DeepScanState>("POST", "/api/discovery/deepscan", { cidr, ...opts });
+export const cancelDeepScan = () => send<DeepScanState | null>("POST", "/api/discovery/deepscan/cancel");
 export const clearDiscovered = () => send<void>("DELETE", "/api/discovery/hosts");
 export const deleteDiscovered = (ip: string) =>
   send<void>("DELETE", `/api/discovery/hosts/${encodeURIComponent(ip)}`);

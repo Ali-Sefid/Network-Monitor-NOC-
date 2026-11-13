@@ -88,7 +88,10 @@ CREATE TABLE IF NOT EXISTS discovered_hosts (
     latency_ms  REAL,
     scan_id     INTEGER,
     first_seen  REAL NOT NULL,
-    last_seen   REAL NOT NULL
+    last_seen   REAL NOT NULL,
+    open_ports  TEXT,
+    os_guess    TEXT,
+    deep_scanned_at REAL
 );
 """
 
@@ -121,6 +124,10 @@ def init_db() -> None:
         target_cols = [row[1] for row in conn.execute("PRAGMA table_info(targets)")]
         if "config" not in target_cols:
             conn.execute("ALTER TABLE targets ADD COLUMN config TEXT")
+        host_cols = [row[1] for row in conn.execute("PRAGMA table_info(discovered_hosts)")]
+        for col, decl in (("open_ports", "TEXT"), ("os_guess", "TEXT"), ("deep_scanned_at", "REAL")):
+            if col not in host_cols:
+                conn.execute(f"ALTER TABLE discovered_hosts ADD COLUMN {col} {decl}")
 
 
 # --- Target CRUD (the database is the source of truth; TOML is only a first-run seed) ---
@@ -467,7 +474,34 @@ def upsert_discovered_host(ip: str, hostname: str | None, latency_ms: float | No
 def list_discovered_hosts() -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM discovered_hosts ORDER BY last_seen DESC").fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["open_ports"] = json.loads(d["open_ports"]) if d.get("open_ports") else []
+        except json.JSONDecodeError:
+            d["open_ports"] = []
+        out.append(d)
+    return out
+
+
+def upsert_deep_scan(ip: str, hostname: str | None, ports: list[dict], os_guess: str | None) -> None:
+    """Persist nmap enrichment for a host, creating the row if the ping sweep missed it.
+
+    Preserves any existing latency/scan_id and only overwrites hostname when nmap
+    actually resolved one (COALESCE), so a prior reverse-DNS name is not lost.
+    """
+    now = time.time()
+    ports_json = json.dumps(ports)
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO discovered_hosts(ip, hostname, latency_ms, scan_id, first_seen, last_seen, "
+            "open_ports, os_guess, deep_scanned_at) VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(ip) DO UPDATE SET hostname=COALESCE(excluded.hostname, discovered_hosts.hostname), "
+            "open_ports=excluded.open_ports, os_guess=excluded.os_guess, "
+            "deep_scanned_at=excluded.deep_scanned_at, last_seen=excluded.last_seen",
+            (ip, hostname, None, None, now, now, ports_json, os_guess, now),
+        )
 
 
 def delete_discovered_host(ip: str) -> None:

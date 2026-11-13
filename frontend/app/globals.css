@@ -873,7 +873,7 @@ button { font-family: inherit; }
 .dis-empty { padding: 34px 16px; }
 
 .dis-table { border: 1px solid var(--stroke-2); border-radius: 14px; overflow: hidden; background: var(--glass-2); }
-.dis-row { display: grid; grid-template-columns: 34px minmax(120px,1.1fr) minmax(110px,1.3fr) 82px 92px 104px 128px; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--stroke-2); }
+.dis-row { display: grid; grid-template-columns: 30px minmax(96px,1fr) minmax(88px,1fr) minmax(150px,1.7fr) 72px 82px 94px 114px; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--stroke-2); }
 .dis-row:last-child { border-bottom: none; }
 .dis-head { background: rgba(255,255,255,0.04); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); position: sticky; top: 0; z-index: 1; }
 .dis-body { max-height: 340px; overflow-y: auto; }
@@ -893,6 +893,42 @@ button { font-family: inherit; }
 .dis-del { width: 28px; height: 28px; padding: 0; flex-shrink: 0; }
 .dis-del:hover { color: var(--red); border-color: rgba(244,63,94,0.4); }
 .dis-no-match { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 26px; color: var(--faint); font-size: 13px; }
+
+/* --- deep-scan enrichment (ports / services / OS) in the results table --- */
+.dis-svc { white-space: normal; overflow: visible; text-overflow: clip; }
+.dis-svc-wrap { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.dis-ports { display: flex; flex-wrap: wrap; gap: 4px; }
+.dis-port { display: inline-flex; align-items: center; font-family: var(--mono); font-size: 10.5px; line-height: 1; color: var(--cyan); background: rgba(34,211,238,0.1); border: 1px solid rgba(34,211,238,0.22); padding: 3px 6px; border-radius: 6px; white-space: nowrap; }
+.dis-port.more { color: var(--muted); background: var(--glass-2); border-color: var(--stroke-2); }
+.dis-os { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--violet); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dis-os svg { flex-shrink: 0; }
+
+/* --- opt-in deep-scan (nmap) control panel --- */
+.dis-deep { margin: 14px 0 4px; padding: 14px 16px; border-radius: 16px; background: linear-gradient(158deg, rgba(167,139,250,0.07), rgba(34,211,238,0.04)); border: 1px solid rgba(167,139,250,0.22); }
+.dis-deep-head { display: flex; align-items: center; gap: 12px; }
+.dis-deep-ico { display: grid; place-items: center; width: 38px; height: 38px; flex-shrink: 0; border-radius: 11px; color: var(--violet); background: rgba(167,139,250,0.14); border: 1px solid rgba(167,139,250,0.3); }
+.dis-deep-title { flex: 1; min-width: 0; }
+.dis-deep-title h3 { display: flex; align-items: center; gap: 8px; font-size: 14.5px; font-weight: 700; color: var(--ink); }
+.dis-deep-title p { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.dis-deep-badge { font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--violet); background: rgba(167,139,250,0.14); border: 1px solid rgba(167,139,250,0.3); padding: 2px 7px; border-radius: 999px; }
+.dis-deep-warn { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; padding: 9px 12px; border-radius: 10px; font-size: 11.5px; line-height: 1.45; color: #fcd34d; background: rgba(251,191,36,0.08); border: 1px solid rgba(251,191,36,0.25); }
+.dis-deep-warn svg { flex-shrink: 0; margin-top: 1px; }
+.dis-deep-fallback { display: flex; align-items: flex-start; gap: 8px; margin-top: 8px; padding: 9px 12px; border-radius: 10px; font-size: 11.5px; line-height: 1.45; color: var(--muted); background: var(--glass-2); border: 1px solid var(--stroke-2); }
+.dis-deep-fallback svg { flex-shrink: 0; margin-top: 1px; color: var(--cyan); }
+.dis-deep-fallback strong { color: var(--ink); }
+.dis-deep-fallback em { color: var(--cyan); font-style: normal; font-weight: 600; }
+.dis-deep-opts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; margin-top: 12px; }
+.dis-deep-opts .field { margin-bottom: 0; }
+.dis-deep-check { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+.dis-deep-check input { width: 15px; height: 15px; accent-color: var(--violet); cursor: pointer; }
+.dis-flag { font-family: var(--mono); font-size: 10px; color: var(--faint); background: var(--glass-2); border: 1px solid var(--stroke-2); padding: 1px 6px; border-radius: 6px; }
+.dis-deep-progress { margin-top: 12px; }
+.dis-mode { font-family: var(--mono); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 2px 8px; border-radius: 999px; }
+.dis-mode.nmap { color: var(--green); background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.28); }
+.dis-mode.mock { color: var(--violet); background: rgba(167,139,250,0.12); border: 1px solid rgba(167,139,250,0.28); }
+.dis-deep-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+.dis-deep-auth { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+.dis-deep-auth input { width: 15px; height: 15px; accent-color: var(--green); cursor: pointer; }
 
 /* ============================================================
    TOPOLOGY MAP
@@ -1019,7 +1055,7 @@ button { font-family: inherit; }
   .topo-canvas { min-height: 46vh; }
   .ts-layouts { grid-template-columns: repeat(4, 1fr); }
   .dis-row { grid-template-columns: 30px minmax(100px,1fr) 70px 96px 116px; }
-  .dis-host, .dis-seen { display: none; }
+  .dis-host, .dis-seen, .dis-svc { display: none; }
 }
 @media (max-width: 640px) {
   .topo-top { gap: 10px; padding: 10px 12px; }
@@ -1030,9 +1066,12 @@ button { font-family: inherit; }
   .dis-knobs { gap: 10px; }
   .dis-knobs .field { min-width: 120px; }
   .dis-go { width: 100%; }
-  .dis-row { grid-template-columns: 28px minmax(90px,1fr) 96px 40px; gap: 6px; padding: 8px 10px; }
+  .dis-row { grid-template-columns: 28px minmax(90px,1fr) 44px; gap: 6px; padding: 8px 10px; }
   .dis-lat, .dis-state { display: none; }
   .dis-act .btn { padding: 5px 8px; }
+  .dis-deep-opts { grid-template-columns: 1fr; }
+  .dis-deep-foot { flex-direction: column; align-items: stretch; }
+  .dis-deep-foot .btn { width: 100%; }
   .ts-layouts { grid-template-columns: 1fr 1fr; }
 }
 

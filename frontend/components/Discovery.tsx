@@ -4,13 +4,15 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 import {
-  cancelDiscovery, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery, startDiscovery,
-  type DiscoveredHost, type ScanState,
+  cancelDeepScan, cancelDiscovery, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery,
+  startDeepScan, startDiscovery, type DeepScanState, type DiscoveredHost, type OpenPort, type ScanState,
 } from "@/lib/api";
 
 const PRESETS = ["192.168.1.0/24", "192.168.0.0/24", "10.0.0.0/24", "172.16.0.0/24"];
 const CONCURRENCY = [8, 16, 24, 48, 64];
 const TIMEOUTS = [1, 2, 3];
+const TOP_PORTS = [25, 100, 500, 1000];
+const TIMINGS = [{ v: 1, label: "T1 · gentle" }, { v: 2, label: "T2 · polite" }, { v: 3, label: "T3 · normal" }];
 type SortKey = "ip" | "latency" | "hostname";
 
 function ipToNum(ip: string): number {
@@ -19,7 +21,7 @@ function ipToNum(ip: string): number {
 function fmtTime(ts: number): string {
   return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
-function fmtElapsed(scan: ScanState): string {
+function fmtElapsed(scan: { started_at: number; finished_at: number | null }): string {
   const end = scan.finished_at ?? Date.now() / 1000;
   const s = Math.max(0, end - scan.started_at);
   return s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m ${Math.floor(s % 60)}s`;
@@ -32,10 +34,11 @@ function statusLabel(s: ScanState["status"]): string {
 }
 
 function exportCsv(hosts: DiscoveredHost[]) {
-  const header = ["ip", "hostname", "latency_ms", "monitored", "first_seen", "last_seen"];
+  const header = ["ip", "hostname", "latency_ms", "os", "open_ports", "monitored", "first_seen", "last_seen"];
   const lines = [header.join(",")];
   for (const h of hosts) {
-    const row = [h.ip, h.hostname || "", h.latency_ms?.toFixed(2) ?? "", String(!!h.monitored),
+    const ports = (h.open_ports || []).map((p) => `${p.port}/${p.protocol} ${p.service || ""}`.trim()).join("; ");
+    const row = [h.ip, h.hostname || "", h.latency_ms?.toFixed(2) ?? "", h.os_guess || "", ports, String(!!h.monitored),
       new Date(h.first_seen * 1000).toISOString(), new Date(h.last_seen * 1000).toISOString()];
     lines.push(row.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","));
   }
@@ -48,6 +51,10 @@ function exportCsv(hosts: DiscoveredHost[]) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+function portLabel(p: OpenPort): string {
+  return p.service ? `${p.port} · ${p.service}` : `${p.port}/${p.protocol}`;
 }
 
 export default function Discovery({
@@ -65,12 +72,23 @@ export default function Discovery({
   const [sortBy, setSortBy] = useState<SortKey>("ip");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmClear, setConfirmClear] = useState(false);
+  const [deepScan, setDeepScan] = useState<DeepScanState | null>(null);
+  const [nmapAvailable, setNmapAvailable] = useState(true);
+  const [showDeep, setShowDeep] = useState(false);
+  const [topPorts, setTopPorts] = useState(100);
+  const [serviceDetection, setServiceDetection] = useState(true);
+  const [osDetection, setOsDetection] = useState(false);
+  const [timing, setTiming] = useState(2);
+  const [mockMode, setMockMode] = useState(false);
+  const [authorized, setAuthorized] = useState(false);
 
   const load = useCallback(async () => {
     try {
       const d = await fetchDiscovery();
       setScan(d.scan);
       setHosts(d.hosts);
+      setDeepScan(d.deep_scan);
+      setNmapAvailable(d.nmap_available);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Cannot reach the discovery API");
     }
@@ -95,6 +113,7 @@ export default function Discovery({
   }, [open]);
 
   const running = scan?.status === "running";
+  const deepRunning = deepScan?.status === "running";
 
   const start = async () => {
     setBusy(true); setError(null);
@@ -109,6 +128,25 @@ export default function Discovery({
 
   const cancel = async () => {
     try { await cancelDiscovery(); await load(); notify("Sweep cancelled", "info"); }
+    catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
+  };
+
+  const startDeep = async () => {
+    setBusy(true); setError(null);
+    try {
+      const s = await startDeepScan(cidr, {
+        top_ports: topPorts, service_detection: serviceDetection,
+        os_detection: osDetection, timing, mock: mockMode,
+      });
+      setDeepScan(s); setShowDeep(true);
+      notify(`Deep-scanning ${s.cidr} · ${s.mode === "mock" ? "mock" : "nmap"} · top ${s.options.top_ports} ports`, "info");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start the deep scan");
+    } finally { setBusy(false); }
+  };
+
+  const cancelDeep = async () => {
+    try { await cancelDeepScan(); await load(); notify("Deep scan cancelled", "info"); }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 
@@ -262,6 +300,84 @@ export default function Discovery({
             </div>
           )}
 
+          <div className="dis-deep">
+            <div className="dis-deep-head">
+              <span className="dis-deep-ico"><Icon name="crosshair" size={18} /></span>
+              <div className="dis-deep-title">
+                <h3>Deep scan <span className="dis-deep-badge">nmap</span></h3>
+                <p>Opt-in port, service &amp; OS discovery on the same range</p>
+              </div>
+              <button className={`chip ${showDeep ? "active" : ""}`} onClick={() => setShowDeep((v) => !v)} aria-expanded={showDeep}>
+                <Icon name="sliders" size={13} />{showDeep ? "Hide options" : "Options"}
+              </button>
+            </div>
+
+            <div className="dis-deep-warn">
+              <Icon name="alert-triangle" size={15} />
+              <span>Deep scanning actively probes ports and services — more intrusive than a ping sweep. Only scan networks you are authorized to scan.</span>
+            </div>
+
+            {!nmapAvailable && (
+              <div className="dis-deep-fallback">
+                <Icon name="info" size={15} />
+                <span><strong>nmap is not installed.</strong> Turn on <em>mock mode</em> below to preview the UI, or install nmap from nmap.org to run real scans.</span>
+              </div>
+            )}
+
+            {showDeep && (
+              <div className="dis-deep-opts">
+                <div className="field">
+                  <label htmlFor="deep-ports">Top ports</label>
+                  <select id="deep-ports" className="select" value={topPorts} onChange={(e) => setTopPorts(Number(e.target.value))} disabled={deepRunning}>
+                    {TOP_PORTS.map((p) => <option key={p} value={p}>{p} ports</option>)}
+                  </select>
+                </div>
+                <div className="field">
+                  <label htmlFor="deep-timing">Timing</label>
+                  <select id="deep-timing" className="select" value={timing} onChange={(e) => setTiming(Number(e.target.value))} disabled={deepRunning}>
+                    {TIMINGS.map((t) => <option key={t.v} value={t.v}>{t.label}</option>)}
+                  </select>
+                </div>
+                <label className="dis-deep-check"><input type="checkbox" checked={serviceDetection} onChange={(e) => setServiceDetection(e.target.checked)} disabled={deepRunning} />Service detection <span className="dis-flag">-sV</span></label>
+                <label className="dis-deep-check"><input type="checkbox" checked={osDetection} onChange={(e) => setOsDetection(e.target.checked)} disabled={deepRunning} />OS detection <span className="dis-flag">-O</span></label>
+                <label className="dis-deep-check"><input type="checkbox" checked={mockMode} onChange={(e) => setMockMode(e.target.checked)} disabled={deepRunning} />Mock mode <span className="dis-flag">no nmap needed</span></label>
+              </div>
+            )}
+
+            {deepScan && (
+              <div className={`dis-progress st-${deepScan.status} dis-deep-progress`}>
+                <div className="dis-progress-top">
+                  <span className={`dis-status ${deepScan.status}`}>
+                    {deepRunning && <span className="dis-radar" aria-hidden="true" />}
+                    <span className="dot" />{statusLabel(deepScan.status)}
+                  </span>
+                  <span className="dis-cidr-tag"><Icon name="crosshair" size={13} />{deepScan.cidr}</span>
+                  <span className={`dis-mode ${deepScan.mode}`}>{deepScan.mode === "mock" ? "mock" : "nmap"}</span>
+                  <div className="dis-progress-spacer" />
+                  <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(deepScan)}</span>
+                  <span className="dis-meta found"><Icon name="check-circle" size={13} />{deepScan.found} enriched</span>
+                </div>
+                {deepScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{deepScan.error}</div>}
+              </div>
+            )}
+
+            <div className="dis-deep-foot">
+              <label className="dis-deep-auth">
+                <input type="checkbox" checked={authorized} onChange={(e) => setAuthorized(e.target.checked)} disabled={deepRunning} />
+                I am authorized to scan this network
+              </label>
+              {deepRunning ? (
+                <button className="btn danger" onClick={cancelDeep}><Icon name="pause" size={16} />Cancel deep scan</button>
+              ) : (
+                <button className="btn success" onClick={startDeep}
+                  disabled={busy || !cidr.trim() || !authorized || (!nmapAvailable && !mockMode)}
+                  title={!nmapAvailable && !mockMode ? "Install nmap or enable mock mode" : undefined}>
+                  <Icon name="crosshair" size={16} />Run deep scan
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="dis-results-head">
             <h3><Icon name="grid" size={16} />Discovered hosts<span className="dis-count">{hosts.length}</span></h3>
             <div className="dis-results-actions">
@@ -317,6 +433,7 @@ export default function Discovery({
                 </span>
                 <span className="dis-cell dis-ip">IP address</span>
                 <span className="dis-cell dis-host">Hostname</span>
+                <span className="dis-cell dis-svc">Services / OS</span>
                 <span className="dis-cell dis-lat">Latency</span>
                 <span className="dis-cell dis-seen">Last seen</span>
                 <span className="dis-cell dis-state">State</span>
@@ -330,6 +447,26 @@ export default function Discovery({
                     </span>
                     <span className="dis-cell dis-ip mono">{h.ip}</span>
                     <span className="dis-cell dis-host">{h.hostname || <span className="dis-none">—</span>}</span>
+                    <span className="dis-cell dis-svc">
+                      {h.open_ports && h.open_ports.length > 0 ? (
+                        <span className="dis-svc-wrap">
+                          <span className="dis-ports">
+                            {h.open_ports.slice(0, 4).map((p) => (
+                              <span key={`${p.protocol}-${p.port}`} className="dis-port"
+                                title={[p.product, p.version].filter(Boolean).join(" ") || p.service || `${p.port}/${p.protocol}`}>
+                                {portLabel(p)}
+                              </span>
+                            ))}
+                            {h.open_ports.length > 4 && <span className="dis-port more">+{h.open_ports.length - 4}</span>}
+                          </span>
+                          {h.os_guess && <span className="dis-os" title={h.os_guess}><Icon name="cpu" size={11} />{h.os_guess}</span>}
+                        </span>
+                      ) : h.deep_scanned_at ? (
+                        <span className="dis-none">No open ports</span>
+                      ) : (
+                        <span className="dis-none">—</span>
+                      )}
+                    </span>
                     <span className="dis-cell dis-lat mono">{h.latency_ms != null ? `${h.latency_ms.toFixed(1)} ms` : "—"}</span>
                     <span className="dis-cell dis-seen mono">{fmtTime(h.last_seen)}</span>
                     <span className="dis-cell dis-state">
