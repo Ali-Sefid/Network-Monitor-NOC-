@@ -21,6 +21,10 @@ A project that bridges **IT infrastructure** (networking, servers) with
 |---|---|
 | ![Topology status](docs/screenshots/03-topology-status.png) | ![Discovery](docs/screenshots/04-discovery.png) |
 
+| Bandwidth — per-interface SNMP throughput |
+|---|
+| ![Bandwidth](docs/screenshots/05-bandwidth.png) |
+
 ---
 
 ## Features
@@ -33,6 +37,7 @@ A project that bridges **IT infrastructure** (networking, servers) with
 - **War-room mode** — a full-screen wall display that auto-rotates a spotlight across targets with live KPIs, an alert ticker, and pause/fullscreen controls.
 - **Subnet discovery** — ping-sweep a CIDR range to find live hosts, then promote them to monitored targets in one click. See [Subnet discovery](#subnet-discovery).
 - **Interactive topology map** — drag, connect, and style your network on a live SVG canvas with four auto-layouts, per-device inspectors, and SVG/PNG/JSON export. See [Topology map](#topology-map).
+- **Bandwidth & latency graphs** — per-interface in/out throughput derived from SNMP counter deltas (with wrap/reboot handling), plus latency min/avg/max and selectable time windows. See [Bandwidth & latency](#bandwidth--latency-graphs).
 - **Live dashboard** — target cards, a 60-minute history chart, summary counters, and an alerts panel; polls every 5s.
 - **Manage everything in-app** — add/edit/delete targets and tune collection, alerting & SLA settings live from the dashboard's **Manage** panel, no restart. The database is the source of truth; a TOML file only seeds the first run, so the same build adapts to any company/lab.
 - **Docker Compose** one-command deployment and **GitHub Actions** CI (tests + typecheck + build).
@@ -202,7 +207,8 @@ SNMP (Simple Network Management Protocol) queries a device for health data ident
 | CPU load (per core) | `1.3.6.1.2.1.25.3.3.1.2` | HOST-RESOURCES |
 
 Interface bytes are **counters** (total since boot). Bandwidth = change in bytes ÷ change in
-time between two polls — the counters are stored now; the rate graph is Feature 6.
+time between two polls — the counters are stored each poll and turned into live throughput
+graphs by [Bandwidth & latency](#bandwidth--latency-graphs).
 
 **Mock first.** A `transport = "mock"` target uses a simulated Cisco switch whose counters
 increase each poll, so you can learn and test with no hardware. The default `targets.toml`
@@ -329,6 +335,36 @@ and keeping *live* fields out of persisted state (status is merged on read, neve
 
 ---
 
+## Bandwidth & latency graphs
+
+Select any target to open its metrics panel. For **SNMP** targets you get a per-interface
+**throughput chart** (In / Out) above the CPU/memory chart; for **ping/http/service** targets
+the latency chart gains **min / avg / max** stats. A **15m / 1h / 6h** window selector applies
+to both.
+
+Throughput is computed from the stored interface counters, not stored separately:
+
+```
+rate_bps = (counter_now - counter_prev) * 8 / (ts_now - ts_prev)
+```
+
+`backend/app/bandwidth.py` handles the two real-world wrinkles:
+
+- **Counter wrap** — 32-bit `ifInOctets` rolls over at 2³²; a negative delta gets 2³² added back.
+- **Reboot / reset** — a *decreasing* `sysUpTime` means the device rebooted and zeroed its
+  counters, so that sample pair is skipped. (A manual `clear counters` without a reboot is
+  indistinguishable from a wrap on 32-bit counters — a known limitation; real NMS use 64-bit
+  `ifHC` counters.)
+
+Rates are derived **on read** from whatever raw history is retained, so nothing extra is
+persisted and the graph always matches the current retention window. The mock SNMP switch's
+counters climb every poll, so you get a live throughput graph with no hardware.
+
+Concepts worth stealing: turning counters into rates, counter-wrap arithmetic, reboot detection
+via uptime, and computing derived metrics on read instead of storing them.
+
+---
+
 ## Project structure
 
 ```
@@ -339,6 +375,7 @@ network-monitor/
 │   │   ├── config.py       # env-driven settings (pydantic-settings)
 │   │   ├── collector.py    # ping / http / host / service checks
 │   │   ├── discovery.py    # CIDR ping-sweep background job (bounded, cancelable)
+│   │   ├── bandwidth.py    # SNMP counter deltas -> per-interface bps (wrap/reboot aware)
 │   │   ├── topology.py     # topology graph model + auto-build from targets
 │   │   ├── alerts.py       # threshold alert state machine + recovery
 │   │   ├── notifications.py# multi-channel alert delivery (non-blocking)
@@ -352,7 +389,7 @@ network-monitor/
 │   └── Dockerfile
 ├── frontend/
 │   ├── app/                # Next.js App Router (layout, page, styles)
-│   ├── components/         # TargetCard, HistoryChart, AlertsPanel, TargetManager,
+│   ├── components/         # TargetCard, HistoryChart, BandwidthChart, AlertsPanel, TargetManager,
 │   │                       # Notifications, UptimeReport, WarRoom, Discovery, Topology,
 │   │                       # Icon, Toast
 │   ├── lib/api.ts          # typed API client
@@ -373,6 +410,7 @@ network-monitor/
 | `PUT /api/targets/{name}` | Update or rename a target |
 | `DELETE /api/targets/{name}` | Delete a target and its samples/alerts (204) |
 | `GET /api/targets/{name}/history?minutes=60` | Time-series samples |
+| `GET /api/targets/{name}/bandwidth?minutes=60` | Per-interface in/out throughput (bps) from SNMP counters |
 | `GET /api/settings` | Current runtime settings (env defaults + DB overrides) |
 | `PUT /api/settings` | Update collection/alerting/SLA knobs live |
 | `GET /api/alerts` | Active + recent alerts |
@@ -419,7 +457,6 @@ an isolated, well-documented upgrade — great resume talking points:
    alert silencing/maintenance windows.
 4. **Auth + multi-user.** Add API keys / OAuth and per-user target sets.
 5. **Deploy.** Backend on a small VPS (Docker), frontend on Vercel — a live demo link on your resume.
-
 
 ## License
 

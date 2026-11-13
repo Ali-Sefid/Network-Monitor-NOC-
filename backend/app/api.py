@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from . import database as db
+from . import bandwidth
 from . import discovery
 from . import notifications
 from . import runtime
@@ -53,6 +54,16 @@ def target_history(name: str, minutes: int = 60):
     minutes = max(1, min(minutes, 24 * 60))
     samples = [_decode_extra(s) for s in db.history(name, minutes)]
     return {"target": name, "minutes": minutes, "samples": samples}
+
+
+@router.get("/targets/{name}/bandwidth")
+def target_bandwidth(name: str, minutes: int = 60):
+    """Per-interface in/out throughput (bps), derived from SNMP counter deltas."""
+    if db.get_target(name) is None:
+        raise HTTPException(status_code=404, detail="Unknown target")
+    minutes = max(1, min(minutes, 24 * 60))
+    samples = [_decode_extra(s) for s in db.history(name, minutes)]
+    return bandwidth.bandwidth_report(name, minutes, samples)
 
 
 # --- Targets (write) ---

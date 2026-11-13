@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import AlertsPanel from "@/components/AlertsPanel";
+import BandwidthChart from "@/components/BandwidthChart";
 import Discovery from "@/components/Discovery";
 import HistoryChart from "@/components/HistoryChart";
 import Notifications from "@/components/Notifications";
@@ -14,11 +15,13 @@ import Icon from "@/components/Icon";
 import { Toasts, useToasts } from "@/components/Toast";
 import { useBrowserNotifications } from "@/lib/useBrowserNotifications";
 import {
-  fetchAlerts, fetchHistory, fetchTargets, type Alert, type Sample, type Target, type TargetType,
+  fetchAlerts, fetchBandwidth, fetchHistory, fetchTargets,
+  type Alert, type BandwidthResponse, type Sample, type Target, type TargetType,
 } from "@/lib/api";
 
 const POLL_MS = 5000;
 const FILTERS: ("all" | TargetType)[] = ["all", "ping", "http", "host", "snmp", "service"];
+const WINDOWS = [15, 60, 360] as const;
 type SortKey = "name" | "status" | "latency";
 
 export default function Dashboard() {
@@ -27,6 +30,8 @@ export default function Dashboard() {
   const [recent, setRecent] = useState<Alert[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [history, setHistory] = useState<Sample[]>([]);
+  const [bandwidth, setBandwidth] = useState<BandwidthResponse | null>(null);
+  const [windowMin, setWindowMin] = useState<number>(60);
   const [error, setError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -66,21 +71,33 @@ export default function Dashboard() {
     return () => clearInterval(id);
   }, [refresh]);
 
+  const selectedType = targets.find((t) => t.name === selected)?.type ?? null;
+
   useEffect(() => {
-    if (!selected) { setHistory([]); return; }
+    if (!selected) { setHistory([]); setBandwidth(null); return; }
     let cancelled = false;
     const load = async () => {
       try {
-        const h = await fetchHistory(selected, 60);
+        const h = await fetchHistory(selected, windowMin);
         if (!cancelled) setHistory(h.samples);
       } catch {
         if (!cancelled) setHistory([]);
+      }
+      if (selectedType === "snmp") {
+        try {
+          const b = await fetchBandwidth(selected, windowMin);
+          if (!cancelled) setBandwidth(b);
+        } catch {
+          if (!cancelled) setBandwidth(null);
+        }
+      } else if (!cancelled) {
+        setBandwidth(null);
       }
     };
     load();
     const id = setInterval(load, POLL_MS);
     return () => { cancelled = true; clearInterval(id); };
-  }, [selected]);
+  }, [selected, windowMin, selectedType]);
 
   useEffect(() => {
     const tick = () => setClock(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }));
@@ -94,6 +111,15 @@ export default function Dashboard() {
   const typeCount = new Set(targets.map((t) => t.type)).size;
   const selectedTarget = targets.find((t) => t.name === selected);
   const isHostChart = selectedTarget?.type === "host" || selectedTarget?.type === "snmp";
+
+  const latencyStats = useMemo(() => {
+    const vals = history.map((s) => s.latency_ms).filter((v): v is number => v != null);
+    if (vals.length === 0) return null;
+    const sum = vals.reduce((a, b) => a + b, 0);
+    return { min: Math.min(...vals), avg: sum / vals.length, max: Math.max(...vals) };
+  }, [history]);
+
+  const windowLabel = windowMin >= 60 ? `${windowMin / 60}h` : `${windowMin}m`;
 
   const visibleTargets = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -227,12 +253,35 @@ export default function Dashboard() {
               <span className="p-ico"><Icon name="activity" size={17} /></span>
               <div>
                 <h2>{selectedTarget ? selectedTarget.name : "History"}</h2>
-                <span className="hint">last 60 min · {isHostChart ? "CPU / memory %" : "latency (ms)"}</span>
+                <span className="hint">last {windowLabel} · {isHostChart ? "CPU / memory %" : "latency (ms)"}</span>
               </div>
             </div>
-            {selectedTarget && <span className="type-tag"><Icon name="clock" size={12} />{selectedTarget.type}</span>}
+            <div className="hist-tools">
+              <div className="win-seg" role="group" aria-label="Time window">
+                {WINDOWS.map((w) => (
+                  <button key={w} className={w === windowMin ? "on" : ""} onClick={() => setWindowMin(w)}>
+                    {w >= 60 ? `${w / 60}h` : `${w}m`}
+                  </button>
+                ))}
+              </div>
+              {selectedTarget && <span className="type-tag"><Icon name="clock" size={12} />{selectedTarget.type}</span>}
+            </div>
           </div>
+          {selectedType === "snmp" && (
+            <>
+              <div className="bw-head"><Icon name="share-2" size={14} />Interface throughput</div>
+              <BandwidthChart bandwidth={bandwidth} />
+              <div className="bw-divider" />
+            </>
+          )}
           <HistoryChart samples={history} type={selectedTarget?.type ?? "ping"} />
+          {!isHostChart && latencyStats && (
+            <div className="lat-stats">
+              <span><em>min</em>{latencyStats.min.toFixed(1)} ms</span>
+              <span><em>avg</em>{latencyStats.avg.toFixed(1)} ms</span>
+              <span><em>max</em>{latencyStats.max.toFixed(1)} ms</span>
+            </div>
+          )}
         </div>
         <AlertsPanel active={active} recent={recent} />
       </div>

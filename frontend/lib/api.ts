@@ -97,6 +97,30 @@ export const fetchHistory = (name: string, minutes = 60) =>
     `/api/targets/${encodeURIComponent(name)}/history?minutes=${minutes}`,
   );
 
+// --- Bandwidth (SNMP interface throughput, derived from counter deltas) ---
+
+export interface BandwidthPoint {
+  ts: number;
+  in_bps: number | null;
+  out_bps: number | null;
+}
+
+export interface InterfaceBandwidth {
+  index: number;
+  name: string;
+  oper_status: "up" | "down" | "unknown";
+  points: BandwidthPoint[];
+}
+
+export interface BandwidthResponse {
+  target: string;
+  minutes: number;
+  interfaces: InterfaceBandwidth[];
+}
+
+export const fetchBandwidth = (name: string, minutes = 60) =>
+  get<BandwidthResponse>(`/api/targets/${encodeURIComponent(name)}/bandwidth?minutes=${minutes}`);
+
 export const createTarget = (t: TargetInput) => send<Target>("POST", "/api/targets", t);
 export const updateTarget = (name: string, t: TargetInput) =>
   send<Target>("PUT", `/api/targets/${encodeURIComponent(name)}`, t);
