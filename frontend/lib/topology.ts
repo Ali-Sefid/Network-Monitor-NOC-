@@ -225,13 +225,17 @@ export function buildSvg(graph: TopoGraph, c: TopoControls): string {
   return parts.join("\n");
 }
 
-export function download(filename: string, content: string, mime: string) {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
+// a.click() only *starts* the download; revoking the blob URL synchronously can
+// cancel it in some browsers. Keep it alive until the save is well under way.
+function saveUrl(url: string, filename: string) {
   const a = document.createElement("a");
   a.href = url; a.download = filename;
   document.body.appendChild(a); a.click(); a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 40_000);
+}
+
+export function download(filename: string, content: string, mime: string) {
+  saveUrl(URL.createObjectURL(new Blob([content], { type: mime })), filename);
 }
 
 export function downloadPng(svg: string, filename: string, scale = 2): Promise<void> {
@@ -248,10 +252,8 @@ export function downloadPng(svg: string, filename: string, scale = 2): Promise<v
       canvas.toBlob((blob) => {
         if (!blob) { reject(new Error("encode failed")); return; }
         const u = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = u; a.download = filename;
-        document.body.appendChild(a); a.click(); a.remove();
-        URL.revokeObjectURL(u); resolve();
+        saveUrl(u, filename);
+        resolve();
       }, "image/png");
     };
     img.onerror = () => reject(new Error("SVG rasterize failed"));

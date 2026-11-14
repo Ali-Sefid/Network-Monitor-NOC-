@@ -49,17 +49,26 @@ def temp_db(tmp_path, monkeypatch):
     nmap_scan._cancel = None
 
 
+@pytest.fixture(autouse=True)
+def _reset_availability_cache():
+    nmap_scan._availability_cache = None
+    yield
+    nmap_scan._availability_cache = None
+
+
 # --- safe command building ---
 
 def test_command_safe_defaults():
     cmd = nmap_scan.build_command("nmap", "192.168.1.0/24")
     assert "-sT" in cmd                       # unprivileged connect scan
-    assert "-T2" in cmd                       # polite timing
+    assert "-T3" in cmd                       # nmap "normal"; -T2 measured ~8x slower
     assert cmd[cmd.index("--top-ports") + 1] == "100"
     assert "-oX" in cmd and "-" in cmd        # XML to stdout
     assert "-sV" in cmd and "--version-light" in cmd
+    assert cmd[cmd.index("--host-timeout") + 1] == "60s"
     # never aggressive
     assert "-sC" not in cmd and "-A" not in cmd and "--script" not in cmd
+    assert "-Pn" not in cmd                   # a whole range still needs host discovery
     assert cmd[-1] == "192.168.1.0/24"
 
 
@@ -204,3 +213,251 @@ def test_migration_adds_columns_to_old_db(tmp_path, monkeypatch):
     with db.get_conn() as c:
         cols = [r[1] for r in c.execute("PRAGMA table_info(discovered_hosts)")]
     assert {"open_ports", "os_guess", "deep_scanned_at"} <= set(cols)
+
+
+# --- batching: the fix for "nmap timed out after 240s" -----------------------
+#
+# Measured on a real LAN: one host at -T2 with -sV took 97 s, so a /24 could
+# never finish inside the old fixed 240 s budget. Worse, nmap buffers <host>
+# blocks until a host group completes — a killed scan leaves only <hosthint>
+# entries, so nothing could be salvaged. Batching + per-batch persistence fixes
+# both: the budget scales to the work, and a timeout loses at most one batch.
+
+def _xml_for(ips):
+    hosts = "".join(
+        f'<host><status state="up"/><address addr="{ip}" addrtype="ipv4"/>'
+        f'<ports><port protocol="tcp" portid="22"><state state="open"/>'
+        f'<service name="ssh"/></port></ports></host>'
+        for ip in ips)
+    return f"<nmaprun>{hosts}</nmaprun>"
+
+
+def _fake_nmap(monkeypatch):
+    monkeypatch.setattr(nmap_scan, "find_nmap", lambda: "/usr/bin/nmap")
+
+
+def _ips(n, start=1):
+    return [f"192.168.1.{i}" for i in range(start, start + n)]
+
+
+def test_command_host_list_skips_discovery():
+    cmd = nmap_scan.build_command("nmap", "192.168.1.0/24",
+                                  targets_file="/tmp/hosts.txt", skip_discovery=True)
+    assert cmd[cmd.index("-iL") + 1] == "/tmp/hosts.txt"
+    assert "-Pn" in cmd
+    assert "192.168.1.0/24" not in cmd  # the list replaces the range
+
+
+def test_command_range_batch_keeps_discovery():
+    # Chunking a whole range must NOT add -Pn: most addresses are dead and
+    # port-scanning them would be far slower than letting nmap dismiss them.
+    cmd = nmap_scan.build_command("nmap", "192.168.1.0/24", targets_file="/tmp/hosts.txt")
+    assert "-iL" in cmd and "-Pn" not in cmd
+
+
+def test_command_host_timeout_clamped():
+    cmd = nmap_scan.build_command("nmap", "10.0.0.0/24", host_timeout=99999)
+    assert cmd[cmd.index("--host-timeout") + 1] == "600s"
+    low = nmap_scan.build_command("nmap", "10.0.0.0/24", host_timeout=0)
+    assert low[low.index("--host-timeout") + 1] == "5s"
+
+
+def test_estimate_timeout_scales_with_the_work():
+    assert nmap_scan.estimate_timeout(1, True) == nmap_scan.DEFAULT_TIMEOUT   # floor
+    assert nmap_scan.estimate_timeout(100, True) == 900                       # 100 * 6s * 1.5
+    assert nmap_scan.estimate_timeout(100, False) == nmap_scan.DEFAULT_TIMEOUT
+    assert nmap_scan.estimate_timeout(100000, True) == nmap_scan.MAX_TIMEOUT  # ceiling
+    # The old fixed 240 s was shorter than a single -T2 host scan.
+    assert nmap_scan.estimate_timeout(254, True) > 240
+
+
+def test_resolve_targets_defaults_to_whole_range():
+    assert nmap_scan.resolve_targets("192.168.1.0/30", None) == ["192.168.1.1", "192.168.1.2"]
+
+
+def test_resolve_targets_dedupes_preserving_order():
+    got = nmap_scan.resolve_targets("192.168.1.0/24", ["192.168.1.5", "192.168.1.2", "192.168.1.5"])
+    assert got == ["192.168.1.5", "192.168.1.2"]
+
+
+def test_resolve_targets_rejects_address_outside_the_authorized_range():
+    with pytest.raises(ValueError, match="outside"):
+        nmap_scan.resolve_targets("192.168.1.0/24", ["192.168.1.5", "10.0.0.1"])
+
+
+def test_resolve_targets_rejects_garbage_and_empty():
+    with pytest.raises(ValueError, match="Invalid host address"):
+        nmap_scan.resolve_targets("192.168.1.0/24", ["not-an-ip"])
+    with pytest.raises(ValueError, match="No hosts selected"):
+        nmap_scan.resolve_targets("192.168.1.0/24", [])
+
+
+def test_resolve_targets_still_validates_the_cidr():
+    with pytest.raises(ValueError):
+        nmap_scan.resolve_targets("not-a-cidr", ["192.168.1.1"])
+
+
+def test_batches_are_bounded(temp_db, monkeypatch):
+    _fake_nmap(monkeypatch)
+    sizes = []
+
+    def fake(nmap, network, options, batch, skip, timeout, is_cancelled):
+        sizes.append(len(batch))
+        return _xml_for(batch)
+
+    monkeypatch.setattr(nmap_scan, "_run_batch", fake)
+
+    async def go():
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=_ips(20))
+        await nmap_scan._task
+
+    asyncio.run(go())
+    assert sizes == [8, 8, 4]
+    assert max(sizes) <= nmap_scan.HOSTS_PER_BATCH
+
+
+def test_each_batch_is_saved_before_the_next_starts(temp_db, monkeypatch):
+    _fake_nmap(monkeypatch)
+    already_saved = []
+
+    def fake(nmap, network, options, batch, skip, timeout, is_cancelled):
+        already_saved.append(len(db.list_discovered_hosts()))
+        return _xml_for(batch)
+
+    monkeypatch.setattr(nmap_scan, "_run_batch", fake)
+
+    async def go():
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=_ips(20))
+        await nmap_scan._task
+
+    asyncio.run(go())
+    assert already_saved == [0, 8, 16], "results were only written at the very end"
+    st = nmap_scan.status()
+    assert st["status"] == "done" and st["scanned"] == 20 and st["found"] == 20
+
+
+def test_timeout_keeps_the_batches_that_finished(temp_db, monkeypatch):
+    _fake_nmap(monkeypatch)
+
+    def fake(nmap, network, options, batch, skip, timeout, is_cancelled):
+        if batch[0] == "192.168.1.9":
+            raise TimeoutError("nmap timed out after 240s")
+        return _xml_for(batch)
+
+    monkeypatch.setattr(nmap_scan, "_run_batch", fake)
+
+    async def go():
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=_ips(20))
+        await nmap_scan._task
+
+    asyncio.run(go())
+    st = nmap_scan.status()
+    assert st["status"] == "partial"
+    assert st["scanned"] == 8 and st["found"] == 8
+    assert len(db.list_discovered_hosts()) == 8, "4 minutes of scanning was thrown away"
+    assert "kept" in st["error"]
+
+
+def test_cancel_keeps_the_batches_that_finished(temp_db, monkeypatch):
+    _fake_nmap(monkeypatch)
+
+    def fake(nmap, network, options, batch, skip, timeout, is_cancelled):
+        if batch[0] == "192.168.1.9":
+            nmap_scan.cancel()
+            raise asyncio.CancelledError()
+        return _xml_for(batch)
+
+    monkeypatch.setattr(nmap_scan, "_run_batch", fake)
+
+    async def go():
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=_ips(20))
+        await nmap_scan._task
+
+    asyncio.run(go())
+    st = nmap_scan.status()
+    assert st["status"] == "cancelled"
+    assert st["found"] == 8 and len(db.list_discovered_hosts()) == 8
+
+
+def test_timeout_with_nothing_saved_is_an_error(temp_db, monkeypatch):
+    _fake_nmap(monkeypatch)
+
+    def fake(nmap, network, options, batch, skip, timeout, is_cancelled):
+        raise TimeoutError("nmap timed out after 240s")
+
+    monkeypatch.setattr(nmap_scan, "_run_batch", fake)
+
+    async def go():
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=_ips(4))
+        await nmap_scan._task
+
+    asyncio.run(go())
+    st = nmap_scan.status()
+    assert st["status"] == "error" and st["scanned"] == 0
+    assert db.list_discovered_hosts() == []
+
+
+def test_host_list_uses_Pn_and_range_does_not(temp_db, monkeypatch):
+    _fake_nmap(monkeypatch)
+    flags = []
+
+    def fake(nmap, network, options, batch, skip, timeout, is_cancelled):
+        flags.append(skip)
+        return _xml_for(batch)
+
+    monkeypatch.setattr(nmap_scan, "_run_batch", fake)
+
+    async def go():
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=_ips(2))
+        await nmap_scan._task
+        await nmap_scan.start_deep_scan("192.168.1.0/30")
+        await nmap_scan._task
+
+    asyncio.run(go())
+    assert flags == [True, False]
+    assert nmap_scan.status()["scope"] == "range"
+
+
+def test_budget_defaults_to_the_estimate_and_honours_an_override(temp_db, monkeypatch):
+    _fake_nmap(monkeypatch)
+    monkeypatch.setattr(nmap_scan, "_run_batch",
+                        lambda *a, **k: "<nmaprun></nmaprun>")
+    ips = _ips(40)
+
+    async def go():
+        auto = await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=ips)
+        await nmap_scan._task
+        manual = await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=ips, timeout=120)
+        await nmap_scan._task
+        capped = await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=ips, timeout=99999)
+        await nmap_scan._task
+        return auto, manual, capped
+
+    auto, manual, capped = asyncio.run(go())
+    assert auto["timeout"] == nmap_scan.estimate_timeout(40, True)
+    assert manual["timeout"] == 120
+    assert capped["timeout"] == nmap_scan.MAX_TIMEOUT
+
+
+def test_mock_mode_honours_an_explicit_host_list(temp_db):
+    async def go():
+        snap = await nmap_scan.start_deep_scan("192.168.1.0/24", mock=True,
+                                               hosts=["192.168.1.7", "192.168.1.9"])
+        await nmap_scan._task
+        return snap
+
+    snap = asyncio.run(go())
+    assert snap["total"] == 2 and snap["scope"] == "hosts"
+    assert {h["ip"] for h in db.list_discovered_hosts()} == {"192.168.1.7", "192.168.1.9"}
+    assert nmap_scan.status()["scanned"] == 2
+
+
+def test_api_rejects_a_host_list_outside_the_range(temp_db):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+    client = TestClient(app)  # no context manager: keep the collector stopped
+    r = client.post("/api/discovery/deepscan",
+                    json={"cidr": "192.168.1.0/24", "hosts": ["10.0.0.1"], "mock": True})
+    assert r.status_code == 422
+    assert "outside" in r.json()["detail"]

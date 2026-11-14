@@ -10,13 +10,16 @@ change in time, then multiply by 8 to turn bytes into bits:
 
 Two real-world wrinkles this module handles:
 
-  * **Counter wrap.** 32-bit counters (the classic ifInOctets) roll over at 2**32.
-    A negative delta usually means one wrap, so we add 2**32 back. (64-bit
-    ifHCInOctets exist for fast links; the same math works, they just rarely wrap.)
+  * **Counter wrap.** 32-bit counters (the classic ifInOctets) roll over at 2**32,
+    so a negative delta usually means one wrap and we add 2**32 back. A counter
+    that has already exceeded 2**32 must be 64-bit (ifHCInOctets), which cannot
+    realistically wrap — there a decrease is a reset and the pair is dropped
+    rather than turned into a fabricated ~34 Gbps spike.
   * **Counter reset.** A reboot zeroes the totals. We detect a reboot via a
     *decreasing* sysUpTime and skip that sample pair entirely. A manual
-    `clear counters` without a reboot is indistinguishable from a wrap on 32-bit
-    counters — a known limitation; real NMS use 64-bit ifHC counters + uptime.
+    `clear counters` without a reboot is indistinguishable from a wrap while both
+    readings are still below 2**32 — a known limitation; real NMS use 64-bit ifHC
+    counters + uptime.
 
 Rates are computed on read from the stored raw samples — nothing new is persisted,
 so the graph always reflects whatever history is currently retained.
@@ -25,15 +28,23 @@ so the graph always reflects whatever history is currently retained.
 COUNTER32_MAX = 2 ** 32
 
 
-def _rate_bps(prev: int, cur: int, dt: float) -> float | None:
+def _counter(value: object) -> int | None:
+    """Octet counters come from device JSON: null or garbage must not raise."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _rate_bps(prev: int | None, cur: int | None, dt: float) -> float | None:
     """Bits/sec between two counter readings, or None if the pair is unusable."""
-    if dt <= 0:
+    if prev is None or cur is None or dt <= 0:
         return None
     delta = cur - prev
     if delta < 0:
-        delta += COUNTER32_MAX  # assume a single 32-bit wrap
-    if delta < 0:
-        return None  # drop larger than one full counter space: not a single wrap
+        if max(prev, cur) >= COUNTER32_MAX:
+            return None  # 64-bit counter went backwards: a reset, not a wrap
+        delta += COUNTER32_MAX  # both readings fit in 32 bits: assume one wrap
     return delta * 8.0 / dt
 
 
@@ -41,10 +52,16 @@ def _interfaces(sample: dict) -> dict[int, dict]:
     extra = sample.get("extra")
     if not isinstance(extra, dict):
         return {}
+    ifaces = extra.get("interfaces")
+    if not isinstance(ifaces, list):
+        return {}
     out = {}
-    for iface in extra.get("interfaces", []):
-        if isinstance(iface, dict) and "index" in iface:
-            out[int(iface["index"])] = iface
+    for iface in ifaces:
+        if not isinstance(iface, dict):
+            continue
+        idx = _counter(iface.get("index"))
+        if idx is not None:
+            out[idx] = iface
     return out
 
 
@@ -77,8 +94,8 @@ def interface_rates(samples: list[dict]) -> list[dict]:
                     p = prev_ifaces.get(idx)
                     if p is None:
                         continue
-                    in_bps = _rate_bps(int(p.get("in_octets", 0)), int(c.get("in_octets", 0)), dt)
-                    out_bps = _rate_bps(int(p.get("out_octets", 0)), int(c.get("out_octets", 0)), dt)
+                    in_bps = _rate_bps(_counter(p.get("in_octets")), _counter(c.get("in_octets")), dt)
+                    out_bps = _rate_bps(_counter(p.get("out_octets")), _counter(c.get("out_octets")), dt)
                     if in_bps is None and out_bps is None:
                         continue
                     entry = series.setdefault(idx, {

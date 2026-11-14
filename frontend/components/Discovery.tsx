@@ -8,16 +8,36 @@ import {
   startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
   type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanState,
 } from "@/lib/api";
+import { download } from "@/lib/topology";
 
 const PRESETS = ["192.168.1.0/24", "192.168.0.0/24", "10.0.0.0/24", "172.16.0.0/24"];
 const CONCURRENCY = [8, 16, 24, 48, 64];
 const TIMEOUTS = [1, 2, 3];
 const TOP_PORTS = [25, 100, 500, 1000];
 const TIMINGS = [{ v: 1, label: "T1 · gentle" }, { v: 2, label: "T2 · polite" }, { v: 3, label: "T3 · normal" }];
+const DEEP_BUDGETS = [{ v: 0, label: "Auto" }, { v: 300, label: "5 min" }, { v: 900, label: "15 min" },
+  { v: 1800, label: "30 min" }, { v: 3600, label: "60 min" }];
 type SortKey = "ip" | "latency" | "hostname";
+type DeepScope = "range" | "discovered" | "selected";
 
 function ipToNum(ip: string): number {
   return ip.split(".").reduce((n, o) => n * 256 + (Number(o) || 0), 0);
+}
+// Mirrors the backend's containment check so the UI can offer the hosts a sweep
+// found inside the current range. Malformed input simply matches nothing.
+function inCidr(ip: string, cidr: string): boolean {
+  const m = cidr.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
+  if (!m) return false;
+  const octets = m.slice(1, 5).map(Number);
+  const bits = Number(m[5]);
+  if (octets.some((o) => o > 255) || bits > 32) return false;
+  const size = 2 ** (32 - bits);
+  const net = Math.floor(ipToNum(octets.join(".")) / size) * size;
+  const n = ipToNum(ip);
+  return n >= net && n < net + size;
+}
+function fmtBudget(s: number): string {
+  return s < 60 ? `${s}s` : `${Math.round(s / 60)}m`;
 }
 function fmtTime(ts: number): string {
   return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -31,6 +51,7 @@ function statusLabel(s: ScanState["status"]): string {
   if (s === "running") return "Scanning";
   if (s === "done") return "Complete";
   if (s === "cancelled") return "Cancelled";
+  if (s === "partial") return "Partial";
   return "Error";
 }
 
@@ -43,25 +64,28 @@ function exportCsv(hosts: DiscoveredHost[]) {
       new Date(h.first_seen * 1000).toISOString(), new Date(h.last_seen * 1000).toISOString()];
     lines.push(row.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","));
   }
-  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `discovery-${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  download(`discovery-${new Date().toISOString().slice(0, 10)}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
 }
 
 function portLabel(p: OpenPort): string {
   return p.service ? `${p.port} · ${p.service}` : `${p.port}/${p.protocol}`;
 }
 
+// Mirrors the backend guard so the opt-in only appears when it is relevant.
+// Malformed input returns true and is left for the backend to reject.
+function isPrivateCidr(cidr: string): boolean {
+  const m = cidr.trim().match(/^(\d{1,3})\.(\d{1,3})\./);
+  if (!m) return true;
+  const a = Number(m[1]), b = Number(m[2]);
+  return a === 10 || a === 127 || (a === 169 && b === 254)
+    || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
 export default function Discovery({
   open, onClose, notify, onChanged,
 }: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void }) {
   const [cidr, setCidr] = useState("192.168.1.0/24");
+  const [allowPublic, setAllowPublic] = useState(false);
   const [concurrency, setConcurrency] = useState(24);
   const [timeout, setTimeoutS] = useState(1);
   const [scan, setScan] = useState<ScanState | null>(null);
@@ -79,9 +103,11 @@ export default function Discovery({
   const [topPorts, setTopPorts] = useState(100);
   const [serviceDetection, setServiceDetection] = useState(true);
   const [osDetection, setOsDetection] = useState(false);
-  const [timing, setTiming] = useState(2);
+  const [timing, setTiming] = useState(3);
   const [mockMode, setMockMode] = useState(false);
   const [authorized, setAuthorized] = useState(false);
+  const [deepScope, setDeepScope] = useState<DeepScope>("range");
+  const [deepBudget, setDeepBudget] = useState(0);
   const [cdpScan, setCdpScan] = useState<CDPState | null>(null);
   const [cdpNeighbors, setCdpNeighbors] = useState<CDPNeighbor[]>([]);
   const [showCdp, setShowCdp] = useState(false);
@@ -131,6 +157,10 @@ export default function Discovery({
     if (open) { setError(null); setConfirmClear(false); setSelected(new Set()); }
   }, [open]);
 
+  // Authorization and target selection are per-range: never let a stale opt-in
+  // or a host list belonging to another network carry over.
+  useEffect(() => { setAllowPublic(false); setError(null); setDeepScope("range"); }, [cidr]);
+
   const running = scan?.status === "running";
   const deepRunning = deepScan?.status === "running";
   const cdpRunning = cdpScan?.status === "running";
@@ -139,7 +169,7 @@ export default function Discovery({
   const start = async () => {
     setBusy(true); setError(null);
     try {
-      const s = await startDiscovery(cidr, concurrency, timeout);
+      const s = await startDiscovery(cidr, concurrency, timeout, allowPublic);
       setScan(s);
       notify(`Sweeping ${s.cidr} · ${s.total} addresses`, "info");
     } catch (e) {
@@ -152,15 +182,23 @@ export default function Discovery({
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 
+  const discoveredInRange = useMemo(() => hosts.filter((h) => inCidr(h.ip, cidr)), [hosts, cidr]);
+  const selectedInRange = useMemo(
+    () => discoveredInRange.filter((h) => selected.has(h.ip)).map((h) => h.ip),
+    [discoveredInRange, selected]);
+  const deepTargets = deepScope === "discovered" ? discoveredInRange.map((h) => h.ip) : selectedInRange;
+
   const startDeep = async () => {
     setBusy(true); setError(null);
     try {
       const s = await startDeepScan(cidr, {
         top_ports: topPorts, service_detection: serviceDetection,
-        os_detection: osDetection, timing, mock: mockMode,
+        os_detection: osDetection, timing, mock: mockMode, allow_public: allowPublic,
+        hosts: deepScope === "range" ? undefined : deepTargets,
+        timeout: deepBudget || undefined,
       });
       setDeepScan(s); setShowDeep(true);
-      notify(`Deep-scanning ${s.cidr} · ${s.mode === "mock" ? "mock" : "nmap"} · top ${s.options.top_ports} ports`, "info");
+      notify(`Deep-scanning ${s.total} host${s.total === 1 ? "" : "s"} on ${s.cidr} · ${s.mode === "mock" ? "mock" : "nmap"} · budget ${fmtBudget(s.timeout)}`, "info");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start the deep scan");
     } finally { setBusy(false); }
@@ -272,6 +310,7 @@ export default function Discovery({
   const selectedHosts = hosts.filter((h) => selected.has(h.ip) && !h.monitored);
   const allSelected = newVisible.length > 0 && newVisible.every((h) => selected.has(h.ip));
   const pct = scan && scan.total ? Math.round((scan.scanned / scan.total) * 100) : 0;
+  const deepPct = deepScan && deepScan.total ? Math.round((deepScan.scanned / deepScan.total) * 100) : 0;
 
   const toggle = (ip: string) => setSelected((s) => {
     const n = new Set(s);
@@ -313,6 +352,12 @@ export default function Discovery({
                   <button key={p} className={`dis-preset ${cidr === p ? "active" : ""}`} onClick={() => setCidr(p)} disabled={running}>{p}</button>
                 ))}
               </div>
+              {!isPrivateCidr(cidr) && (
+                <label className="dis-deep-auth">
+                  <input type="checkbox" checked={allowPublic} onChange={(e) => setAllowPublic(e.target.checked)} disabled={running} />
+                  Allow public range — I am authorized to scan it
+                </label>
+              )}
             </div>
             <div className="dis-knobs">
               <div className="field">
@@ -374,6 +419,28 @@ export default function Discovery({
               <span>Deep scanning actively probes ports and services — more intrusive than a ping sweep. Only scan networks you are authorized to scan.</span>
             </div>
 
+            <div className="dis-deep-scope">
+              <span className="dis-scope-label">Targets</span>
+              <div className="seg" role="group" aria-label="Deep scan targets">
+                <button className={deepScope === "range" ? "active" : ""} onClick={() => setDeepScope("range")} disabled={deepRunning}>
+                  Whole range
+                </button>
+                <button className={deepScope === "discovered" ? "active" : ""} onClick={() => setDeepScope("discovered")}
+                  disabled={deepRunning || !discoveredInRange.length}
+                  title={discoveredInRange.length ? "Only the hosts the ping sweep found alive" : "Run a ping sweep first"}>
+                  Discovered<span className="cnt">{discoveredInRange.length}</span>
+                </button>
+                <button className={deepScope === "selected" ? "active" : ""} onClick={() => setDeepScope("selected")}
+                  disabled={deepRunning || !selectedInRange.length}
+                  title={selectedInRange.length ? "Only the hosts ticked in the results table" : "Tick hosts in the results table first"}>
+                  Selected<span className="cnt">{selectedInRange.length}</span>
+                </button>
+              </div>
+            </div>
+            {deepScope === "range" && discoveredInRange.length > 0 && (
+              <p className="hint-text"><Icon name="info" size={14} />The sweep already found {discoveredInRange.length} live host{discoveredInRange.length === 1 ? "" : "s"} in this range. Scanning just those skips dead addresses and repeats no host discovery — much faster.</p>
+            )}
+
             {!nmapAvailable && (
               <div className="dis-deep-fallback">
                 <Icon name="info" size={15} />
@@ -382,23 +449,32 @@ export default function Discovery({
             )}
 
             {showDeep && (
-              <div className="dis-deep-opts">
-                <div className="field">
-                  <label htmlFor="deep-ports">Top ports</label>
-                  <select id="deep-ports" className="select" value={topPorts} onChange={(e) => setTopPorts(Number(e.target.value))} disabled={deepRunning}>
-                    {TOP_PORTS.map((p) => <option key={p} value={p}>{p} ports</option>)}
-                  </select>
+              <>
+                <div className="dis-deep-opts">
+                  <div className="field">
+                    <label htmlFor="deep-ports">Top ports</label>
+                    <select id="deep-ports" className="select" value={topPorts} onChange={(e) => setTopPorts(Number(e.target.value))} disabled={deepRunning}>
+                      {TOP_PORTS.map((p) => <option key={p} value={p}>{p} ports</option>)}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="deep-timing">Timing</label>
+                    <select id="deep-timing" className="select" value={timing} onChange={(e) => setTiming(Number(e.target.value))} disabled={deepRunning}>
+                      {TIMINGS.map((t) => <option key={t.v} value={t.v}>{t.label}</option>)}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="deep-budget">Time budget</label>
+                    <select id="deep-budget" className="select" value={deepBudget} onChange={(e) => setDeepBudget(Number(e.target.value))} disabled={deepRunning}>
+                      {DEEP_BUDGETS.map((b) => <option key={b.v} value={b.v}>{b.label}</option>)}
+                    </select>
+                  </div>
+                  <label className="dis-deep-check"><input type="checkbox" checked={serviceDetection} onChange={(e) => setServiceDetection(e.target.checked)} disabled={deepRunning} />Service detection <span className="dis-flag">-sV</span></label>
+                  <label className="dis-deep-check"><input type="checkbox" checked={osDetection} onChange={(e) => setOsDetection(e.target.checked)} disabled={deepRunning} />OS detection <span className="dis-flag">-O</span></label>
+                  <label className="dis-deep-check"><input type="checkbox" checked={mockMode} onChange={(e) => setMockMode(e.target.checked)} disabled={deepRunning} />Mock mode <span className="dis-flag">no nmap needed</span></label>
                 </div>
-                <div className="field">
-                  <label htmlFor="deep-timing">Timing</label>
-                  <select id="deep-timing" className="select" value={timing} onChange={(e) => setTiming(Number(e.target.value))} disabled={deepRunning}>
-                    {TIMINGS.map((t) => <option key={t.v} value={t.v}>{t.label}</option>)}
-                  </select>
-                </div>
-                <label className="dis-deep-check"><input type="checkbox" checked={serviceDetection} onChange={(e) => setServiceDetection(e.target.checked)} disabled={deepRunning} />Service detection <span className="dis-flag">-sV</span></label>
-                <label className="dis-deep-check"><input type="checkbox" checked={osDetection} onChange={(e) => setOsDetection(e.target.checked)} disabled={deepRunning} />OS detection <span className="dis-flag">-O</span></label>
-                <label className="dis-deep-check"><input type="checkbox" checked={mockMode} onChange={(e) => setMockMode(e.target.checked)} disabled={deepRunning} />Mock mode <span className="dis-flag">no nmap needed</span></label>
-              </div>
+                <p className="hint-text"><Icon name="info" size={14} />Service detection is most of the cost — measured ~11s per host with it, ~0.3s without. Auto sizes the budget to the host count, and each batch is saved as it lands, so cancelling or running out of time keeps whatever finished.</p>
+              </>
             )}
 
             {deepScan && (
@@ -411,8 +487,13 @@ export default function Discovery({
                   <span className="dis-cidr-tag"><Icon name="crosshair" size={13} />{deepScan.cidr}</span>
                   <span className={`dis-mode ${deepScan.mode}`}>{deepScan.mode === "mock" ? "mock" : "nmap"}</span>
                   <div className="dis-progress-spacer" />
-                  <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(deepScan)}</span>
+                  <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(deepScan)} / {fmtBudget(deepScan.timeout)}</span>
                   <span className="dis-meta found"><Icon name="check-circle" size={13} />{deepScan.found} enriched</span>
+                </div>
+                <div className="dis-bar"><span style={{ width: `${deepPct}%` }} /></div>
+                <div className="dis-progress-foot">
+                  <span>{deepScan.scanned} / {deepScan.total} hosts · {deepScan.scope === "hosts" ? "sweep list" : "whole range"}</span>
+                  <span>{deepPct}%</span>
                 </div>
                 {deepScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{deepScan.error}</div>}
               </div>
@@ -427,9 +508,12 @@ export default function Discovery({
                 <button className="btn danger" onClick={cancelDeep}><Icon name="pause" size={16} />Cancel deep scan</button>
               ) : (
                 <button className="btn success" onClick={startDeep}
-                  disabled={busy || !cidr.trim() || !authorized || (!nmapAvailable && !mockMode)}
-                  title={!nmapAvailable && !mockMode ? "Install nmap or enable mock mode" : undefined}>
-                  <Icon name="crosshair" size={16} />Run deep scan
+                  disabled={busy || !cidr.trim() || !authorized || (!nmapAvailable && !mockMode)
+                    || (deepScope !== "range" && !deepTargets.length)}
+                  title={!nmapAvailable && !mockMode ? "Install nmap or enable mock mode"
+                    : deepScope !== "range" && !deepTargets.length ? "No hosts in this selection" : undefined}>
+                  <Icon name="crosshair" size={16} />
+                  {deepScope === "range" ? "Run deep scan" : `Deep scan ${deepTargets.length} host${deepTargets.length === 1 ? "" : "s"}`}
                 </button>
               )}
             </div>

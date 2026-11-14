@@ -16,8 +16,10 @@ def temp_db(tmp_path, monkeypatch):
         monkeypatch.setattr(settings, key, "")
     db.init_db()
     alerts._fail_counts.clear()
+    alerts._latency_opened_at.clear()
     yield
     alerts._fail_counts.clear()
+    alerts._latency_opened_at.clear()
 
 
 class FakeResponse:

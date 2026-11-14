@@ -3,10 +3,13 @@
 The database is the source of truth at runtime (edited via the API/UI). The TOML
 file is only used to seed an empty database on first launch.
 """
+import logging
 import tomllib
 from pathlib import Path
 
 from .config import settings
+
+log = logging.getLogger("targets")
 
 ALLOWED_TYPES = ("ping", "http", "host", "snmp", "service")
 ALLOWED_SNMP_TRANSPORTS = ("mock", "pysnmp")
@@ -42,8 +45,12 @@ def validate_target(raw: dict) -> dict:
         cleaned["transport"] = transport
         if raw.get("community"):
             cleaned["community"] = str(raw["community"])
-        if raw.get("port"):
-            cleaned["port"] = int(raw["port"])
+        port_raw = raw.get("port")
+        if port_raw not in (None, ""):
+            port = int(port_raw)
+            if not 1 <= port <= 65535:
+                raise ValueError("SNMP port must be between 1 and 65535.")
+            cleaned["port"] = port
     if kind == "service":
         port = int(raw.get("port", 443))
         if not 1 <= port <= 65535:
@@ -53,9 +60,23 @@ def validate_target(raw: dict) -> dict:
 
 
 def load_targets() -> list[dict]:
-    """First-run seed targets from TOML (falls back to sensible defaults)."""
+    """First-run seed targets from TOML (falls back to sensible defaults).
+
+    A bad entry is skipped rather than raised: this runs inside the app's lifespan,
+    so an exception here would stop the whole service from booting.
+    """
     path = Path(settings.targets_file)
     if not path.exists():
         return [validate_target(t) for t in DEFAULT_TARGETS]
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    return [validate_target(t) for t in data.get("targets", DEFAULT_TARGETS)]
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        log.error("Could not read %s (%s); seeding default targets", path, exc)
+        return [validate_target(t) for t in DEFAULT_TARGETS]
+    out = []
+    for raw in data.get("targets", DEFAULT_TARGETS):
+        try:
+            out.append(validate_target(raw))
+        except (ValueError, TypeError) as exc:
+            log.warning("Skipping invalid target in %s: %s", path.name, exc)
+    return out

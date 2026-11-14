@@ -37,6 +37,7 @@ export interface Target {
   address: string;
   transport?: "mock" | "pysnmp";
   community?: string;
+  community_set?: boolean;
   port?: number;
   latest: Sample | null;
 }
@@ -221,7 +222,7 @@ export interface DiscoveredHost {
   deep_scanned_at?: number | null;
 }
 
-export type ScanStatus = "running" | "done" | "cancelled" | "error";
+export type ScanStatus = "running" | "done" | "cancelled" | "partial" | "error";
 
 export interface ScanState {
   id: number;
@@ -249,12 +250,15 @@ export interface DeepScanState {
   cidr: string;
   status: ScanStatus;
   total: number;
+  scanned: number;
   found: number;
   started_at: number;
   finished_at: number | null;
   error: string | null;
   mode: "nmap" | "mock";
   options: DeepScanOptions;
+  timeout: number;
+  scope: "range" | "hosts";
 }
 
 export interface CDPNeighbor {
@@ -319,12 +323,13 @@ export interface DiscoveryResponse {
 }
 
 export const fetchDiscovery = () => get<DiscoveryResponse>("/api/discovery");
-export const startDiscovery = (cidr: string, concurrency?: number, timeout?: number) =>
-  send<ScanState>("POST", "/api/discovery", { cidr, concurrency, timeout });
+export const startDiscovery = (cidr: string, concurrency?: number, timeout?: number, allowPublic?: boolean) =>
+  send<ScanState>("POST", "/api/discovery", { cidr, concurrency, timeout, allow_public: allowPublic });
 export const cancelDiscovery = () => send<ScanState | null>("POST", "/api/discovery/cancel");
 export const startDeepScan = (cidr: string, opts: {
   top_ports?: number; service_detection?: boolean; os_detection?: boolean;
-  timing?: number; mock?: boolean; timeout?: number;
+  timing?: number; mock?: boolean; timeout?: number; allow_public?: boolean;
+  hosts?: string[];
 }) => send<DeepScanState>("POST", "/api/discovery/deepscan", { cidr, ...opts });
 export const cancelDeepScan = () => send<DeepScanState | null>("POST", "/api/discovery/deepscan/cancel");
 export const clearDiscovered = () => send<void>("DELETE", "/api/discovery/hosts");

@@ -37,6 +37,8 @@ export default function TargetManager({
 
   const set = (patch: Partial<TargetInput>) => setForm((f) => ({ ...f, ...patch }));
 
+  const communityStored = Boolean(editing && targets.find((t) => t.name === editing)?.community_set);
+
   const startEdit = (t: Target) => {
     setEditing(t.name);
     setForm({ name: t.name, type: t.type, address: t.address, transport: t.transport ?? "pysnmp", community: t.community, port: t.port });
@@ -180,7 +182,11 @@ export default function TargetManager({
                   </div>
                   <div className="field full">
                     <label htmlFor="tm-community">Community (read-only)</label>
-                    <input id="tm-community" className="input" value={form.community ?? ""} onChange={(e) => set({ community: e.target.value })} placeholder="public" />
+                    <input id="tm-community" className="input" value={form.community ?? ""} onChange={(e) => set({ community: e.target.value })}
+                      placeholder={communityStored ? "stored — leave blank to keep" : "public"} autoComplete="off" />
+                    {communityStored && (
+                      <p className="hint-text"><Icon name="info" size={14} />A community is stored but never sent back to the browser. Leave blank to keep it, or type a new one to replace it.</p>
+                    )}
                   </div>
                 </div>
               )}

@@ -63,6 +63,22 @@ def parse_network(cidr: str) -> list[str]:
     return hosts or [str(net.network_address)]
 
 
+def ensure_authorized_range(cidr: str, allow_public: bool = False) -> None:
+    """Refuse to sweep public address space unless the operator explicitly opts in.
+
+    A typo'd CIDR would otherwise send probes to internet addresses the operator
+    has no authority over.
+    """
+    if allow_public:
+        return
+    net = ipaddress.ip_network(cidr, strict=False)
+    if not net.is_private:
+        raise ValueError(
+            f"{net} is not a private range. Discovery is meant for your own LAN — "
+            "enable 'allow public range' only if you are authorized to scan it."
+        )
+
+
 def _reverse_dns(ip: str) -> str | None:
     try:
         return socket.gethostbyaddr(ip)[0]
@@ -79,12 +95,13 @@ def _snapshot() -> dict | None:
 
 
 async def start_scan(cidr: str, concurrency: int = DEFAULT_CONCURRENCY,
-                     timeout: int = DEFAULT_TIMEOUT) -> dict:
+                     timeout: int = DEFAULT_TIMEOUT, allow_public: bool = False) -> dict:
     """Begin a sweep. Must be called from the running event loop (async endpoint)."""
     global _state, _task, _cancel
     if _state and _state["status"] == "running":
         raise RuntimeError("A sweep is already running — cancel it first.")
     hosts = parse_network(cidr)
+    ensure_authorized_range(cidr, allow_public)
     concurrency = max(1, min(int(concurrency), 128))
     timeout = max(1, min(int(timeout), 5))
     network = str(ipaddress.ip_network(cidr, strict=False))
@@ -102,6 +119,9 @@ async def start_scan(cidr: str, concurrency: int = DEFAULT_CONCURRENCY,
 async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
     global _state
     sem = asyncio.Semaphore(concurrency)
+    # Bind the id up front: reading _state["id"] per probe would let a straggler
+    # from this sweep write hosts into a later sweep.
+    scan_id = _state["id"]
 
     async def probe(ip: str) -> None:
         if _cancel.is_set():
@@ -113,12 +133,22 @@ async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
             _state["scanned"] += 1
             if up:
                 hostname = await asyncio.to_thread(_reverse_dns, ip)
-                db.upsert_discovered_host(ip, hostname, latency, _state["id"])
+                db.upsert_discovered_host(ip, hostname, latency, scan_id)
                 _state["found"] += 1
 
     try:
-        await asyncio.gather(*(probe(ip) for ip in hosts))
-        _state["status"] = "cancelled" if _cancel.is_set() else "done"
+        # return_exceptions keeps every probe awaited: without it the first
+        # failure abandons the rest as orphans that mutate the next sweep.
+        results = await asyncio.gather(*(probe(ip) for ip in hosts), return_exceptions=True)
+        failures = [r for r in results if isinstance(r, BaseException)]
+        if _cancel.is_set():
+            _state["status"] = "cancelled"
+        elif failures:
+            _state["status"] = "error"
+            _state["error"] = f"{len(failures)} probe(s) failed: {failures[0]}"
+            log.error("Discovery sweep had %d failing probes", len(failures), exc_info=failures[0])
+        else:
+            _state["status"] = "done"
     except asyncio.CancelledError:
         _state["status"] = "cancelled"
         raise
@@ -128,7 +158,7 @@ async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
         log.exception("Discovery sweep failed")
     finally:
         _state["finished_at"] = time.time()
-        db.finish_scan(_state["id"], _state["status"], _state["scanned"], _state["found"])
+        db.finish_scan(scan_id, _state["status"], _state["scanned"], _state["found"])
 
 
 def cancel() -> dict | None:

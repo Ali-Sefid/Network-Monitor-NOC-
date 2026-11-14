@@ -12,8 +12,10 @@ def temp_db(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "latency_threshold_ms", 500.0)
     db.init_db()
     alerts._fail_counts.clear()
+    alerts._latency_opened_at.clear()
     yield
     alerts._fail_counts.clear()
+    alerts._latency_opened_at.clear()
 
 
 def _sample(target="r1", up=True, latency=10.0):

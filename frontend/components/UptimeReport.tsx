@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Icon, { TYPE_ICON } from "@/components/Icon";
 import { fetchUptime, type TargetUptime, type UptimeHour, type UptimeReport as Report } from "@/lib/api";
+import { download } from "@/lib/topology";
 
 const WINDOWS = [
   { label: "6h", hours: 6 },
@@ -65,15 +66,7 @@ function exportCsv(report: Report) {
       t.downtime_seconds.toFixed(1), String(t.outages), t.longest_outage_seconds.toFixed(1), String(t.samples)];
     lines.push(row.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(","));
   }
-  const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `uptime-${report.hours}h-${new Date().toISOString().slice(0, 10)}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  download(`uptime-${report.hours}h-${new Date().toISOString().slice(0, 10)}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
 }
 
 function TargetRow({ t, sla }: { t: TargetUptime; sla: number }) {

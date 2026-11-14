@@ -40,13 +40,22 @@ def health():
 
 # --- Targets (read) ---
 
+def _redact_target(t: dict) -> dict:
+    """The SNMP community is a credential — expose only whether one is stored."""
+    out = dict(t)
+    if "community" in out:
+        out["community_set"] = bool(out["community"])
+        out["community"] = ""
+    return out
+
+
 @router.get("/targets")
 def list_targets():
     latest = {s["target"]: _decode_extra(s) for s in db.latest_samples()}
     out = []
     for t in db.list_targets():
         sample = latest.get(t["name"], {})
-        out.append({**t, "latest": sample or None})
+        out.append({**_redact_target(t), "latest": sample or None})
     return out
 
 
@@ -80,14 +89,19 @@ def create_target(payload: dict):
     if db.get_target(target["name"]) is not None:
         raise HTTPException(status_code=409, detail=f"Target '{target['name']}' already exists.")
     db.upsert_target(target)
-    return target
+    return _redact_target(target)
 
 
 @router.put("/targets/{name}")
 def update_target(name: str, payload: dict):
-    if db.get_target(name) is None:
+    existing = db.get_target(name)
+    if existing is None:
         raise HTTPException(status_code=404, detail="Unknown target")
     body = {**payload, "name": payload.get("name", name)}
+    # Write-only secret: a blank community means "keep the stored one", so editing
+    # an unrelated field can't silently wipe the credential.
+    if not body.get("community") and existing.get("community"):
+        body["community"] = existing["community"]
     try:
         target = validate_target(body)
     except (ValueError, TypeError) as exc:
@@ -97,7 +111,7 @@ def update_target(name: str, payload: dict):
     if target["name"] != name:
         db.delete_target(name)  # rename: drop old row (and its history)
     db.upsert_target(target)
-    return target
+    return _redact_target(target)
 
 
 @router.delete("/targets/{name}", status_code=204)
@@ -186,6 +200,7 @@ class DiscoverPayload(BaseModel):
     cidr: str
     concurrency: int | None = None
     timeout: int | None = None
+    allow_public: bool = False
 
 
 @router.post("/discovery")
@@ -195,6 +210,7 @@ async def start_discovery(payload: DiscoverPayload):
             payload.cidr,
             payload.concurrency or discovery.DEFAULT_CONCURRENCY,
             payload.timeout or discovery.DEFAULT_TIMEOUT,
+            allow_public=payload.allow_public,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -234,6 +250,8 @@ class DeepScanPayload(BaseModel):
     timing: int | None = None
     mock: bool = False
     timeout: int | None = None
+    allow_public: bool = False
+    hosts: list[str] | None = None
 
 
 @router.post("/discovery/deepscan")
@@ -246,7 +264,9 @@ async def start_deep_scan(payload: DeepScanPayload):
             os_detection=payload.os_detection,
             timing=payload.timing if payload.timing is not None else nmap_scan.DEFAULT_TIMING,
             mock=payload.mock,
-            timeout=payload.timeout or nmap_scan.DEFAULT_TIMEOUT,
+            timeout=payload.timeout,
+            allow_public=payload.allow_public,
+            hosts=payload.hosts,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
