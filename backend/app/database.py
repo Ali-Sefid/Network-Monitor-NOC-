@@ -628,6 +628,60 @@ def clear_lldp_neighbors() -> None:
         conn.execute("DELETE FROM lldp_neighbors")
 
 
+# --- Saved discovery ranges (one JSON blob in `settings`, like the topology) ---
+
+def get_saved_ranges() -> list | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='discovery_ranges'").fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row["value"])
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, list) else None
+
+
+def get_ranges_revision() -> int:
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='discovery_ranges_rev'").fetchone()
+    try:
+        return int(row["value"]) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def replace_saved_ranges(ranges: list, base_rev: int | None = None) -> bool:
+    """Write the list and bump its revision. False if another session wrote first.
+
+    The whole list is replaced on every edit, so without this guard two operators
+    editing at once would silently overwrite each other's ranges.
+    """
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='discovery_ranges_rev'").fetchone()
+        try:
+            rev = int(row["value"]) if row else 0
+        except (TypeError, ValueError):
+            rev = 0
+        if base_rev is not None and base_rev != rev:
+            return False
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('discovery_ranges',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(ranges),),
+        )
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('discovery_ranges_rev',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(rev + 1),),
+        )
+    return True
+
+
+def set_saved_ranges(ranges: list) -> None:
+    replace_saved_ranges(ranges)
+
+
 # --- Topology graph (stored as one JSON blob in `settings`, like notification config) ---
 
 def get_topology_graph() -> dict | None:

@@ -322,6 +322,24 @@ export interface DiscoveryResponse {
   lldp_neighbors: LLDPNeighbor[];
 }
 
+export interface SavedRange {
+  id: string;
+  label: string;
+  cidr: string;
+  hosts: number;
+  private: boolean;
+}
+
+export interface SavedRangeInput {
+  id?: string;
+  label?: string;
+  cidr: string;
+}
+
+export const fetchSavedRanges = () => get<{ ranges: SavedRange[]; rev: number }>("/api/discovery/ranges");
+export const saveSavedRanges = (list: SavedRangeInput[], baseRev: number) =>
+  send<{ ranges: SavedRange[]; rev: number }>("PUT", "/api/discovery/ranges", { ranges: list, base_rev: baseRev });
+
 export const fetchDiscovery = () => get<DiscoveryResponse>("/api/discovery");
 export const startDiscovery = (cidr: string, concurrency?: number, timeout?: number, allowPublic?: boolean) =>
   send<ScanState>("POST", "/api/discovery", { cidr, concurrency, timeout, allow_public: allowPublic });

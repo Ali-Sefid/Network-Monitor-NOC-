@@ -15,6 +15,7 @@ from . import discovery
 from . import lldp
 from . import nmap_scan
 from . import notifications
+from . import ranges
 from . import runtime
 from . import topology
 from .targets import validate_target
@@ -238,6 +239,35 @@ def clear_discovered():
 def delete_discovered(ip: str):
     discovery.delete_host(ip)
     return None
+
+
+# --- Saved discovery ranges (the operator's editable preset list) ---
+
+class SavedRangePayload(BaseModel):
+    id: str | None = None
+    label: str = ""
+    cidr: str
+
+
+class SavedRangesPayload(BaseModel):
+    ranges: list[SavedRangePayload]
+    base_rev: int | None = None
+
+
+@router.get("/discovery/ranges")
+def get_saved_ranges():
+    return {"ranges": ranges.get_ranges(), "rev": ranges.get_revision()}
+
+
+@router.put("/discovery/ranges")
+def put_saved_ranges(payload: SavedRangesPayload):
+    try:
+        saved = ranges.save_ranges([r.model_dump() for r in payload.ranges], payload.base_rev)
+    except ranges.StaleRangesError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"ranges": saved, "rev": ranges.get_revision()}
 
 
 # --- Deep-scan discovery (opt-in nmap port/service/OS enrichment) ---

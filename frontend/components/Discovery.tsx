@@ -2,15 +2,16 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Icon from "@/components/Icon";
+import SavedRanges from "@/components/SavedRanges";
 import type { Notify } from "@/components/Toast";
 import {
   cancelCDP, cancelDeepScan, cancelDiscovery, cancelLLDP, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery,
   startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
   type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanState,
 } from "@/lib/api";
+import { isPrivateCidr } from "@/lib/cidr";
 import { download } from "@/lib/topology";
 
-const PRESETS = ["192.168.1.0/24", "192.168.0.0/24", "10.0.0.0/24", "172.16.0.0/24"];
 const CONCURRENCY = [8, 16, 24, 48, 64];
 const TIMEOUTS = [1, 2, 3];
 const TOP_PORTS = [25, 100, 500, 1000];
@@ -69,16 +70,6 @@ function exportCsv(hosts: DiscoveredHost[]) {
 
 function portLabel(p: OpenPort): string {
   return p.service ? `${p.port} · ${p.service}` : `${p.port}/${p.protocol}`;
-}
-
-// Mirrors the backend guard so the opt-in only appears when it is relevant.
-// Malformed input returns true and is left for the backend to reject.
-function isPrivateCidr(cidr: string): boolean {
-  const m = cidr.trim().match(/^(\d{1,3})\.(\d{1,3})\./);
-  if (!m) return true;
-  const a = Number(m[1]), b = Number(m[2]);
-  return a === 10 || a === 127 || (a === 169 && b === 254)
-    || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
 }
 
 export default function Discovery({
@@ -347,11 +338,7 @@ export default function Discovery({
                   placeholder="192.168.1.0/24" spellCheck={false} disabled={running}
                   onKeyDown={(e) => { if (e.key === "Enter" && !running) start(); }} />
               </div>
-              <div className="dis-presets">
-                {PRESETS.map((p) => (
-                  <button key={p} className={`dis-preset ${cidr === p ? "active" : ""}`} onClick={() => setCidr(p)} disabled={running}>{p}</button>
-                ))}
-              </div>
+              <SavedRanges current={cidr} disabled={running} onSelect={setCidr} notify={notify} />
               {!isPrivateCidr(cidr) && (
                 <label className="dis-deep-auth">
                   <input type="checkbox" checked={allowPublic} onChange={(e) => setAllowPublic(e.target.checked)} disabled={running} />
