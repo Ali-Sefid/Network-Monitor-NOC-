@@ -1,13 +1,15 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/components/Icon";
 import SavedRanges from "@/components/SavedRanges";
+import SweepHistory from "@/components/SweepHistory";
 import type { Notify } from "@/components/Toast";
 import {
-  cancelCDP, cancelDeepScan, cancelDiscovery, cancelLLDP, clearDiscovered, createTarget, deleteDiscovered, fetchDiscovery,
+  cancelCDP, cancelDeepScan, cancelDiscovery, cancelLLDP, clearCDP, clearDiscovered, clearLLDP, createTarget,
+  deleteDiscovered, fetchDiscovery, fetchTopology, importNeighbors, restoreCDP, restoreDiscovered, restoreLLDP,
   startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
-  type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanState,
+  type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanRecord, type ScanState, type TopoNode,
 } from "@/lib/api";
 import { isPrivateCidr } from "@/lib/cidr";
 import { download } from "@/lib/topology";
@@ -20,6 +22,12 @@ const DEEP_BUDGETS = [{ v: 0, label: "Auto" }, { v: 300, label: "5 min" }, { v: 
   { v: 1800, label: "30 min" }, { v: 3600, label: "60 min" }];
 type SortKey = "ip" | "latency" | "hostname";
 type DeepScope = "range" | "discovered" | "selected";
+type Protocol = "cdp" | "lldp";
+type Neighbor = CDPNeighbor | LLDPNeighbor;
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
 
 function ipToNum(ip: string): number {
   return ip.split(".").reduce((n, o) => n * 256 + (Number(o) || 0), 0);
@@ -73,8 +81,8 @@ function portLabel(p: OpenPort): string {
 }
 
 export default function Discovery({
-  open, onClose, notify, onChanged,
-}: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void }) {
+  open, onClose, notify, onChanged, onOpenTopology,
+}: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void; onOpenTopology: () => void }) {
   const [cidr, setCidr] = useState("192.168.1.0/24");
   const [allowPublic, setAllowPublic] = useState(false);
   const [concurrency, setConcurrency] = useState(24);
@@ -113,6 +121,38 @@ export default function Discovery({
   const [lldpCommunity, setLldpCommunity] = useState("public");
   const [lldpMock, setLldpMock] = useState(false);
   const [lldpAuthorized, setLldpAuthorized] = useState(false);
+  const [cdpSelected, setCdpSelected] = useState<Set<number>>(new Set());
+  const [lldpSelected, setLldpSelected] = useState<Set<number>>(new Set());
+  const [confirmClearCdp, setConfirmClearCdp] = useState(false);
+  const [confirmClearLldp, setConfirmClearLldp] = useState(false);
+  const [mapNodes, setMapNodes] = useState<TopoNode[]>([]);
+  const [mapBusy, setMapBusy] = useState<Protocol | null>(null);
+  const [historyKey, setHistoryKey] = useState(0);
+  const [flashId, setFlashId] = useState<number | null>(null);
+  const [newScanId, setNewScanId] = useState<number | null>(null);
+  const prevScan = useRef<{ id: number; status: string } | null>(null);
+
+  // Which neighbors are already drawn on the topology map, so a row can show
+  // "On map" instead of offering to add a duplicate.
+  const loadMap = useCallback(async () => {
+    try { setMapNodes((await fetchTopology()).nodes); } catch { /* the map is optional context */ }
+  }, []);
+
+  useEffect(() => { if (open) loadMap(); }, [open, loadMap]);
+
+  const mappedKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const n of mapNodes) {
+      if (n.address) keys.add(`ip:${n.address.trim().toLowerCase()}`);
+      keys.add(`name:${n.label.trim().toLowerCase()}`);
+    }
+    return keys;
+  }, [mapNodes]);
+
+  const isMapped = useCallback((n: Neighbor) => {
+    const ip = (n.neighbor_ip || "").trim().toLowerCase();
+    return (!!ip && mappedKeys.has(`ip:${ip}`)) || mappedKeys.has(`name:${n.neighbor_device.trim().toLowerCase()}`);
+  }, [mappedKeys]);
 
   const load = useCallback(async () => {
     try {
@@ -145,8 +185,40 @@ export default function Discovery({
   }, [open, onClose]);
 
   useEffect(() => {
-    if (open) { setError(null); setConfirmClear(false); setSelected(new Set()); }
+    if (open) {
+      setError(null); setConfirmClear(false); setSelected(new Set());
+      setConfirmClearCdp(false); setConfirmClearLldp(false);
+      setCdpSelected(new Set()); setLldpSelected(new Set());
+      setHistoryKey((k) => k + 1);
+    } else {
+      prevScan.current = null; setFlashId(null); setNewScanId(null);
+    }
   }, [open]);
+
+  // The live card belongs to a sweep in flight. Once it finishes, hold it for a
+  // beat so the result is readable, then hand the run over to the archive.
+  useEffect(() => {
+    if (!open || !scan) return;
+    const prev = prevScan.current;
+    prevScan.current = { id: scan.id, status: scan.status };
+    if (prev?.id === scan.id && prev.status === "running" && scan.status !== "running") {
+      setFlashId(scan.id);
+      setNewScanId(scan.id);
+      setHistoryKey((k) => k + 1);
+    }
+  }, [open, scan?.id, scan?.status]);
+
+  useEffect(() => {
+    if (flashId === null) return;
+    const t = setTimeout(() => setFlashId(null), 3400);
+    return () => clearTimeout(t);
+  }, [flashId]);
+
+  useEffect(() => {
+    if (newScanId === null) return;
+    const t = setTimeout(() => setNewScanId(null), 10000);
+    return () => clearTimeout(t);
+  }, [newScanId]);
 
   // Authorization and target selection are per-range: never let a stale opt-in
   // or a host list belonging to another network carry over.
@@ -171,6 +243,25 @@ export default function Discovery({
   const cancel = async () => {
     try { await cancelDiscovery(); await load(); notify("Sweep cancelled", "info"); }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
+  };
+
+  const loadSettings = (s: ScanRecord) => {
+    setCidr(s.cidr); setConcurrency(s.concurrency); setTimeoutS(s.timeout);
+    notify(`Loaded ${s.cidr} · ${s.concurrency} at once · ${s.timeout}s timeout`, "info");
+  };
+
+  // Re-running from the archive never inherits a public-range opt-in: the
+  // operator has to authorize that network again in the form.
+  const rerun = async (s: ScanRecord) => {
+    setCidr(s.cidr); setConcurrency(s.concurrency); setTimeoutS(s.timeout);
+    setBusy(true);
+    try {
+      const started = await startDiscovery(s.cidr, s.concurrency, s.timeout, false);
+      setScan(started);
+      notify(`Sweeping ${started.cidr} · ${started.total} addresses`, "info");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Could not start the sweep", "error");
+    } finally { setBusy(false); }
   };
 
   const discoveredInRange = useMemo(() => hosts.filter((h) => inCidr(h.ip, cidr)), [hosts, cidr]);
@@ -272,13 +363,63 @@ export default function Discovery({
     } catch (e) { setError(e instanceof Error ? e.message : "Delete failed"); }
   };
 
+  const undoClear = (what: string, count: number, restore: () => Promise<{ restored: number }>) => {
+    notify(`Cleared ${plural(count, what)}`, "info", {
+      label: "Undo",
+      onClick: async () => {
+        try {
+          const { restored } = await restore();
+          await load();
+          notify(`Restored ${plural(restored, what)}`, "success");
+        } catch (e) { notify(e instanceof Error ? e.message : "Undo failed", "error"); }
+      },
+    });
+  };
+
   const clearAll = async () => {
     setBusy(true);
     try {
-      await clearDiscovered(); setConfirmClear(false); setSelected(new Set()); await load();
-      notify("Cleared discovery results", "info");
+      const { hosts: removed } = await clearDiscovered();
+      setConfirmClear(false); setSelected(new Set()); await load();
+      undoClear("discovered host", removed.length, () => restoreDiscovered(removed));
     } catch (e) { setError(e instanceof Error ? e.message : "Clear failed"); }
     finally { setBusy(false); }
+  };
+
+  const openMap = useCallback(() => { onClose(); onOpenTopology(); }, [onClose, onOpenTopology]);
+
+  const addToMap = async (protocol: Protocol, rows: Neighbor[]) => {
+    if (!rows.length) return;
+    setMapBusy(protocol);
+    const label = protocol.toUpperCase();
+    try {
+      const res = await importNeighbors(protocol, rows.map((r) => r.id));
+      setMapNodes(res.graph.nodes);
+      if (protocol === "cdp") setCdpSelected(new Set()); else setLldpSelected(new Set());
+      const msg = res.nodes_added
+        ? `${label}: ${plural(res.nodes_added, "device")} and ${plural(res.links_added, "link")} added to the map`
+        : `${label}: already on the map — ${plural(res.already_present, "neighbor")} matched`;
+      notify(msg, res.nodes_added ? "success" : "info", { label: "View map", onClick: openMap });
+    } catch (e) {
+      notify(e instanceof Error ? e.message : `Could not add the ${label} neighbors to the map`, "error");
+    } finally { setMapBusy(null); }
+  };
+
+  const clearNeighbors = async (protocol: Protocol) => {
+    setBusy(true);
+    try {
+      if (protocol === "cdp") {
+        const { neighbors } = await clearCDP();
+        setConfirmClearCdp(false); setCdpSelected(new Set()); await load();
+        undoClear("CDP neighbor", neighbors.length, () => restoreCDP(neighbors));
+      } else {
+        const { neighbors } = await clearLLDP();
+        setConfirmClearLldp(false); setLldpSelected(new Set()); await load();
+        undoClear("LLDP neighbor", neighbors.length, () => restoreLLDP(neighbors));
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : `Could not clear the ${protocol.toUpperCase()} list`);
+    } finally { setBusy(false); }
   };
 
   const visible = useMemo(() => {
@@ -309,6 +450,20 @@ export default function Discovery({
     return n;
   });
   const toggleAll = () => setSelected(allSelected ? new Set() : new Set(newVisible.map((h) => h.ip)));
+
+  const cdpRows = cdpNeighbors.filter((n) => cdpSelected.has(n.id));
+  const lldpRows = lldpNeighbors.filter((n) => lldpSelected.has(n.id));
+  const allCdpSelected = cdpNeighbors.length > 0 && cdpRows.length === cdpNeighbors.length;
+  const allLldpSelected = lldpNeighbors.length > 0 && lldpRows.length === lldpNeighbors.length;
+
+  const toggleNeighbor = (protocol: Protocol, id: number) => {
+    const set = protocol === "cdp" ? setCdpSelected : setLldpSelected;
+    set((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  };
+  const toggleAllNeighbors = (protocol: Protocol) => {
+    if (protocol === "cdp") setCdpSelected(allCdpSelected ? new Set() : new Set(cdpNeighbors.map((n) => n.id)));
+    else setLldpSelected(allLldpSelected ? new Set() : new Set(lldpNeighbors.map((n) => n.id)));
+  };
 
   if (!open) return null;
 
@@ -368,8 +523,8 @@ export default function Discovery({
             <p className="hint-text"><Icon name="shield-check" size={14} />Only sweep networks you are authorized to scan. One ICMP echo per host, rate-limited — gentle by design.</p>
           </div>
 
-          {scan && (
-            <div className={`dis-progress st-${scan.status}`}>
+          {scan && (running || flashId === scan.id) && (
+            <div className={`dis-progress st-${scan.status} ${running ? "" : "is-finishing"}`}>
               <div className="dis-progress-top">
                 <span className={`dis-status ${scan.status}`}>
                   {running && <span className="dis-radar" aria-hidden="true" />}
@@ -386,8 +541,14 @@ export default function Discovery({
                 <span>{pct}%</span>
               </div>
               {scan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{scan.error}</div>}
+              {!running && (
+                <div className="dis-filed"><Icon name="check" size={13} />Filed in sweep history below</div>
+              )}
             </div>
           )}
+
+          <SweepHistory refreshKey={historyKey} highlightId={newScanId} busy={busy || running}
+            notify={notify} onRerun={rerun} onLoadSettings={loadSettings} />
 
           <div className="dis-deep">
             <div className="dis-deep-head">
@@ -571,18 +732,50 @@ export default function Discovery({
             </div>
 
             {cdpNeighbors.length > 0 && (
+              <div className="dis-results-head dis-nb-head">
+                <h3><Icon name="network" size={16} />CDP results<span className="dis-count">{cdpNeighbors.length}</span></h3>
+                <div className="dis-results-actions">
+                  {cdpRows.length > 0 && (
+                    <button className="btn small success" onClick={() => addToMap("cdp", cdpRows)} disabled={mapBusy !== null}>
+                      <Icon name="plus" size={14} />Add selected ({cdpRows.length})
+                    </button>
+                  )}
+                  <button className="btn small ghost" onClick={() => addToMap("cdp", cdpNeighbors)} disabled={mapBusy !== null}>
+                    <Icon name="git-branch" size={14} />Add all to map ({cdpNeighbors.length})
+                  </button>
+                  {confirmClearCdp ? (
+                    <button className="btn small danger" onClick={() => clearNeighbors("cdp")} disabled={busy}>
+                      <Icon name="trash" size={14} />Confirm clear
+                    </button>
+                  ) : (
+                    <button className="btn small ghost" onClick={() => setConfirmClearCdp(true)} disabled={busy}>
+                      <Icon name="trash" size={14} />Clear list
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {cdpNeighbors.length > 0 && (
               <div className="cdp-table" role="table" aria-label="CDP neighbors">
                 <div className="cdp-row cdp-head" role="row">
+                  <span className="cdp-cell dis-check">
+                    <input type="checkbox" checked={allCdpSelected} onChange={() => toggleAllNeighbors("cdp")} aria-label="Select all CDP neighbors" />
+                  </span>
                   <span className="cdp-cell">Local port</span>
                   <span className="cdp-cell">Neighbor</span>
                   <span className="cdp-cell">Remote port</span>
-                  <span className="cdp-cell">Neighbor IP</span>
+                  <span className="cdp-cell">Mgmt IP</span>
                   <span className="cdp-cell">Platform</span>
                   <span className="cdp-cell">Capabilities</span>
+                  <span className="cdp-cell nb-act">Map</span>
                 </div>
                 <div className="cdp-body">
                   {cdpNeighbors.map((n) => (
-                    <div key={n.id} className="cdp-row" role="row">
+                    <div key={n.id} className={`cdp-row ${cdpSelected.has(n.id) ? "sel" : ""}`} role="row">
+                      <span className="cdp-cell dis-check">
+                        <input type="checkbox" checked={cdpSelected.has(n.id)} onChange={() => toggleNeighbor("cdp", n.id)} aria-label={`Select ${n.neighbor_device}`} />
+                      </span>
                       <span className="cdp-cell mono">{n.local_port}</span>
                       <span className="cdp-cell cdp-dev">{n.neighbor_device}</span>
                       <span className="cdp-cell mono">{n.neighbor_port || "—"}</span>
@@ -590,6 +783,18 @@ export default function Discovery({
                       <span className="cdp-cell cdp-plat">{n.platform || "—"}</span>
                       <span className="cdp-cell cdp-caps">
                         {n.capabilities.map((c) => <span key={c} className="cdp-cap">{c}</span>)}
+                      </span>
+                      <span className="cdp-cell nb-act">
+                        {isMapped(n) ? (
+                          <button className="nb-mapped" onClick={openMap} title="Already on the topology map — open it">
+                            <Icon name="check-circle" size={13} />On map
+                          </button>
+                        ) : (
+                          <button className="btn small ghost nb-add" onClick={() => addToMap("cdp", [n])} disabled={mapBusy !== null}
+                            title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
+                            <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
+                          </button>
+                        )}
                       </span>
                     </div>
                   ))}
@@ -663,18 +868,50 @@ export default function Discovery({
             </div>
 
             {lldpNeighbors.length > 0 && (
+              <div className="dis-results-head dis-nb-head">
+                <h3><Icon name="network" size={16} />LLDP results<span className="dis-count">{lldpNeighbors.length}</span></h3>
+                <div className="dis-results-actions">
+                  {lldpRows.length > 0 && (
+                    <button className="btn small success" onClick={() => addToMap("lldp", lldpRows)} disabled={mapBusy !== null}>
+                      <Icon name="plus" size={14} />Add selected ({lldpRows.length})
+                    </button>
+                  )}
+                  <button className="btn small ghost" onClick={() => addToMap("lldp", lldpNeighbors)} disabled={mapBusy !== null}>
+                    <Icon name="git-branch" size={14} />Add all to map ({lldpNeighbors.length})
+                  </button>
+                  {confirmClearLldp ? (
+                    <button className="btn small danger" onClick={() => clearNeighbors("lldp")} disabled={busy}>
+                      <Icon name="trash" size={14} />Confirm clear
+                    </button>
+                  ) : (
+                    <button className="btn small ghost" onClick={() => setConfirmClearLldp(true)} disabled={busy}>
+                      <Icon name="trash" size={14} />Clear list
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {lldpNeighbors.length > 0 && (
               <div className="lldp-table" role="table" aria-label="LLDP neighbors">
                 <div className="lldp-row lldp-head" role="row">
+                  <span className="lldp-cell dis-check">
+                    <input type="checkbox" checked={allLldpSelected} onChange={() => toggleAllNeighbors("lldp")} aria-label="Select all LLDP neighbors" />
+                  </span>
                   <span className="lldp-cell">Local port</span>
                   <span className="lldp-cell">Neighbor</span>
                   <span className="lldp-cell">Remote port</span>
                   <span className="lldp-cell">Mgmt IP</span>
                   <span className="lldp-cell">Chassis ID</span>
                   <span className="lldp-cell">Capabilities</span>
+                  <span className="lldp-cell nb-act">Map</span>
                 </div>
                 <div className="lldp-body">
                   {lldpNeighbors.map((n) => (
-                    <div key={n.id} className="lldp-row" role="row">
+                    <div key={n.id} className={`lldp-row ${lldpSelected.has(n.id) ? "sel" : ""}`} role="row">
+                      <span className="lldp-cell dis-check">
+                        <input type="checkbox" checked={lldpSelected.has(n.id)} onChange={() => toggleNeighbor("lldp", n.id)} aria-label={`Select ${n.neighbor_device}`} />
+                      </span>
                       <span className="lldp-cell mono">{n.local_port}</span>
                       <span className="lldp-cell lldp-dev" title={n.sys_desc || undefined}>{n.neighbor_device}</span>
                       <span className="lldp-cell mono">{n.neighbor_port || "—"}</span>
@@ -682,6 +919,18 @@ export default function Discovery({
                       <span className="lldp-cell mono lldp-chassis">{n.chassis_id || "—"}</span>
                       <span className="lldp-cell lldp-caps">
                         {n.capabilities.map((c) => <span key={c} className="lldp-cap">{c}</span>)}
+                      </span>
+                      <span className="lldp-cell nb-act">
+                        {isMapped(n) ? (
+                          <button className="nb-mapped" onClick={openMap} title="Already on the topology map — open it">
+                            <Icon name="check-circle" size={13} />On map
+                          </button>
+                        ) : (
+                          <button className="btn small ghost nb-add" onClick={() => addToMap("lldp", [n])} disabled={mapBusy !== null}
+                            title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
+                            <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
+                          </button>
+                        )}
                       </span>
                     </div>
                   ))}
@@ -707,8 +956,8 @@ export default function Discovery({
               {confirmClear ? (
                 <button className="btn small danger" onClick={clearAll} disabled={busy}><Icon name="trash" size={14} />Confirm clear</button>
               ) : (
-                <button className="btn small ghost" onClick={() => setConfirmClear(true)} disabled={busy || hosts.length === 0} aria-label="Clear results">
-                  <Icon name="trash" size={14} />
+                <button className="btn small ghost" onClick={() => setConfirmClear(true)} disabled={busy || hosts.length === 0}>
+                  <Icon name="trash" size={14} />Clear list
                 </button>
               )}
             </div>

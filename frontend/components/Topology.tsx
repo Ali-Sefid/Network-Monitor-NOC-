@@ -48,6 +48,29 @@ function stripLive(g: TopoGraph): TopoGraph {
   };
 }
 
+/** Read-only facts about how a device was learned, shown in the inspector. */
+function provenance(meta: Record<string, unknown> | undefined): Array<[string, string]> {
+  if (!meta) return [];
+  const rows: Array<[string, string]> = [];
+  const text = (k: string) => (typeof meta[k] === "string" ? (meta[k] as string).trim() : "");
+  const learned = (["cdp", "lldp"] as const).filter((k) => meta[k]).map((k) => k.toUpperCase());
+  const queried = (["cdp", "lldp"] as const).filter((k) => meta[`${k}_queried`]).map((k) => k.toUpperCase());
+  if (queried.length) rows.push(["Queried over", queried.join(" + ")]);
+  if (learned.length) rows.push(["Learned via", learned.join(" + ")]);
+  if (meta.discovered) rows.push(["Learned via", "Subnet sweep"]);
+  if (Array.isArray(meta.reported_by) && meta.reported_by.length) {
+    rows.push(["Reported by", meta.reported_by.filter((d) => typeof d === "string").join(", ")]);
+  }
+  if (text("platform")) rows.push(["Platform", text("platform")]);
+  if (text("version")) rows.push(["Software", text("version")]);
+  if (text("sys_desc")) rows.push(["Description", text("sys_desc")]);
+  if (text("chassis_id")) rows.push(["Chassis ID", text("chassis_id")]);
+  if (Array.isArray(meta.capabilities) && meta.capabilities.length) {
+    rows.push(["Capabilities", meta.capabilities.filter((c) => typeof c === "string").join(", ")]);
+  }
+  return rows;
+}
+
 const EMPTY: TopoGraph = { nodes: [], links: [] };
 
 export default function Topology({
@@ -182,6 +205,7 @@ export default function Topology({
 
   const byId = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
   const selNode = sel?.kind === "node" ? byId.get(sel.id) ?? null : null;
+  const nodeMeta = useMemo(() => provenance(selNode?.meta), [selNode]);
   const selLink = sel?.kind === "link" ? graph.links.find((l) => l.id === sel.id) ?? null : null;
   const upCount = graph.nodes.filter((n) => n.status === "up").length;
   const downCount = graph.nodes.filter((n) => n.status === "down").length;
@@ -607,6 +631,13 @@ export default function Topology({
                     {targets.map((t) => <option key={t.name} value={t.name}>{t.name}</option>)}
                   </select>
                 </div>
+                {nodeMeta.length > 0 && (
+                  <dl className="ts-meta">
+                    {nodeMeta.map(([k, v]) => (
+                      <div key={k}><dt>{k}</dt><dd title={v}>{v}</dd></div>
+                    ))}
+                  </dl>
+                )}
                 <button className="btn small danger ts-del" onClick={removeSelected}><Icon name="trash" size={14} />Delete device</button>
               </div>
             ) : selLink ? (

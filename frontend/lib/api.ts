@@ -350,19 +350,41 @@ export const startDeepScan = (cidr: string, opts: {
   hosts?: string[];
 }) => send<DeepScanState>("POST", "/api/discovery/deepscan", { cidr, ...opts });
 export const cancelDeepScan = () => send<DeepScanState | null>("POST", "/api/discovery/deepscan/cancel");
-export const clearDiscovered = () => send<void>("DELETE", "/api/discovery/hosts");
+export const clearDiscovered = () => send<{ hosts: DiscoveredHost[] }>("DELETE", "/api/discovery/hosts");
+export const restoreDiscovered = (hosts: DiscoveredHost[]) =>
+  send<{ restored: number }>("POST", "/api/discovery/hosts/restore", { hosts });
 export const deleteDiscovered = (ip: string) =>
   send<void>("DELETE", `/api/discovery/hosts/${encodeURIComponent(ip)}`);
+
+export interface ScanHost { ip: string; hostname: string | null; latency_ms: number | null }
+export interface ScanRecord extends ScanState {
+  concurrency: number;
+  timeout: number;
+  host_count: number;
+}
+export interface ScanDetail extends ScanRecord { hosts: ScanHost[] }
+
+export const fetchScanHistory = (limit = 50) =>
+  get<{ scans: ScanRecord[]; total: number }>(`/api/discovery/scans?limit=${limit}`);
+export const fetchScanDetail = (id: number) => get<ScanDetail>(`/api/discovery/scans/${id}`);
+export const deleteScan = (id: number) => send<{ scan: ScanDetail }>("DELETE", `/api/discovery/scans/${id}`);
+export const clearScanHistory = () => send<{ scans: ScanDetail[] }>("DELETE", "/api/discovery/scans");
+export const restoreScanHistory = (scans: ScanDetail[]) =>
+  send<{ restored: number }>("POST", "/api/discovery/scans/restore", { scans });
 export const startCDP = (device: string, opts: {
   community?: string; port?: number; mock?: boolean; timeout?: number;
 }) => send<CDPState>("POST", "/api/discovery/cdp", { device, ...opts });
 export const cancelCDP = () => send<CDPState | null>("POST", "/api/discovery/cdp/cancel");
-export const clearCDP = () => send<void>("DELETE", "/api/discovery/cdp/neighbors");
+export const clearCDP = () => send<{ neighbors: CDPNeighbor[] }>("DELETE", "/api/discovery/cdp/neighbors");
+export const restoreCDP = (neighbors: CDPNeighbor[]) =>
+  send<{ restored: number }>("POST", "/api/discovery/cdp/neighbors/restore", { neighbors });
 export const startLLDP = (device: string, opts: {
   community?: string; port?: number; mock?: boolean; timeout?: number;
 }) => send<LLDPState>("POST", "/api/discovery/lldp", { device, ...opts });
 export const cancelLLDP = () => send<LLDPState | null>("POST", "/api/discovery/lldp/cancel");
-export const clearLLDP = () => send<void>("DELETE", "/api/discovery/lldp/neighbors");
+export const clearLLDP = () => send<{ neighbors: LLDPNeighbor[] }>("DELETE", "/api/discovery/lldp/neighbors");
+export const restoreLLDP = (neighbors: LLDPNeighbor[]) =>
+  send<{ restored: number }>("POST", "/api/discovery/lldp/neighbors/restore", { neighbors });
 
 // --- Topology / rack map ---
 
@@ -400,3 +422,15 @@ export const saveTopology = (g: TopoGraph) => send<TopoGraph>("PUT", "/api/topol
 export const autoTopology = (includeDiscovered = false) =>
   send<TopoGraph>("POST", "/api/topology/auto", { include_discovered: includeDiscovered });
 export const clearTopology = () => send<TopoGraph>("DELETE", "/api/topology");
+
+export interface NeighborImportResult {
+  nodes_added: number;
+  links_added: number;
+  already_present: number;
+  devices: number;
+  graph: TopoGraph;
+}
+
+/** Place discovered neighbors on the map; omit `ids` to import the whole table. */
+export const importNeighbors = (protocol: "cdp" | "lldp", ids?: number[]) =>
+  send<NeighborImportResult>("POST", "/api/topology/neighbors", { protocol, ids });

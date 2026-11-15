@@ -229,16 +229,64 @@ def cancel_discovery():
     return discovery.cancel()
 
 
-@router.delete("/discovery/hosts", status_code=204)
+@router.delete("/discovery/hosts")
 def clear_discovered():
-    discovery.clear_hosts()
-    return None
+    """Empty the results table. The removed rows come back so the UI can undo."""
+    return {"hosts": discovery.clear_hosts()}
+
+
+@router.post("/discovery/hosts/restore")
+def restore_discovered(payload: dict):
+    hosts = payload.get("hosts")
+    if not isinstance(hosts, list):
+        raise HTTPException(status_code=422, detail="Expected {'hosts': [...]} from a cleared list.")
+    return {"restored": discovery.restore_hosts([h for h in hosts if isinstance(h, dict)])}
 
 
 @router.delete("/discovery/hosts/{ip}", status_code=204)
 def delete_discovered(ip: str):
     discovery.delete_host(ip)
     return None
+
+
+# --- Sweep history (every finished run, with the hosts it saw at the time) ---
+
+@router.get("/discovery/scans")
+def get_scan_history(limit: int = 50):
+    return discovery.history(max(1, min(limit, 200)))
+
+
+@router.get("/discovery/scans/{scan_id}")
+def get_scan_detail(scan_id: int):
+    scan = discovery.scan_detail(scan_id)
+    if scan is None:
+        raise HTTPException(status_code=404, detail="That sweep is no longer in the history.")
+    return scan
+
+
+@router.delete("/discovery/scans")
+def clear_scan_history():
+    """Empty the archive. The removed runs come back so the UI can undo."""
+    return {"scans": discovery.clear_history()}
+
+
+@router.post("/discovery/scans/restore")
+def restore_scan_history(payload: dict):
+    scans = payload.get("scans")
+    if not isinstance(scans, list):
+        raise HTTPException(status_code=422, detail="Expected {'scans': [...]} from a cleared history.")
+    return {"restored": discovery.restore_history([s for s in scans if isinstance(s, dict)])}
+
+
+@router.delete("/discovery/scans/{scan_id}")
+def delete_scan(scan_id: int):
+    try:
+        removed = discovery.delete_scan(scan_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    if removed is None:
+        raise HTTPException(status_code=404, detail="That sweep is no longer in the history.")
+    return {"scan": removed}
 
 
 # --- Saved discovery ranges (the operator's editable preset list) ---
@@ -352,9 +400,18 @@ def get_cdp():
     return {"cdp": cdp.status(), "neighbors": db.list_cdp_neighbors()}
 
 
-@router.delete("/discovery/cdp/neighbors", status_code=204)
+@router.delete("/discovery/cdp/neighbors")
 def clear_cdp():
-    db.clear_cdp_neighbors()
+    """Empty the CDP table. The removed rows come back so the UI can undo."""
+    return {"neighbors": db.clear_cdp_neighbors()}
+
+
+@router.post("/discovery/cdp/neighbors/restore")
+def restore_cdp(payload: dict):
+    rows = payload.get("neighbors")
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=422, detail="Expected {'neighbors': [...]} from a cleared list.")
+    return {"restored": db.restore_cdp_neighbors([n for n in rows if isinstance(n, dict)])}
 
 
 # --- LLDP neighbor discovery (read-only SNMP LLDP-MIB query of one device) ---
@@ -393,9 +450,18 @@ def get_lldp():
     return {"lldp": lldp.status(), "neighbors": db.list_lldp_neighbors()}
 
 
-@router.delete("/discovery/lldp/neighbors", status_code=204)
+@router.delete("/discovery/lldp/neighbors")
 def clear_lldp():
-    db.clear_lldp_neighbors()
+    """Empty the LLDP table. The removed rows come back so the UI can undo."""
+    return {"neighbors": db.clear_lldp_neighbors()}
+
+
+@router.post("/discovery/lldp/neighbors/restore")
+def restore_lldp(payload: dict):
+    rows = payload.get("neighbors")
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=422, detail="Expected {'neighbors': [...]} from a cleared list.")
+    return {"restored": db.restore_lldp_neighbors([n for n in rows if isinstance(n, dict)])}
 
 
 # --- Topology / rack map ---
@@ -422,3 +488,30 @@ def auto_topology(payload: dict | None = None):
 @router.delete("/topology")
 def delete_topology():
     return topology.clear_graph()
+
+
+class NeighborImportPayload(BaseModel):
+    protocol: str
+    ids: list[int] | None = None
+
+
+@router.post("/topology/neighbors")
+def import_topology_neighbors(payload: NeighborImportPayload):
+    """Place discovered CDP/LLDP neighbors on the map, linked to the device that saw them.
+
+    With `ids` omitted every stored row of that protocol is imported, grouped by
+    the device that reported it, so one click can map several queried devices.
+    """
+    if payload.protocol not in ("cdp", "lldp"):
+        raise HTTPException(status_code=422, detail="protocol must be 'cdp' or 'lldp'.")
+    rows = db.list_cdp_neighbors() if payload.protocol == "cdp" else db.list_lldp_neighbors()
+    if payload.ids is not None:
+        wanted = set(payload.ids)
+        rows = [r for r in rows if r["id"] in wanted]
+        if not rows:
+            raise HTTPException(status_code=404,
+                                detail="Those neighbors are no longer in the discovery table — refresh and try again.")
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(r["device"], []).append(r)
+    return topology.import_neighbors(groups, payload.protocol)

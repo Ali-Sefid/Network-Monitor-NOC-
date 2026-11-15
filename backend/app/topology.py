@@ -13,6 +13,7 @@ cloud above a core switch, with every monitored device hanging off the core. The
 operator then drags, relabels, and reconnects to match reality.
 """
 import math
+import re
 import uuid
 
 from . import database as db
@@ -22,6 +23,23 @@ LINK_KINDS = ("ethernet", "fiber", "wireless", "logical")
 
 # Map a monitored target type to a device shape on the map.
 _TARGET_DEVICE = {"ping": "generic", "http": "cloud", "host": "server", "snmp": "switch", "service": "service"}
+
+# CDP and LLDP both report a capability list; the first match wins, so a device
+# that is both a Bridge and a Router is drawn as a router.
+_CAP_TYPE = (
+    (("router",), "router"),
+    (("wlan ap", "access point"), "ap"),
+    (("switch", "bridge", "sr bridge", "mac relay", "repeater", "tpmr"), "switch"),
+    (("telephone", "phone"), "host"),
+)
+_AP_HINT = re.compile(r"aironet|aruba|access point|wireless|\bwap\b", re.I)
+_ROUTER_HINT = re.compile(r"\bisr|\basr|router|edgeos|\bmx\d", re.I)
+# Longest first: TenGigabitEthernet must not be shortened by the GigabitEthernet rule.
+_PORT_ABBR = (
+    ("TwentyFiveGigE", "Twe"), ("FortyGigabitEthernet", "Fo"), ("HundredGigE", "Hu"),
+    ("TenGigabitEthernet", "Te"), ("GigabitEthernet", "Gi"), ("FastEthernet", "Fa"),
+    ("Port-channel", "Po"), ("Ethernet", "Eth"), ("Vlan", "Vl"),
+)
 
 
 def _empty() -> dict:
@@ -151,3 +169,178 @@ def auto_graph(include_discovered: bool = False) -> dict:
 
     db.set_topology_graph(_normalize({"nodes": nodes, "links": links}))
     return get_graph()
+
+
+# --- Importing CDP / LLDP neighbors onto the map ---
+
+RING_RADIUS = 220.0
+NODE_CLEARANCE = 120.0
+
+
+def _device_type(capabilities, hint: str = "") -> str:
+    """Infer a map shape from a neighbor's advertised capabilities."""
+    caps = {str(c).strip().lower() for c in (capabilities or [])}
+    for names, ntype in _CAP_TYPE:
+        if caps.intersection(names):
+            return ntype
+    # CDP advertises an access point as a plain "Host"; the platform is the clue.
+    if _AP_HINT.search(hint):
+        return "ap"
+    if caps.intersection(("host", "station")):
+        return "host"
+    if _ROUTER_HINT.search(hint):
+        return "router"
+    return "generic"
+
+
+def _match_node(nodes: list[dict], address: str, label: str) -> dict | None:
+    """Find an existing node for a device: management address first, then name."""
+    addr = (address or "").strip().lower()
+    name = (label or "").strip().lower()
+    if addr:
+        for n in nodes:
+            if (n.get("address") or "").strip().lower() == addr:
+                return n
+    if name:
+        for n in nodes:
+            if n["label"].strip().lower() == name:
+                return n
+    return None
+
+
+def _ring_slots(cx: float, cy: float, taken: list[tuple], count: int) -> list[tuple]:
+    """Positions around a hub that keep clear of everything already on the map."""
+    out: list[tuple] = []
+    radius, slots = RING_RADIUS, 12
+    for attempt in range(24):
+        for i in range(slots):
+            angle = (2 * math.pi * i / slots) - math.pi / 2
+            x = round(cx + math.cos(angle) * radius, 1)
+            y = round(cy + math.sin(angle) * radius, 1)
+            if attempt == 23 or all(math.hypot(x - tx, y - ty) >= NODE_CLEARANCE for tx, ty in taken):
+                out.append((x, y))
+                taken.append((x, y))
+                if len(out) == count:
+                    return out
+        radius += RING_RADIUS * 0.8
+        slots = min(slots + 6, 36)
+    return out
+
+
+def _merge_meta(node: dict, row: dict, protocol: str, device: str) -> None:
+    """Record how we learned about this device without touching the operator's edits."""
+    meta = node.setdefault("meta", {})
+    meta[protocol] = True
+    reported = meta.get("reported_by")
+    reported = list(reported) if isinstance(reported, list) else []
+    if device not in reported:
+        reported.append(device)
+    meta["reported_by"] = sorted(reported)
+    caps = meta.get("capabilities")
+    caps = list(caps) if isinstance(caps, list) else []
+    meta["capabilities"] = sorted(set(caps) | {str(c) for c in (row.get("capabilities") or [])})
+    for key in ("platform", "version", "chassis_id", "sys_desc"):
+        val = str(row.get(key) or "").strip()
+        if val and not meta.get(key):
+            meta[key] = val
+
+
+def _short_port(port: str) -> str:
+    """GigabitEthernet0/1 -> Gi0/1, so a port pair fits on a link label."""
+    for long, short in _PORT_ABBR:
+        if port.lower().startswith(long.lower()):
+            return short + port[len(long):]
+    return port
+
+
+def _port_label(row: dict) -> str:
+    local = _short_port(str(row.get("local_port") or "").strip())
+    remote = _short_port(str(row.get("neighbor_port") or "").strip())
+    if local and remote:
+        return f"{local} ↔ {remote}"
+    return local or remote
+
+
+def _connect(links: list[dict], a: dict, b: dict, label: str) -> bool:
+    pair = {a["id"], b["id"]}
+    for l in links:
+        if {l["source"], l["target"]} == pair:
+            if not l.get("label") and label:
+                l["label"] = label
+            return False
+    links.append({"id": "l_" + _nid(), "source": a["id"], "target": b["id"],
+                  "label": label, "kind": "ethernet", "speed": ""})
+    return True
+
+
+def import_neighbors(groups: dict[str, list[dict]], protocol: str) -> dict:
+    """Add CDP/LLDP neighbors to the saved map, one hub per queried device.
+
+    `groups` maps a queried device IP to the neighbor rows it reported. Devices
+    already on the map are matched by address then name and are never moved or
+    renamed; new ones are placed on a ring around the device that reported them.
+    """
+    if protocol not in ("cdp", "lldp"):
+        raise ValueError("protocol must be 'cdp' or 'lldp'.")
+    graph = _normalize(db.get_topology_graph() or _empty())
+    nodes, links = graph["nodes"], graph["links"]
+    targets = {t["address"]: t for t in db.list_targets()}
+    stats = {"nodes_added": 0, "links_added": 0, "already_present": 0, "devices": 0}
+
+    for device, rows in groups.items():
+        device = str(device or "").strip()
+        rows = [r for r in rows if str(r.get("neighbor_device") or r.get("neighbor_ip") or "").strip()]
+        if not device or not rows:
+            continue
+        stats["devices"] += 1
+
+        bound = targets.get(device)
+        hub_label = bound["name"] if bound else device
+        hub = _match_node(nodes, device, hub_label)
+        if hub is None:
+            ys = [n["y"] for n in nodes]
+            xs = [n["x"] for n in nodes]
+            hub = {
+                "id": "n_" + _nid(), "label": hub_label,
+                "type": _TARGET_DEVICE.get(bound["type"], "generic") if bound else "switch",
+                "target": bound["name"] if bound else None, "address": device,
+                "x": round(sum(xs) / len(xs), 1) if xs else 0.0,
+                "y": round(max(ys) + 240.0, 1) if ys else 0.0, "meta": {},
+            }
+            nodes.append(hub)
+            stats["nodes_added"] += 1
+        elif not hub.get("target") and bound:
+            hub["target"] = bound["name"]
+        hub.setdefault("meta", {})[f"{protocol}_queried"] = True
+
+        taken = [(n["x"], n["y"]) for n in nodes]
+        fresh: list[dict] = []
+        for r in rows:
+            ip = str(r.get("neighbor_ip") or "").strip()
+            name = str(r.get("neighbor_device") or "").strip() or ip
+            node = _match_node(nodes, ip, name)
+            hint = " ".join(str(r.get(k) or "") for k in ("platform", "sys_desc"))
+            inferred = _device_type(r.get("capabilities"), hint)
+            if node is None:
+                node = {"id": "n_" + _nid(), "label": name, "type": inferred, "target": None,
+                        "address": ip, "x": 0.0, "y": 0.0, "meta": {}}
+                nodes.append(node)
+                fresh.append(node)
+                stats["nodes_added"] += 1
+            else:
+                stats["already_present"] += 1
+                if node["type"] == "generic" and inferred != "generic" and not node.get("target"):
+                    node["type"] = inferred
+            _merge_meta(node, r, protocol, device)
+            peer = targets.get(ip)
+            if peer and not node.get("target"):
+                node["target"] = peer["name"]
+            # A device can report itself (its own management IP on a peer port).
+            if node["id"] != hub["id"] and _connect(links, hub, node, _port_label(r)):
+                stats["links_added"] += 1
+
+        for node, (x, y) in zip(fresh, _ring_slots(hub["x"], hub["y"], taken, len(fresh))):
+            node["x"], node["y"] = x, y
+
+    db.set_topology_graph(_normalize(graph))
+    return {**stats, "graph": get_graph()}

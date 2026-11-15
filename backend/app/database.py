@@ -4,6 +4,7 @@ Why SQLite? Zero setup, single file, perfect for learning and small labs.
 The SQL here is intentionally plain so you can later swap to TimescaleDB/Postgres
 by changing only this module (see README "Scaling up").
 """
+import ipaddress
 import json
 import sqlite3
 import time
@@ -79,7 +80,11 @@ CREATE TABLE IF NOT EXISTS scans (
     scanned     INTEGER NOT NULL DEFAULT 0,
     found       INTEGER NOT NULL DEFAULT 0,
     started_at  REAL NOT NULL,
-    finished_at REAL
+    finished_at REAL,
+    concurrency INTEGER NOT NULL DEFAULT 24,
+    timeout     INTEGER NOT NULL DEFAULT 1,
+    error       TEXT,
+    hosts_json  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS discovered_hosts (
@@ -158,6 +163,11 @@ def init_db() -> None:
         for col, decl in (("open_ports", "TEXT"), ("os_guess", "TEXT"), ("deep_scanned_at", "REAL")):
             if col not in host_cols:
                 conn.execute(f"ALTER TABLE discovered_hosts ADD COLUMN {col} {decl}")
+        scan_cols = [row[1] for row in conn.execute("PRAGMA table_info(scans)")]
+        for col, decl in (("concurrency", "INTEGER NOT NULL DEFAULT 24"), ("timeout", "INTEGER NOT NULL DEFAULT 1"),
+                          ("error", "TEXT"), ("hosts_json", "TEXT")):
+            if col not in scan_cols:
+                conn.execute(f"ALTER TABLE scans ADD COLUMN {col} {decl}")
 
 
 # --- Target CRUD (the database is the source of truth; TOML is only a first-run seed) ---
@@ -467,27 +477,116 @@ def uptime_report(hours: int, sla_target_pct: float) -> dict:
 
 # --- Subnet discovery (ping-sweep results) ---
 
-def create_scan(cidr: str, total: int) -> int:
+SCAN_HISTORY_LIMIT = 200
+
+
+def create_scan(cidr: str, total: int, concurrency: int = 24, timeout: int = 1) -> int:
     with get_conn() as conn:
         cur = conn.execute(
-            "INSERT INTO scans(cidr, status, total, scanned, found, started_at) VALUES(?,?,?,?,?,?)",
-            (cidr, "running", total, 0, 0, time.time()),
+            "INSERT INTO scans(cidr, status, total, scanned, found, started_at, concurrency, timeout) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (cidr, "running", total, 0, 0, time.time(), concurrency, timeout),
+        )
+        # A NOC box sweeps forever; keep the archive bounded without the operator
+        # having to prune it by hand.
+        conn.execute(
+            "DELETE FROM scans WHERE id NOT IN (SELECT id FROM scans ORDER BY id DESC LIMIT ?)",
+            (SCAN_HISTORY_LIMIT,),
         )
         return int(cur.lastrowid)
 
 
-def finish_scan(scan_id: int, status: str, scanned: int, found: int) -> None:
+def finish_scan(scan_id: int, status: str, scanned: int, found: int,
+                hosts: list[dict] | None = None, error: str | None = None) -> None:
+    """Close a sweep and freeze the hosts it saw, so history survives later scans."""
     with get_conn() as conn:
         conn.execute(
-            "UPDATE scans SET status=?, scanned=?, found=?, finished_at=? WHERE id=?",
-            (status, scanned, found, time.time(), scan_id),
+            "UPDATE scans SET status=?, scanned=?, found=?, finished_at=?, error=?, hosts_json=? WHERE id=?",
+            (status, scanned, found, time.time(), error,
+             json.dumps(hosts) if hosts is not None else None, scan_id),
         )
+
+
+def _row_to_scan(row: sqlite3.Row, with_hosts: bool = False) -> dict:
+    d = {k: row[k] for k in row.keys() if k != "hosts_json"}
+    try:
+        hosts = json.loads(row["hosts_json"]) if row["hosts_json"] else []
+    except (json.JSONDecodeError, IndexError):
+        hosts = []
+    if not isinstance(hosts, list):
+        hosts = []
+    d["host_count"] = len(hosts)
+    if with_hosts:
+        d["hosts"] = hosts
+    return d
 
 
 def latest_scan() -> dict | None:
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM scans ORDER BY id DESC LIMIT 1").fetchone()
-    return dict(row) if row else None
+    return _row_to_scan(row) if row else None
+
+
+def list_scans(limit: int = 50) -> list[dict]:
+    """Finished and in-flight sweeps, newest first, without their host payloads."""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM scans ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [_row_to_scan(r) for r in rows]
+
+
+def count_scans() -> int:
+    with get_conn() as conn:
+        return int(conn.execute("SELECT COUNT(*) FROM scans").fetchone()[0])
+
+
+def get_scan(scan_id: int) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
+    return _row_to_scan(row, with_hosts=True) if row else None
+
+
+def delete_scan(scan_id: int) -> dict | None:
+    """Drop one archived sweep, handing it back so the UI can undo."""
+    snapshot = get_scan(scan_id)
+    if snapshot is None:
+        return None
+    with get_conn() as conn:
+        conn.execute("DELETE FROM scans WHERE id=?", (scan_id,))
+    return snapshot
+
+
+def clear_scans() -> list[dict]:
+    """Archive wipe. An in-flight sweep is not history yet, so it stays."""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM scans WHERE status != 'running' ORDER BY id DESC").fetchall()
+        conn.execute("DELETE FROM scans WHERE status != 'running'")
+    return [_row_to_scan(r, with_hosts=True) for r in rows]
+
+
+def restore_scans(scans: list[dict]) -> int:
+    """Put archived sweeps back with their original ids, so host links still resolve."""
+    restored = 0
+    with get_conn() as conn:
+        for s in scans:
+            try:
+                scan_id = int(s.get("id"))
+                started = float(s.get("started_at"))
+            except (TypeError, ValueError):
+                continue
+            cidr = str(s.get("cidr") or "").strip()
+            if not cidr:
+                continue
+            hosts = s.get("hosts")
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO scans(id, cidr, status, total, scanned, found, started_at, "
+                "finished_at, concurrency, timeout, error, hosts_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (scan_id, cidr, s.get("status") or "done", int(s.get("total") or 0),
+                 int(s.get("scanned") or 0), int(s.get("found") or 0), started, s.get("finished_at"),
+                 int(s.get("concurrency") or 24), int(s.get("timeout") or 1), s.get("error"),
+                 json.dumps(hosts) if isinstance(hosts, list) else None),
+            )
+            restored += cur.rowcount
+    return restored
 
 
 def upsert_discovered_host(ip: str, hostname: str | None, latency_ms: float | None, scan_id: int) -> None:
@@ -539,9 +638,37 @@ def delete_discovered_host(ip: str) -> None:
         conn.execute("DELETE FROM discovered_hosts WHERE ip=?", (ip,))
 
 
-def clear_discovered_hosts() -> None:
+def clear_discovered_hosts() -> list[dict]:
+    """Empty the results table, handing back the rows so the UI can undo."""
+    snapshot = list_discovered_hosts()
     with get_conn() as conn:
         conn.execute("DELETE FROM discovered_hosts")
+    return snapshot
+
+
+def restore_discovered_hosts(hosts: list[dict]) -> int:
+    """Put a cleared snapshot back, timestamps and nmap enrichment intact.
+
+    A host the operator re-scanned since the clear keeps its newer row.
+    """
+    restored = 0
+    with get_conn() as conn:
+        for h in hosts:
+            ip = str(h.get("ip") or "").strip()
+            try:
+                ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            now = time.time()
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO discovered_hosts(ip, hostname, latency_ms, scan_id, "
+                "first_seen, last_seen, open_ports, os_guess, deep_scanned_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (ip, h.get("hostname"), h.get("latency_ms"), h.get("scan_id"),
+                 h.get("first_seen") or now, h.get("last_seen") or now,
+                 json.dumps(h.get("open_ports") or []), h.get("os_guess"), h.get("deep_scanned_at")),
+            )
+            restored += cur.rowcount
+    return restored
 
 
 # --- CDP neighbors (read-only SNMP cache of a device's directly-connected peers) ---
@@ -581,9 +708,32 @@ def list_cdp_neighbors(device: str | None = None) -> list[dict]:
     return out
 
 
-def clear_cdp_neighbors() -> None:
+def clear_cdp_neighbors() -> list[dict]:
+    snapshot = list_cdp_neighbors()
     with get_conn() as conn:
         conn.execute("DELETE FROM cdp_neighbors")
+    return snapshot
+
+
+def restore_cdp_neighbors(neighbors: list[dict]) -> int:
+    """Put a cleared CDP snapshot back. Rows re-added by a newer query win."""
+    restored = 0
+    with get_conn() as conn:
+        for n in neighbors:
+            device = str(n.get("device") or "").strip()
+            local_port = str(n.get("local_port") or "").strip()
+            name = str(n.get("neighbor_device") or "").strip()
+            if not device or not local_port or not name:
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO cdp_neighbors(device, local_port, neighbor_device, neighbor_port, "
+                "neighbor_ip, platform, version, capabilities, seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (device, local_port, name, str(n.get("neighbor_port") or ""), n.get("neighbor_ip"),
+                 str(n.get("platform") or ""), str(n.get("version") or ""),
+                 json.dumps(n.get("capabilities") or []), n.get("seen_at") or time.time()),
+            )
+            restored += cur.rowcount
+    return restored
 
 
 # --- LLDP neighbors (read-only SNMP cache of a device's directly-connected peers) ---
@@ -623,9 +773,32 @@ def list_lldp_neighbors(device: str | None = None) -> list[dict]:
     return out
 
 
-def clear_lldp_neighbors() -> None:
+def clear_lldp_neighbors() -> list[dict]:
+    snapshot = list_lldp_neighbors()
     with get_conn() as conn:
         conn.execute("DELETE FROM lldp_neighbors")
+    return snapshot
+
+
+def restore_lldp_neighbors(neighbors: list[dict]) -> int:
+    """Put a cleared LLDP snapshot back. Rows re-added by a newer query win."""
+    restored = 0
+    with get_conn() as conn:
+        for n in neighbors:
+            device = str(n.get("device") or "").strip()
+            local_port = str(n.get("local_port") or "").strip()
+            name = str(n.get("neighbor_device") or "").strip()
+            if not device or not local_port or not name:
+                continue
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO lldp_neighbors(device, local_port, neighbor_device, neighbor_port, "
+                "neighbor_ip, chassis_id, sys_desc, capabilities, seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (device, local_port, name, str(n.get("neighbor_port") or ""), n.get("neighbor_ip"),
+                 str(n.get("chassis_id") or ""), str(n.get("sys_desc") or ""),
+                 json.dumps(n.get("capabilities") or []), n.get("seen_at") or time.time()),
+            )
+            restored += cur.rowcount
+    return restored
 
 
 # --- Saved discovery ranges (one JSON blob in `settings`, like the topology) ---

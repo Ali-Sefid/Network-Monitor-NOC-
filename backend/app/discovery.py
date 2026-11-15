@@ -105,7 +105,7 @@ async def start_scan(cidr: str, concurrency: int = DEFAULT_CONCURRENCY,
     concurrency = max(1, min(int(concurrency), 128))
     timeout = max(1, min(int(timeout), 5))
     network = str(ipaddress.ip_network(cidr, strict=False))
-    scan_id = db.create_scan(network, len(hosts))
+    scan_id = db.create_scan(network, len(hosts), concurrency, timeout)
     _cancel = asyncio.Event()
     _state = {
         "id": scan_id, "cidr": network, "status": "running", "total": len(hosts),
@@ -122,6 +122,9 @@ async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
     # Bind the id up front: reading _state["id"] per probe would let a straggler
     # from this sweep write hosts into a later sweep.
     scan_id = _state["id"]
+    # The archive keeps its own copy: the live results table is overwritten by
+    # the next sweep, but history must still show what this one saw.
+    seen: list[dict] = []
 
     async def probe(ip: str) -> None:
         if _cancel.is_set():
@@ -134,6 +137,7 @@ async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
             if up:
                 hostname = await asyncio.to_thread(_reverse_dns, ip)
                 db.upsert_discovered_host(ip, hostname, latency, scan_id)
+                seen.append({"ip": ip, "hostname": hostname, "latency_ms": latency})
                 _state["found"] += 1
 
     try:
@@ -158,7 +162,9 @@ async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
         log.exception("Discovery sweep failed")
     finally:
         _state["finished_at"] = time.time()
-        db.finish_scan(scan_id, _state["status"], _state["scanned"], _state["found"])
+        seen.sort(key=lambda h: tuple(int(o) for o in h["ip"].split(".")))
+        db.finish_scan(scan_id, _state["status"], _state["scanned"], _state["found"],
+                       hosts=seen, error=_state["error"])
 
 
 def cancel() -> dict | None:
@@ -183,8 +189,35 @@ def status() -> dict:
             "lldp": lldp.status(), "lldp_neighbors": db.list_lldp_neighbors()}
 
 
-def clear_hosts() -> None:
-    db.clear_discovered_hosts()
+def clear_hosts() -> list[dict]:
+    return db.clear_discovered_hosts()
+
+
+def restore_hosts(hosts: list[dict]) -> int:
+    return db.restore_discovered_hosts(hosts)
+
+
+def history(limit: int = 50) -> dict:
+    return {"scans": db.list_scans(limit), "total": db.count_scans()}
+
+
+def scan_detail(scan_id: int) -> dict | None:
+    return db.get_scan(scan_id)
+
+
+def delete_scan(scan_id: int) -> dict | None:
+    """Remove one archived sweep. The live sweep is not archived yet."""
+    if _state and _state["status"] == "running" and _state["id"] == scan_id:
+        raise RuntimeError("That sweep is still running — cancel it before deleting it.")
+    return db.delete_scan(scan_id)
+
+
+def clear_history() -> list[dict]:
+    return db.clear_scans()
+
+
+def restore_history(scans: list[dict]) -> int:
+    return db.restore_scans(scans)
 
 
 def delete_host(ip: str) -> None:

@@ -288,7 +288,8 @@ export default function Dashboard() {
 
       {warRoom && <WarRoom targets={targets} active={active} connected={connected} onExit={() => setWarRoom(false)} />}
       {showTopology && <Topology open={showTopology} onClose={() => setShowTopology(false)} notify={notify} targets={targets} />}
-      <Discovery open={showDiscovery} onClose={() => setShowDiscovery(false)} notify={notify} onChanged={refresh} />
+      <Discovery open={showDiscovery} onClose={() => setShowDiscovery(false)} notify={notify} onChanged={refresh}
+        onOpenTopology={() => setShowTopology(true)} />
       <UptimeReport open={showReport} onClose={() => setShowReport(false)} />
       <Notifications open={showNotify} onClose={() => setShowNotify(false)} notify={notify} browser={browser} />
       <TargetManager open={showManager} onClose={() => setShowManager(false)} targets={targets} onChanged={refresh} notify={notify} />
