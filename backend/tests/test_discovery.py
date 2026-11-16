@@ -137,3 +137,105 @@ def test_upsert_host_updates_last_seen(temp_db):
     assert len(rows) == 1
     assert rows[0]["hostname"] == "new.lan"
     assert rows[0]["latency_ms"] == 3.0
+
+
+# --- start-end range specs ---------------------------------------------------
+
+def test_parse_network_full_range_is_inclusive():
+    hosts = discovery.parse_network("192.168.200.1-192.168.200.10")
+    assert hosts[0] == "192.168.200.1"
+    assert hosts[-1] == "192.168.200.10"
+    assert len(hosts) == 10
+
+
+def test_parse_network_last_octet_shorthand():
+    assert discovery.parse_network("192.168.200.1-10") == \
+        discovery.parse_network("192.168.200.1-192.168.200.10")
+
+
+def test_parse_network_single_address_range():
+    assert discovery.parse_network("10.0.0.5-5") == ["10.0.0.5"]
+
+
+def test_parse_network_range_crosses_octet_boundary():
+    hosts = discovery.parse_network("192.168.1.254-192.168.2.2")
+    assert hosts == ["192.168.1.254", "192.168.1.255", "192.168.2.0", "192.168.2.1", "192.168.2.2"]
+
+
+def test_parse_network_rejects_reversed_range():
+    with pytest.raises(ValueError):
+        discovery.parse_network("192.168.200.10-1")
+
+
+def test_parse_network_rejects_too_large_range():
+    with pytest.raises(ValueError):
+        discovery.parse_network("10.0.0.0-10.0.8.0")
+
+
+def test_parse_network_rejects_malformed_range_end():
+    with pytest.raises(ValueError):
+        discovery.parse_network("192.168.200.1-999")
+    with pytest.raises(ValueError):
+        discovery.parse_network("192.168.200.1-abc")
+
+
+def test_spec_label_canonicalises_range_and_cidr():
+    assert discovery.spec_label("192.168.200.1-10") == "192.168.200.1-192.168.200.10"
+    assert discovery.spec_label("192.168.1.5/24") == "192.168.1.0/24"
+
+
+def test_spec_is_private_for_ranges():
+    assert discovery.spec_is_private("192.168.200.1-10") is True
+    assert discovery.spec_is_private("8.8.8.8-8.8.8.10") is False
+    # straddles the private/public boundary -> not wholly private
+    assert discovery.spec_is_private("192.168.255.250-192.169.0.5") is False
+
+
+def test_spec_contains_range():
+    assert discovery.spec_contains("192.168.200.1-10", "192.168.200.1") is True
+    assert discovery.spec_contains("192.168.200.1-10", "192.168.200.10") is True
+    assert discovery.spec_contains("192.168.200.1-10", "192.168.200.11") is False
+    assert discovery.spec_contains("192.168.200.1-10", "192.168.199.255") is False
+
+
+def test_ensure_authorized_range_rejects_public_range():
+    with pytest.raises(ValueError):
+        discovery.ensure_authorized_range("8.8.8.8-8.8.8.10")
+    discovery.ensure_authorized_range("8.8.8.8-8.8.8.10", allow_public=True)
+    discovery.ensure_authorized_range("192.168.200.1-10")
+
+
+def test_sweep_accepts_a_range(temp_db, monkeypatch):
+    up = {"192.168.200.2", "192.168.200.4"}
+    monkeypatch.setattr(discovery, "ping_host", lambda ip, timeout=1: (ip in up, 3.0 if ip in up else None))
+    monkeypatch.setattr(discovery, "_reverse_dns", lambda ip: None)
+
+    async def go():
+        await discovery.start_scan("192.168.200.1-5", concurrency=4, timeout=1)
+        await discovery._task
+
+    asyncio.run(go())
+    snap = discovery.status()["scan"]
+    assert snap["cidr"] == "192.168.200.1-192.168.200.5"
+    assert snap["total"] == 5
+    assert snap["scanned"] == 5
+    assert snap["found"] == 2
+    assert {h["ip"] for h in db.list_discovered_hosts()} == up
+
+
+def test_deep_scan_targets_stay_inside_a_range():
+    from app import nmap_scan
+    assert nmap_scan.resolve_targets("192.168.200.1-10", ["192.168.200.2", "192.168.200.3"]) == \
+        ["192.168.200.2", "192.168.200.3"]
+    with pytest.raises(ValueError):
+        nmap_scan.resolve_targets("192.168.200.1-10", ["192.168.200.99"])
+    assert nmap_scan.resolve_targets("192.168.200.1-3", None) == \
+        ["192.168.200.1", "192.168.200.2", "192.168.200.3"]
+
+
+def test_saved_range_normalises_a_range():
+    from app import ranges
+    r = ranges.normalize({"cidr": "192.168.200.1-10", "label": "Servers"})
+    assert r["cidr"] == "192.168.200.1-192.168.200.10"
+    assert r["hosts"] == 10
+    assert r["private"] is True

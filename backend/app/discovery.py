@@ -39,15 +39,61 @@ _task: asyncio.Task | None = None
 _cancel: asyncio.Event | None = None
 
 
+def _range_bounds(cidr: str) -> tuple[int, int] | None:
+    """(start, end) as ints for a ``start-end`` spec, or None when it is not a range.
+
+    Accepts a full end address (192.168.200.1-192.168.200.10) or a last-octet
+    shorthand (192.168.200.1-10). Raises ValueError for a malformed range so a
+    typo never silently becomes a CIDR.
+    """
+    if "-" not in cidr:
+        return None
+    left, _, right = cidr.partition("-")
+    left, right = left.strip(), right.strip()
+    try:
+        start = ipaddress.ip_address(left)
+    except ValueError as exc:
+        raise ValueError(f"Invalid range start '{left}': {exc}") from exc
+    if start.version != 4:
+        raise ValueError("Only IPv4 ranges are supported for discovery.")
+    if "." in right:
+        try:
+            end = ipaddress.ip_address(right)
+        except ValueError as exc:
+            raise ValueError(f"Invalid range end '{right}': {exc}") from exc
+        if end.version != 4:
+            raise ValueError("Only IPv4 ranges are supported for discovery.")
+    else:
+        if not right.isdigit() or int(right) > 255:
+            raise ValueError(
+                f"Invalid range end '{right}': use a full IPv4 address or a last octet 0-255."
+            )
+        end = ipaddress.ip_address((int(start) & 0xFFFFFF00) | int(right))
+    a, b = int(start), int(end)
+    if a > b:
+        raise ValueError(f"Range start {start} is after its end {end}.")
+    return a, b
+
+
 def parse_network(cidr: str) -> list[str]:
-    """Validate a CIDR and return the list of host addresses to probe.
+    """Validate a CIDR or start-end range and return the host addresses to probe.
 
     Rejects non-IPv4 and ranges larger than MAX_HOSTS so a typo like /8 can never
     launch a huge sweep. strict=False accepts 192.168.1.5/24 (host bits set).
+    A range is inclusive of both endpoints.
     """
     cidr = (cidr or "").strip()
     if not cidr:
-        raise ValueError("Enter a CIDR range, e.g. 192.168.1.0/24")
+        raise ValueError("Enter a CIDR or range, e.g. 192.168.1.0/24 or 192.168.200.1-10")
+    bounds = _range_bounds(cidr)
+    if bounds is not None:
+        a, b = bounds
+        count = b - a + 1
+        if count > MAX_HOSTS:
+            raise ValueError(
+                f"Range too large ({count} addresses). Max {MAX_HOSTS} hosts."
+            )
+        return [str(ipaddress.ip_address(i)) for i in range(a, b + 1)]
     try:
         net = ipaddress.ip_network(cidr, strict=False)
     except ValueError as exc:
@@ -63,6 +109,37 @@ def parse_network(cidr: str) -> list[str]:
     return hosts or [str(net.network_address)]
 
 
+def spec_label(cidr: str) -> str:
+    """Canonical display/storage form: a CIDR network, or 'start-end' for a range."""
+    cidr = (cidr or "").strip()
+    bounds = _range_bounds(cidr)
+    if bounds is not None:
+        a, b = bounds
+        return f"{ipaddress.ip_address(a)}-{ipaddress.ip_address(b)}"
+    return str(ipaddress.ip_network(cidr, strict=False))
+
+
+def spec_is_private(cidr: str) -> bool:
+    """Whether every address in the spec sits in private space."""
+    cidr = (cidr or "").strip()
+    bounds = _range_bounds(cidr)
+    if bounds is not None:
+        a, b = bounds
+        return all(ipaddress.ip_address(i).is_private for i in range(a, b + 1))
+    return ipaddress.ip_network(cidr, strict=False).is_private
+
+
+def spec_contains(cidr: str, ip: str) -> bool:
+    """Whether an address falls inside the CIDR or range."""
+    cidr = (cidr or "").strip()
+    addr = ipaddress.ip_address(ip)
+    bounds = _range_bounds(cidr)
+    if bounds is not None:
+        a, b = bounds
+        return a <= int(addr) <= b
+    return addr in ipaddress.ip_network(cidr, strict=False)
+
+
 def ensure_authorized_range(cidr: str, allow_public: bool = False) -> None:
     """Refuse to sweep public address space unless the operator explicitly opts in.
 
@@ -71,10 +148,9 @@ def ensure_authorized_range(cidr: str, allow_public: bool = False) -> None:
     """
     if allow_public:
         return
-    net = ipaddress.ip_network(cidr, strict=False)
-    if not net.is_private:
+    if not spec_is_private(cidr):
         raise ValueError(
-            f"{net} is not a private range. Discovery is meant for your own LAN — "
+            f"{spec_label(cidr)} is not a private range. Discovery is meant for your own LAN — "
             "enable 'allow public range' only if you are authorized to scan it."
         )
 
@@ -104,7 +180,7 @@ async def start_scan(cidr: str, concurrency: int = DEFAULT_CONCURRENCY,
     ensure_authorized_range(cidr, allow_public)
     concurrency = max(1, min(int(concurrency), 128))
     timeout = max(1, min(int(timeout), 5))
-    network = str(ipaddress.ip_network(cidr, strict=False))
+    network = spec_label(cidr)
     scan_id = db.create_scan(network, len(hosts), concurrency, timeout)
     _cancel = asyncio.Event()
     _state = {

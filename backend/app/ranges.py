@@ -9,11 +9,10 @@ by every browser that talks to this monitor.
 Saving a range is not scanning it. A public range may be saved (it is just a
 bookmark); the authorization opt-in is still enforced when a sweep starts.
 """
-import ipaddress
 import uuid
 
 from . import database as db
-from .discovery import parse_network
+from .discovery import parse_network, spec_is_private, spec_label
 
 MAX_RANGES = 24
 MAX_LABEL = 40
@@ -29,19 +28,19 @@ def _new_id() -> str:
 def normalize(entry: dict) -> dict:
     """Validate one range and return its stored shape.
 
-    The CIDR is canonicalised (192.168.1.5/24 -> 192.168.1.0/24) so the same
-    network cannot be saved twice under different spellings, and ``hosts`` is
-    the number of addresses a sweep would actually probe.
+    The spec is canonicalised (192.168.1.5/24 -> 192.168.1.0/24, and a last-octet
+    range 192.168.200.1-10 -> 192.168.200.1-192.168.200.10) so the same network
+    cannot be saved twice under different spellings, and ``hosts`` is the number
+    of addresses a sweep would actually probe.
     """
     cidr = str(entry.get("cidr") or "").strip()
     hosts = parse_network(cidr)  # raises ValueError: empty, malformed, IPv6, too large
-    net = ipaddress.ip_network(cidr, strict=False)
     return {
         "id": str(entry.get("id") or _new_id()),
         "label": str(entry.get("label") or "").strip()[:MAX_LABEL],
-        "cidr": str(net),
+        "cidr": spec_label(cidr),
         "hosts": len(hosts),
-        "private": bool(net.is_private),
+        "private": spec_is_private(cidr),
     }
 
 

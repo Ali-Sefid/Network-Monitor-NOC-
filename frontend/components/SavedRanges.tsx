@@ -200,7 +200,7 @@ export default function SavedRanges({
         <div className="dis-ranges-tools">
           <button className="chip" onClick={() => openAdd(currentInfo?.network ?? "")}
             disabled={!currentInfo || currentSaved || full || editorOpen}
-            title={!currentInfo ? "Type a valid CIDR above to save it"
+            title={!currentInfo ? "Type a valid CIDR or range above to save it"
               : currentSaved ? "This range is already saved" : "Save the range typed above"}>
             <Icon name="save" size={13} />Save current
           </button>
@@ -305,9 +305,9 @@ export default function SavedRanges({
                 onChange={(e) => { setDraftLabel(e.target.value); setSubmitError(null); }} onKeyDown={editorKeys} />
             </div>
             <div className="field">
-              <label htmlFor="rng-cidr">CIDR range</label>
+              <label htmlFor="rng-cidr">CIDR or range</label>
               <input id="rng-cidr" ref={cidrRef} className="input mono" value={draftCidr}
-                placeholder="192.168.200.0/24" spellCheck={false} autoComplete="off"
+                placeholder="192.168.200.0/24 or 192.168.200.1-10" spellCheck={false} autoComplete="off"
                 aria-invalid={!!message} aria-describedby="rng-msg"
                 onChange={(e) => { setDraftCidr(e.target.value); setSubmitError(null); }} onKeyDown={editorKeys} />
             </div>
@@ -318,7 +318,7 @@ export default function SavedRanges({
               <Icon name={message ? "alert-triangle" : draftInfo ? "check-circle" : "info"} size={13} />
               {message ?? (draftInfo
                 ? `${addresses(draftInfo.hosts)} · ${draftInfo.private ? "private range" : "public range — a sweep will ask for authorization"}${draftInfo.network !== draftCidr.trim() ? ` · saved as ${draftInfo.network}` : ""}`
-                : `IPv4 CIDR, /22 or smaller (max ${MAX_HOSTS} hosts). Enter saves · Esc cancels.`)}
+                : `IPv4 CIDR or start–end range (max ${MAX_HOSTS} hosts). Enter saves · Esc cancels.`)}
             </span>
             <div className="dis-range-editor-actions">
               <button className="btn small ghost" onClick={closeEditor}>Cancel</button>

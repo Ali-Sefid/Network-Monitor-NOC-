@@ -11,7 +11,7 @@ import {
   startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
   type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanRecord, type ScanState, type TopoNode,
 } from "@/lib/api";
-import { isPrivateCidr } from "@/lib/cidr";
+import { containsAddress, isPrivateCidr } from "@/lib/cidr";
 import { download } from "@/lib/topology";
 
 const CONCURRENCY = [8, 16, 24, 48, 64];
@@ -31,19 +31,6 @@ function plural(n: number, word: string): string {
 
 function ipToNum(ip: string): number {
   return ip.split(".").reduce((n, o) => n * 256 + (Number(o) || 0), 0);
-}
-// Mirrors the backend's containment check so the UI can offer the hosts a sweep
-// found inside the current range. Malformed input simply matches nothing.
-function inCidr(ip: string, cidr: string): boolean {
-  const m = cidr.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/);
-  if (!m) return false;
-  const octets = m.slice(1, 5).map(Number);
-  const bits = Number(m[5]);
-  if (octets.some((o) => o > 255) || bits > 32) return false;
-  const size = 2 ** (32 - bits);
-  const net = Math.floor(ipToNum(octets.join(".")) / size) * size;
-  const n = ipToNum(ip);
-  return n >= net && n < net + size;
 }
 function fmtBudget(s: number): string {
   return s < 60 ? `${s}s` : `${Math.round(s / 60)}m`;
@@ -264,7 +251,7 @@ export default function Discovery({
     } finally { setBusy(false); }
   };
 
-  const discoveredInRange = useMemo(() => hosts.filter((h) => inCidr(h.ip, cidr)), [hosts, cidr]);
+  const discoveredInRange = useMemo(() => hosts.filter((h) => containsAddress(cidr, h.ip)), [hosts, cidr]);
   const selectedInRange = useMemo(
     () => discoveredInRange.filter((h) => selected.has(h.ip)).map((h) => h.ip),
     [discoveredInRange, selected]);
@@ -486,11 +473,11 @@ export default function Discovery({
 
           <div className="dis-form">
             <div className="field dis-cidr">
-              <label htmlFor="dis-cidr">CIDR range</label>
+              <label htmlFor="dis-cidr">Range — CIDR or start–end</label>
               <div className="dis-cidr-input">
                 <Icon name="radar" size={17} />
                 <input id="dis-cidr" className="input" value={cidr} onChange={(e) => setCidr(e.target.value)}
-                  placeholder="192.168.1.0/24" spellCheck={false} disabled={running}
+                  placeholder="192.168.1.0/24 or 192.168.200.1-10" spellCheck={false} disabled={running}
                   onKeyDown={(e) => { if (e.key === "Enter" && !running) start(); }} />
               </div>
               <SavedRanges current={cidr} disabled={running} onSelect={setCidr} notify={notify} />
@@ -984,7 +971,7 @@ export default function Discovery({
           {hosts.length === 0 ? (
             <div className="empty dis-empty">
               <span className="e-ico"><Icon name="radar" size={22} /></span>
-              {running ? "Sweeping the range — live hosts will appear here as they reply." : "No hosts discovered yet. Enter a CIDR above and start a sweep."}
+              {running ? "Sweeping the range — live hosts will appear here as they reply." : "No hosts discovered yet. Enter a CIDR or range above and start a sweep."}
             </div>
           ) : (
             <div className="dis-table" role="table" aria-label="Discovered hosts">

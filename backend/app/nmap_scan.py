@@ -54,7 +54,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from . import database as db
-from .discovery import MAX_HOSTS, ensure_authorized_range, parse_network
+from .discovery import MAX_HOSTS, ensure_authorized_range, parse_network, spec_contains, spec_label
 
 log = logging.getLogger("nmap_scan")
 
@@ -157,18 +157,19 @@ def resolve_targets(cidr: str, hosts: list[str] | None) -> list[str]:
     A deep scan must never reach an address outside the range the operator
     authorized, even if the caller supplies the list.
     """
-    in_range = parse_network(cidr)  # validates the CIDR and enforces the host cap
+    in_range = parse_network(cidr)  # validates the CIDR/range and enforces the host cap
     if hosts is None:
         return in_range
-    net = ipaddress.ip_network(cidr, strict=False)
     unique: dict[str, None] = {}
     for raw in hosts:
         try:
             addr = ipaddress.ip_address(str(raw).strip())
         except ValueError as exc:
             raise ValueError(f"Invalid host address '{raw}': {exc}") from exc
-        if addr not in net:
-            raise ValueError(f"{addr} is outside {net} — deep scans stay inside the authorized range.")
+        if not spec_contains(cidr, str(addr)):
+            raise ValueError(
+                f"{addr} is outside {spec_label(cidr)} — deep scans stay inside the authorized range."
+            )
         unique[str(addr)] = None
     if not unique:
         raise ValueError("No hosts selected — pick at least one host, or scan the whole range.")
@@ -359,7 +360,7 @@ async def start_deep_scan(cidr: str, *, top_ports: int = DEFAULT_TOP_PORTS,
         raise RuntimeError("A deep scan is already running — cancel it first.")
     targets = resolve_targets(cidr, hosts)
     ensure_authorized_range(cidr, allow_public)
-    network = str(ipaddress.ip_network(cidr, strict=False))
+    network = spec_label(cidr)
     nmap = None if mock else find_nmap()
     if not mock and nmap is None:
         raise NmapUnavailableError(
