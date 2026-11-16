@@ -2,14 +2,47 @@
 
 import { useEffect, useState } from "react";
 import {
-  createTarget, deleteTarget, fetchSettings, updateSettings, updateTarget,
-  type RuntimeSettings, type Target, type TargetInput, type TargetType,
+  createTarget, deleteTarget, fetchSettings, restoreTarget, updateSettings, updateTarget,
+  SNMP_AUTH_PROTOCOLS, SNMP_PRIV_PROTOCOLS, SNMP_PROTOCOLS,
+  type RuntimeSettings, type SnmpAuthProtocol, type SnmpPrivProtocol, type SnmpProtocol,
+  type Target, type TargetInput, type TargetType,
 } from "@/lib/api";
 import Icon, { TYPE_ICON } from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 
 const TYPES: TargetType[] = ["ping", "http", "host", "snmp", "service"];
-const BLANK: TargetInput = { name: "", type: "ping", address: "", transport: "pysnmp" };
+const BLANK: TargetInput = { name: "", type: "ping", address: "", transport: "pysnmp", protocol: "v2c" };
+
+const PROTOCOL_HINT: Record<SnmpProtocol, string> = {
+  v1: "SNMPv1 — community string, 32-bit counters. Use only for legacy devices.",
+  v2c: "SNMPv2c — community string, 64-bit counters. The usual choice for a read-only poll.",
+  v3: "SNMPv3 — per-user authentication and optional encryption. No community string.",
+};
+
+const AUTH_LABEL: Record<SnmpAuthProtocol, string> = {
+  none: "none (noAuth)", md5: "MD5", sha: "SHA-1", sha224: "SHA-224",
+  sha256: "SHA-256", sha384: "SHA-384", sha512: "SHA-512",
+};
+
+const PRIV_LABEL: Record<SnmpPrivProtocol, string> = {
+  none: "none (noPriv)", des: "DES", aes128: "AES-128", aes192: "AES-192", aes256: "AES-256",
+};
+
+/** Mirrors the backend rules so a bad credential is caught before the round trip. */
+function snmpProblem(f: TargetInput, stored?: Target): string | null {
+  if (f.type !== "snmp" || (f.protocol ?? "v2c") !== "v3") return null;
+  if (!f.v3_user?.trim()) return "SNMPv3 needs a security username.";
+  const auth = f.v3_auth_protocol ?? "none";
+  const priv = f.v3_priv_protocol ?? "none";
+  if (priv !== "none" && auth === "none") return "SNMPv3 privacy requires authentication — pick an auth protocol first.";
+  if (auth !== "none" && (f.v3_auth_key ?? "").length < 8 && !stored?.v3_auth_key_set) {
+    return "The SNMPv3 authentication key must be at least 8 characters.";
+  }
+  if (priv !== "none" && (f.v3_priv_key ?? "").length < 8 && !stored?.v3_priv_key_set) {
+    return "The SNMPv3 privacy key must be at least 8 characters.";
+  }
+  return null;
+}
 
 export default function TargetManager({
   open, onClose, targets, onChanged, notify,
@@ -37,15 +70,31 @@ export default function TargetManager({
 
   const set = (patch: Partial<TargetInput>) => setForm((f) => ({ ...f, ...patch }));
 
-  const communityStored = Boolean(editing && targets.find((t) => t.name === editing)?.community_set);
+  const stored = editing ? targets.find((t) => t.name === editing) : undefined;
+  const communityStored = Boolean(stored?.community_set);
+  const authKeyStored = Boolean(stored?.v3_auth_key_set);
+  const privKeyStored = Boolean(stored?.v3_priv_key_set);
+  const protocol = form.protocol ?? "v2c";
+  const authProtocol = form.v3_auth_protocol ?? "none";
+  const privProtocol = form.v3_priv_protocol ?? "none";
+  const problem = snmpProblem(form, stored);
+  const privActive = privProtocol !== "none" && authProtocol !== "none";
 
   const startEdit = (t: Target) => {
     setEditing(t.name);
-    setForm({ name: t.name, type: t.type, address: t.address, transport: t.transport ?? "pysnmp", community: t.community, port: t.port });
+    setForm({
+      name: t.name, type: t.type, address: t.address,
+      transport: t.transport ?? "pysnmp", protocol: t.protocol ?? "v2c",
+      community: t.community, port: t.port,
+      v3_user: t.v3_user, v3_auth_protocol: t.v3_auth_protocol ?? "none",
+      v3_auth_key: t.v3_auth_key, v3_priv_protocol: t.v3_priv_protocol ?? "none",
+      v3_priv_key: t.v3_priv_key,
+    });
     setError(null);
   };
 
   const save = async () => {
+    if (problem) { setError(problem); return; }
     setBusy(true); setError(null);
     try {
       if (editing) { await updateTarget(editing, form); notify(`Updated “${form.name}”`); }
@@ -58,21 +107,21 @@ export default function TargetManager({
   };
 
   const remove = async (name: string) => {
-    const snapshot = targets.find((t) => t.name === name);
     setBusy(true); setError(null);
     try {
       await deleteTarget(name);
       setConfirmDelete(null);
+      if (editing === name) { setEditing(null); setForm(BLANK); }
       onChanged();
-      notify(`Deleted “${name}”`, "info", snapshot ? {
+      notify(`Deleted “${name}”`, "info", {
         label: "Undo",
         onClick: async () => {
           try {
-            await createTarget({ name: snapshot.name, type: snapshot.type, address: snapshot.address, transport: snapshot.transport, community: snapshot.community, port: snapshot.port });
-            onChanged(); notify(`Restored “${name}”`);
+            await restoreTarget(name);
+            onChanged(); notify(`Restored “${name}” — credentials included`);
           } catch (e) { notify(e instanceof Error ? e.message : "Restore failed", "error"); }
         },
-      } : undefined);
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Delete failed");
     } finally { setBusy(false); }
@@ -168,30 +217,95 @@ export default function TargetManager({
                 </div>
               )}
               {form.type === "snmp" && (
-                <div className="form-grid">
-                  <div className="field">
-                    <label htmlFor="tm-transport">Transport</label>
-                    <select id="tm-transport" className="select" value={form.transport} onChange={(e) => set({ transport: e.target.value as "mock" | "pysnmp" })}>
-                      <option value="pysnmp">pysnmp (real)</option>
-                      <option value="mock">mock (simulated)</option>
-                    </select>
+                <div className="snmp-form">
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="tm-transport">Transport</label>
+                      <select id="tm-transport" className="select" value={form.transport} onChange={(e) => set({ transport: e.target.value as "mock" | "pysnmp" })}>
+                        <option value="pysnmp">pysnmp (real)</option>
+                        <option value="mock">mock (simulated)</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="tm-port">UDP port</label>
+                      <input id="tm-port" className="input" type="number" min={1} max={65535} value={form.port ?? 161} onChange={(e) => set({ port: Number(e.target.value) })} />
+                    </div>
+                    <div className="field full">
+                      <label htmlFor="tm-protocol">Protocol version</label>
+                      <select id="tm-protocol" className="select" value={protocol} onChange={(e) => set({ protocol: e.target.value as SnmpProtocol })}>
+                        {SNMP_PROTOCOLS.map((p) => <option key={p} value={p}>{p === "v2c" ? "v2c — recommended" : p}</option>)}
+                      </select>
+                      <p className="hint-text"><Icon name="info" size={14} />{PROTOCOL_HINT[protocol]}</p>
+                    </div>
                   </div>
-                  <div className="field">
-                    <label htmlFor="tm-port">Port</label>
-                    <input id="tm-port" className="input" type="number" value={form.port ?? 161} onChange={(e) => set({ port: Number(e.target.value) })} />
-                  </div>
-                  <div className="field full">
-                    <label htmlFor="tm-community">Community (read-only)</label>
-                    <input id="tm-community" className="input" value={form.community ?? ""} onChange={(e) => set({ community: e.target.value })}
-                      placeholder={communityStored ? "stored — leave blank to keep" : "public"} autoComplete="off" />
-                    {communityStored && (
-                      <p className="hint-text"><Icon name="info" size={14} />A community is stored but never sent back to the browser. Leave blank to keep it, or type a new one to replace it.</p>
-                    )}
-                  </div>
+
+                  {form.transport === "mock" && (
+                    <p className="hint-text"><Icon name="info" size={14} />The mock transport simulates a switch, so the version and credentials below are stored but never used.</p>
+                  )}
+
+                  {protocol !== "v3" ? (
+                    <div className="field">
+                      <label htmlFor="tm-community">Community (read-only)</label>
+                      <input id="tm-community" className="input" type="password" value={form.community ?? ""} onChange={(e) => set({ community: e.target.value })}
+                        placeholder={communityStored ? "stored — leave blank to keep" : "public"} autoComplete="new-password" />
+                      {communityStored && (
+                        <p className="hint-text"><Icon name="info" size={14} />A community is stored but never sent back to the browser. Leave blank to keep it, or type a new one to replace it.</p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="snmp-v3">
+                      <div className="field">
+                        <label htmlFor="tm-v3-user">Security username</label>
+                        <input id="tm-v3-user" className="input" value={form.v3_user ?? ""} onChange={(e) => set({ v3_user: e.target.value })}
+                          placeholder="e.g. noc-monitor" autoComplete="off" />
+                      </div>
+                      <div className="form-grid">
+                        <div className="field">
+                          <label htmlFor="tm-v3-auth">Authentication</label>
+                          <select id="tm-v3-auth" className="select" value={authProtocol} onChange={(e) => set({ v3_auth_protocol: e.target.value as SnmpAuthProtocol })}>
+                            {SNMP_AUTH_PROTOCOLS.map((p) => <option key={p} value={p}>{AUTH_LABEL[p]}</option>)}
+                          </select>
+                        </div>
+                        <div className="field">
+                          <label htmlFor="tm-v3-priv">Privacy (encryption)</label>
+                          <select id="tm-v3-priv" className="select" value={privProtocol} onChange={(e) => set({ v3_priv_protocol: e.target.value as SnmpPrivProtocol })}>
+                            {SNMP_PRIV_PROTOCOLS.map((p) => <option key={p} value={p}>{PRIV_LABEL[p]}</option>)}
+                          </select>
+                        </div>
+                        {authProtocol !== "none" && (
+                          <div className="field">
+                            <label htmlFor="tm-v3-auth-key">Auth key</label>
+                            <input id="tm-v3-auth-key" className="input" type="password" value={form.v3_auth_key ?? ""}
+                              onChange={(e) => set({ v3_auth_key: e.target.value })} autoComplete="new-password"
+                              placeholder={authKeyStored ? "stored — leave blank to keep" : "at least 8 characters"} />
+                            {authKeyStored && <p className="hint-text"><Icon name="shield-check" size={14} />Stored, never sent back. Blank keeps it.</p>}
+                          </div>
+                        )}
+                        {privProtocol !== "none" && (
+                          <div className="field">
+                            <label htmlFor="tm-v3-priv-key">Privacy key</label>
+                            <input id="tm-v3-priv-key" className="input" type="password" value={form.v3_priv_key ?? ""}
+                              onChange={(e) => set({ v3_priv_key: e.target.value })} autoComplete="new-password"
+                              placeholder={privKeyStored ? "stored — leave blank to keep" : "at least 8 characters"} />
+                            {privKeyStored && <p className="hint-text"><Icon name="shield-check" size={14} />Stored, never sent back. Blank keeps it.</p>}
+                          </div>
+                        )}
+                      </div>
+                      <p className="hint-text sec-level">
+                        <Icon name={privActive ? "shield-check" : authProtocol !== "none" ? "shield" : "info"} size={14} />
+                        {privActive
+                          ? `authPriv — ${AUTH_LABEL[authProtocol]} authentication with ${PRIV_LABEL[privProtocol]} encryption.`
+                          : authProtocol !== "none"
+                            ? `authNoPriv — ${AUTH_LABEL[authProtocol]} authentication, traffic is not encrypted.`
+                            : "noAuthNoPriv — the username alone identifies you; nothing is authenticated or encrypted."}
+                      </p>
+                    </div>
+                  )}
+                  {problem && <p className="form-problem"><Icon name="alert-triangle" size={14} />{problem}</p>}
                 </div>
               )}
               <div className="form-actions">
-                <button className="btn" disabled={busy || !form.name} onClick={save}>
+                <button className="btn" disabled={busy || !form.name || Boolean(problem)} onClick={save}>
                   <Icon name={editing ? "check" : "plus"} size={16} />{editing ? "Save changes" : "Add target"}
                 </button>
                 {editing && <button className="btn ghost" onClick={() => { setEditing(null); setForm(BLANK); }}>Cancel</button>}

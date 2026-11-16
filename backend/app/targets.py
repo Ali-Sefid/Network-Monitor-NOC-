@@ -8,6 +8,7 @@ import tomllib
 from pathlib import Path
 
 from .config import settings
+from .snmp import AUTH_PROTOCOLS, PRIV_PROTOCOLS, SNMP_PROTOCOLS
 
 log = logging.getLogger("targets")
 
@@ -43,8 +44,39 @@ def validate_target(raw: dict) -> dict:
         if transport not in ALLOWED_SNMP_TRANSPORTS:
             raise ValueError(f"SNMP transport must be one of: {', '.join(ALLOWED_SNMP_TRANSPORTS)}.")
         cleaned["transport"] = transport
-        if raw.get("community"):
+
+        protocol = raw.get("protocol") or "v2c"
+        if protocol not in SNMP_PROTOCOLS:
+            raise ValueError(f"SNMP protocol must be one of: {', '.join(SNMP_PROTOCOLS)}.")
+        cleaned["protocol"] = protocol
+
+        if protocol == "v3":
+            user = str(raw.get("v3_user") or "").strip()
+            if not user:
+                raise ValueError("SNMPv3 needs a security username (v3_user).")
+            cleaned["v3_user"] = user
+            auth = raw.get("v3_auth_protocol") or "none"
+            priv = raw.get("v3_priv_protocol") or "none"
+            if auth not in AUTH_PROTOCOLS:
+                raise ValueError(f"SNMPv3 auth protocol must be one of: {', '.join(AUTH_PROTOCOLS)}.")
+            if priv not in PRIV_PROTOCOLS:
+                raise ValueError(f"SNMPv3 privacy protocol must be one of: {', '.join(PRIV_PROTOCOLS)}.")
+            if priv != "none" and auth == "none":
+                raise ValueError("SNMPv3 privacy requires authentication — pick an auth protocol first.")
+            cleaned["v3_auth_protocol"] = auth
+            cleaned["v3_priv_protocol"] = priv
+            for field, label, needed in (
+                ("v3_auth_key", "authentication", auth != "none"),
+                ("v3_priv_key", "privacy", priv != "none"),
+            ):
+                value = str(raw.get(field) or "")
+                if needed:
+                    if len(value) < 8:
+                        raise ValueError(f"SNMPv3 {label} key must be at least 8 characters.")
+                    cleaned[field] = value
+        elif raw.get("community"):
             cleaned["community"] = str(raw["community"])
+
         port_raw = raw.get("port")
         if port_raw not in (None, ""):
             port = int(port_raw)

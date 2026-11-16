@@ -17,13 +17,22 @@ OIDs (Object Identifiers). The common ones used here come from two standard MIBs
 
   HOST-RESOURCES-MIB (1.3.6.1.2.1.25.*)
     hrProcessorLoad  .25.3.3.1.2   per-core CPU load (%)
+    hrStorageTable   .25.2.3.1     RAM/disk rows; the RAM row gives memory usage
 
 Interface octets are *counters*: to get bandwidth you sample twice and compute
-(delta bytes / delta seconds). We store the counters now; the rate graph is a later feature.
+(delta bytes / delta seconds).
+
+Three protocol versions, one client:
+  v1   community string, 32-bit counters only, no Counter64
+  v2c  community string, 64-bit counters, richer error codes (the usual choice)
+  v3   USM user with optional authentication (MD5/SHA/SHA-2) and privacy
+       (DES/AES). Credentials never leave the server.
 
 Two clients implement the same `poll()` interface:
   * MockSNMPClient  — a simulated device, no hardware/network needed (default for learning)
   * PysnmpClient    — real SNMP over UDP via the optional `pysnmp` library
+
+Everything here is read-only: GET and GETNEXT only. This module never issues SET.
 """
 import asyncio
 import random
@@ -40,6 +49,219 @@ OID_IF_OPER_STATUS = "1.3.6.1.2.1.2.2.1.8"
 OID_IF_IN_OCTETS = "1.3.6.1.2.1.2.2.1.10"
 OID_IF_OUT_OCTETS = "1.3.6.1.2.1.2.2.1.16"
 OID_HR_CPU_LOAD = "1.3.6.1.2.1.25.3.3.1.2"
+OID_HR_STORAGE = "1.3.6.1.2.1.25.2.3.1"
+OID_HR_STORAGE_RAM = "1.3.6.1.2.1.25.2.1.2"
+
+SNMP_PROTOCOLS = ("v1", "v2c", "v3")
+AUTH_PROTOCOLS = ("none", "md5", "sha", "sha224", "sha256", "sha384", "sha512")
+PRIV_PROTOCOLS = ("none", "des", "aes128", "aes192", "aes256")
+
+# How long a single poll may take before we call the agent unreachable.
+POLL_TIMEOUT = 3
+POLL_RETRIES = 1
+
+# Explorer limits: a walk must never be able to flood a device or hang a request.
+QUERY_MAX_ROWS = 500
+QUERY_DEFAULT_ROWS = 200
+QUERY_BUDGET_SECONDS = 12.0
+
+
+class SNMPError(Exception):
+    """A poll or query failed, with a reason an operator can act on."""
+
+    def __init__(self, kind: str, message: str, hint: str = ""):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.hint = hint
+
+    def as_dict(self) -> dict:
+        return {"error": self.message, "error_kind": self.kind, "hint": self.hint}
+
+
+def _classify(error_indication, error_status, oid: str = "") -> SNMPError:
+    """Turn pysnmp's error pair into a diagnosis, not just 'down'.
+
+    The distinction that matters in the field: a timeout means nothing answered
+    (agent off, wrong community, or a firewall drop), while an agent error means
+    the device answered and refused — those need completely different fixes.
+    """
+    if error_indication:
+        text = str(error_indication)
+        low = text.lower()
+        if "no snmp response" in low or "timed out" in low or "timeout" in low:
+            return SNMPError(
+                "no-response",
+                f"No SNMP response from the agent{' for ' + oid if oid else ''}.",
+                "The agent is off, the community/credentials are wrong, or UDP is blocked. "
+                "A wrong community is silent — it does not produce an error reply.",
+            )
+        if "unknown security name" in low or "unsupported security level" in low:
+            return SNMPError("auth", text, "Check the SNMPv3 username and its security level on the device.")
+        if "digest" in low or "not authentic" in low or ("wrong" in low and "key" in low):
+            return SNMPError("auth", text, "The SNMPv3 authentication key or protocol does not match the device.")
+        if "decryption" in low or "decrypt" in low:
+            return SNMPError("auth", text, "The SNMPv3 privacy key or protocol does not match the device.")
+        if "engine" in low:
+            return SNMPError("auth", text, "SNMPv3 engine discovery failed — confirm the agent supports v3.")
+        if "unreachable" in low or "connection" in low or "resolve" in low or "address" in low:
+            return SNMPError("network", text, "The address could not be reached — check the IP and routing.")
+        return SNMPError("transport", text)
+    if error_status:
+        text = error_status.prettyPrint() if hasattr(error_status, "prettyPrint") else str(error_status)
+        low = text.lower()
+        if "nosuchname" in low or "nosuchobject" in low or "nosuchinstance" in low:
+            return SNMPError(
+                "no-such-oid",
+                f"The agent has no value at {oid or 'that OID'}.",
+                "The OID is not implemented, or the instance index does not exist. "
+                "Walk the parent subtree to see what the agent actually exposes.",
+            )
+        if "authorization" in low or "noaccess" in low or "notwritable" in low:
+            return SNMPError("authorization", f"The agent refused the request: {text}.",
+                             "The community/user is not allowed to read this OID.")
+        if "toobig" in low:
+            return SNMPError("too-big", f"Response too large: {text}.", "Query a narrower subtree.")
+        return SNMPError("agent", f"The agent returned an error: {text}.")
+    return SNMPError("unknown", "The SNMP request failed for an unknown reason.")
+
+
+def _auth_data(target: dict):
+    """Build the pysnmp credentials for the target's protocol version."""
+    from pysnmp.hlapi.v3arch.asyncio import CommunityData, UsmUserData
+    from pysnmp.hlapi.v3arch.asyncio import (
+        usmHMACMD5AuthProtocol, usmHMACSHAAuthProtocol, usmHMAC128SHA224AuthProtocol,
+        usmHMAC192SHA256AuthProtocol, usmHMAC256SHA384AuthProtocol, usmHMAC384SHA512AuthProtocol,
+        usmDESPrivProtocol, usmAesCfb128Protocol, usmAesCfb192Protocol, usmAesCfb256Protocol,
+        usmNoAuthProtocol, usmNoPrivProtocol,
+    )
+
+    protocol = target.get("protocol") or "v2c"
+    if protocol in ("v1", "v2c"):
+        community = target.get("community") or settings.snmp_community
+        return CommunityData(community, mpModel=0 if protocol == "v1" else 1)
+
+    auth_map = {
+        "none": usmNoAuthProtocol, "md5": usmHMACMD5AuthProtocol, "sha": usmHMACSHAAuthProtocol,
+        "sha224": usmHMAC128SHA224AuthProtocol, "sha256": usmHMAC192SHA256AuthProtocol,
+        "sha384": usmHMAC256SHA384AuthProtocol, "sha512": usmHMAC384SHA512AuthProtocol,
+    }
+    priv_map = {
+        "none": usmNoPrivProtocol, "des": usmDESPrivProtocol, "aes128": usmAesCfb128Protocol,
+        "aes192": usmAesCfb192Protocol, "aes256": usmAesCfb256Protocol,
+    }
+    auth_proto = target.get("v3_auth_protocol") or "none"
+    priv_proto = target.get("v3_priv_protocol") or "none"
+    return UsmUserData(
+        target.get("v3_user") or "",
+        authKey=target.get("v3_auth_key") or None,
+        privKey=target.get("v3_priv_key") or None,
+        authProtocol=auth_map.get(auth_proto, usmNoAuthProtocol),
+        privProtocol=priv_map.get(priv_proto, usmNoPrivProtocol),
+    )
+
+
+def normalize_oid(raw: str) -> str:
+    """Accept the forms operators actually paste: numeric, leading dot, or iso.
+
+    net-snmp prints the leading `1` as `iso`, so `iso.3.6.1.2.1.1.1.0` and
+    `1.3.6.1.2.1.1.1.0` are the same OID. Symbolic MIB names are rejected here
+    because subtree containment needs a numeric prefix to compare against.
+    """
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Enter an OID, e.g. 1.3.6.1.2.1.1.1.0")
+    text = text.lstrip(".")
+    if text.lower() == "iso":
+        text = "1"
+    elif text.lower().startswith("iso."):
+        text = "1." + text[4:]
+    if "::" in text or ".." in text or not text.replace(".", "").isdigit():
+        raise ValueError(
+            f"'{raw.strip()}' is not a numeric OID. Use the dotted numeric form, "
+            "e.g. 1.3.6.1.2.1.1.1.0 (or iso.3.6.1.2.1.1.1.0)."
+        )
+    parts = text.split(".")
+    if any(int(p) > 4294967295 for p in parts):
+        raise ValueError("An OID sub-identifier cannot exceed 4294967295.")
+    return ".".join(parts)
+
+
+TYPE_LABELS = {
+    "OctetString": "STRING", "DisplayString": "STRING", "Utf8String": "STRING",
+    "Integer": "INTEGER", "Integer32": "INTEGER", "Integer64": "INTEGER",
+    "Counter32": "Counter32", "Counter64": "Counter64",
+    "Gauge32": "Gauge32", "Unsigned32": "Gauge32",
+    "TimeTicks": "Timeticks", "ObjectIdentifier": "OID", "ObjectIdentity": "OID",
+    "IpAddress": "IpAddress", "Opaque": "Opaque", "Null": "NULL", "Bits": "BITS",
+}
+
+# SNMPv2c reports these as varbind *values* with errorStatus=0, so a naive client
+# prints them as if they were data.
+MISSING_VALUES = {"NoSuchObject", "NoSuchInstance", "EndOfMibView"}
+
+
+def _missing(value, oid: str) -> SNMPError | None:
+    if type(value).__name__ not in MISSING_VALUES:
+        return None
+    return SNMPError(
+        "no-such-oid",
+        f"The agent has no value at {oid}.",
+        "The OID is not implemented, or the instance index does not exist. "
+        "Walk the parent subtree to see what the agent actually exposes.",
+    )
+
+
+def _render(value) -> tuple[str, str]:
+    """Return (type label, value) the way net-snmp prints `OID = TYPE: value`."""
+    label = TYPE_LABELS.get(type(value).__name__, type(value).__name__)
+    if label == "STRING":
+        raw = bytes(value)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None
+        if text is not None and all(ch.isprintable() or ch in "\t\n\r" for ch in text):
+            return label, text
+        return "Hex-STRING", " ".join(f"{b:02X}" for b in raw)
+    if label == "Timeticks":
+        ticks = int(value)
+        secs = ticks / 100.0
+        d, rem = divmod(int(secs), 86400)
+        h, rem = divmod(rem, 3600)
+        m, s = divmod(rem, 60)
+        return label, f"({ticks}) {d}d {h:02d}:{m:02d}:{s:02d}"
+    if label == "OID":
+        return label, str(value)
+    if label == "IpAddress":
+        # IpAddress is an OctetString of 4 raw bytes; prettyPrint gives the dotted quad.
+        return label, value.prettyPrint()
+    try:
+        return label, str(int(value))
+    except (TypeError, ValueError):
+        return label, value.prettyPrint() if hasattr(value, "prettyPrint") else str(value)
+
+
+def _memory_percent(storage: dict[str, object]) -> float | None:
+    """Usage of the hrStorageTable RAM row. Size and used share the same allocation
+    unit, so their ratio is a percentage without needing hrStorageAllocationUnits."""
+    rows: dict[str, dict[str, object]] = {}
+    prefix = f"{OID_HR_STORAGE}."
+    for oid, value in storage.items():
+        if not oid.startswith(prefix):
+            continue
+        col, _, idx = oid[len(prefix):].partition(".")
+        rows.setdefault(idx, {})[col] = value
+    ram = next((r for r in rows.values() if str(r.get("2", "")) == OID_HR_STORAGE_RAM), None)
+    if ram is None:
+        ram = next((r for r in rows.values() if "memory" in str(r.get("3", "")).lower()), None)
+    if ram is None:
+        return None
+    try:
+        size, used = int(ram["5"]), int(ram["6"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return round(used / size * 100, 1) if size > 0 else None
 
 
 class SNMPClient:
@@ -95,59 +317,67 @@ def _get_mock(address: str, name: str) -> MockSNMPClient:
 
 
 class PysnmpClient(SNMPClient):
-    """Real SNMP over UDP. Requires: pip install pysnmp  (validated against pysnmp >= 6).
-
-    NOTE: this path talks to real hardware, so validate it against your own device.
-    The mock client is the fully-tested learning path.
-    """
+    """Real SNMP over UDP, v1/v2c/v3. Requires: pip install pysnmp (>= 6)."""
 
     def __init__(self, target: dict):
+        self.target = target
         self.address = target["address"]
         self.name = target["name"]
-        self.community = target.get("community") or settings.snmp_community
+        self.protocol = target.get("protocol") or "v2c"
         self.port = int(target.get("port", settings.snmp_port))
 
     def poll(self) -> dict:
         return asyncio.run(self._poll_async())
 
-    async def _poll_async(self) -> dict:
-        from pysnmp.hlapi.v3arch.asyncio import (
-            CommunityData, ContextData, ObjectIdentity, ObjectType, SnmpEngine,
-            UdpTransportTarget, get_cmd, walk_cmd,
-        )
-
+    async def _session(self, timeout: int = POLL_TIMEOUT, retries: int = POLL_RETRIES):
+        from pysnmp.hlapi.v3arch.asyncio import ContextData, SnmpEngine, UdpTransportTarget
         engine = SnmpEngine()
-        transport = await UdpTransportTarget.create((self.address, self.port))
-        auth = CommunityData(self.community, mpModel=1)  # SNMPv2c
-        context = ContextData()
+        transport = await UdpTransportTarget.create((self.address, self.port), timeout=timeout, retries=retries)
+        return engine, _auth_data(self.target), transport, ContextData()
+
+    async def _poll_async(self) -> dict:
+        from pysnmp.hlapi.v3arch.asyncio import ObjectIdentity, ObjectType, get_cmd, walk_cmd
+
+        engine, auth, transport, context = await self._session()
 
         async def get(oid: str):
             error_indication, error_status, _, var_binds = await get_cmd(
                 engine, auth, transport, context, ObjectType(ObjectIdentity(oid)),
             )
             if error_indication or error_status:
-                raise RuntimeError(f"SNMP error for {oid}: {error_indication or error_status}")
-            return var_binds[0][1]
+                raise _classify(error_indication, error_status, oid)
+            value = var_binds[0][1]
+            missing = _missing(value, oid)
+            if missing:
+                raise missing
+            return value
 
         async def walk(oid: str) -> dict[str, object]:
             result: dict[str, object] = {}
             async for error_indication, error_status, _, var_binds in walk_cmd(
                 engine, auth, transport, context, ObjectType(ObjectIdentity(oid)),
+                lexicographicMode=False,
             ):
                 if error_indication or error_status:
+                    # A missing optional subtree (e.g. HOST-RESOURCES on a router)
+                    # is not a failed poll — the mandatory system OIDs already passed.
                     break
                 for var in var_binds:
                     result[str(var[0])] = var[1]
             return result
 
-        sys_name = str(await get(OID_SYS_NAME))
-        sys_descr = str(await get(OID_SYS_DESCR))
-        uptime_ticks = int(await get(OID_SYS_UPTIME))
-        descr = await walk(OID_IF_DESCR)
-        status = await walk(OID_IF_OPER_STATUS)
-        in_oct = await walk(OID_IF_IN_OCTETS)
-        out_oct = await walk(OID_IF_OUT_OCTETS)
-        cpu = await walk(OID_HR_CPU_LOAD)
+        try:
+            sys_name = str(await get(OID_SYS_NAME))
+            sys_descr = str(await get(OID_SYS_DESCR))
+            uptime_ticks = int(await get(OID_SYS_UPTIME))
+            descr = await walk(OID_IF_DESCR)
+            status = await walk(OID_IF_OPER_STATUS)
+            in_oct = await walk(OID_IF_IN_OCTETS)
+            out_oct = await walk(OID_IF_OUT_OCTETS)
+            cpu = await walk(OID_HR_CPU_LOAD)
+            storage = await walk(OID_HR_STORAGE)
+        finally:
+            engine.close_dispatcher()
 
         interfaces = []
         for oid, if_name in descr.items():
@@ -160,14 +390,69 @@ class PysnmpClient(SNMPClient):
                 "out_octets": int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}", 0)),
             })
         cpu_values = [int(v) for v in cpu.values()]
-        engine.close_dispatcher()
         return {
             "sys_name": sys_name,
             "sys_descr": sys_descr,
             "uptime_seconds": uptime_ticks / 100.0,
             "cpu_percent": round(sum(cpu_values) / len(cpu_values), 1) if cpu_values else None,
-            "mem_percent": None,
+            "mem_percent": _memory_percent(storage),
             "interfaces": interfaces,
+        }
+
+    async def query(self, oid: str, mode: str = "get", max_rows: int = QUERY_DEFAULT_ROWS) -> dict:
+        """Read-only GET or bounded subtree walk, returning typed rows."""
+        from pysnmp.hlapi.v3arch.asyncio import ObjectIdentity, ObjectType, get_cmd, walk_cmd
+
+        base = normalize_oid(oid)
+        rows: list[dict] = []
+        truncated = False
+        started = time.time()
+        engine, auth, transport, context = await self._session()
+        try:
+            if mode == "get":
+                ei, es, _, var_binds = await get_cmd(
+                    engine, auth, transport, context, ObjectType(ObjectIdentity(base)),
+                )
+                if ei or es:
+                    raise _classify(ei, es, base)
+                for var in var_binds:
+                    missing = _missing(var[1], str(var[0]))
+                    if missing:
+                        raise missing
+                    label, rendered = _render(var[1])
+                    rows.append({"oid": str(var[0]), "type": label, "value": rendered})
+            else:
+                done = False
+                async for ei, es, _, var_binds in walk_cmd(
+                    engine, auth, transport, context, ObjectType(ObjectIdentity(base)),
+                    lexicographicMode=False,
+                ):
+                    if ei or es:
+                        # endOfMibView on an empty subtree is a normal stop, not a failure.
+                        if rows:
+                            break
+                        raise _classify(ei, es, base)
+                    for var in var_binds:
+                        name = str(var[0])
+                        if not (name == base or name.startswith(base + ".")):
+                            done = True
+                            break
+                        if _missing(var[1], name):
+                            done = True
+                            break
+                        label, rendered = _render(var[1])
+                        rows.append({"oid": name, "type": label, "value": rendered})
+                        if len(rows) >= max_rows:
+                            truncated = done = True
+                            break
+                    if done or time.time() - started > QUERY_BUDGET_SECONDS:
+                        truncated = truncated or not done
+                        break
+        finally:
+            engine.close_dispatcher()
+        return {
+            "oid": base, "mode": mode, "rows": rows, "truncated": truncated,
+            "elapsed_ms": round((time.time() - started) * 1000, 1),
         }
 
 
@@ -181,11 +466,19 @@ def get_client(target: dict) -> SNMPClient:
 
 
 def poll_snmp(target: dict) -> dict:
-    """Poll a target and return normalized sample fields (up/cpu/mem/extra)."""
+    """Poll a target and return normalized sample fields (up/cpu/mem/extra).
+
+    A failure carries its reason in `extra` so the dashboard can say *why* the
+    device is down instead of showing a bare red badge.
+    """
     try:
         data = get_client(target).poll()
-    except Exception:
-        return {"up": False, "cpu": None, "mem": None, "extra": None}
+    except SNMPError as exc:
+        return {"up": False, "cpu": None, "mem": None, "extra": exc.as_dict()}
+    except Exception as exc:
+        reason = SNMPError("client", f"{type(exc).__name__}: {exc}",
+                           "The SNMP client could not run — check the protocol and credentials.")
+        return {"up": False, "cpu": None, "mem": None, "extra": reason.as_dict()}
     extra = {
         "sys_name": data.get("sys_name"),
         "sys_descr": data.get("sys_descr"),
@@ -193,3 +486,25 @@ def poll_snmp(target: dict) -> dict:
         "interfaces": data.get("interfaces", []),
     }
     return {"up": True, "cpu": data.get("cpu_percent"), "mem": data.get("mem_percent"), "extra": extra}
+
+
+async def query_target(target: dict, oid: str, mode: str = "get",
+                       max_rows: int = QUERY_DEFAULT_ROWS) -> dict:
+    """Explorer entry point. Only a real agent can answer OID queries."""
+    if target.get("type") != "snmp":
+        raise ValueError("OID queries are only available for SNMP targets.")
+    if mode not in ("get", "walk"):
+        raise ValueError("Query mode must be 'get' or 'walk'.")
+    if target.get("transport", "pysnmp") == "mock":
+        raise ValueError(
+            "This target uses the mock transport, which simulates a device and has no real OID tree. "
+            "Switch it to pysnmp to query a live agent."
+        )
+    rows = max(1, min(int(max_rows), QUERY_MAX_ROWS))
+    client = PysnmpClient(target)
+    result = await client.query(oid, mode, rows)
+    return {
+        "target": target["name"], "address": target["address"],
+        "protocol": target.get("protocol") or "v2c", "port": client.port,
+        **result,
+    }

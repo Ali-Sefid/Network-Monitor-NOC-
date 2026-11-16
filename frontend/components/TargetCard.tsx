@@ -20,11 +20,17 @@ function fmtUptime(seconds: number): string {
 
 function snmpDetail(t: Target): string | null {
   const extra = t.latest?.extra as SnmpExtra | null | undefined;
-  if (t.type !== "snmp" || !extra) return null;
+  if (t.type !== "snmp" || !extra || extra.error) return null;
   const ports = extra.interfaces ?? [];
   const up = ports.filter((p) => p.oper_status === "up").length;
   const uptime = extra.uptime_seconds != null ? `up ${fmtUptime(extra.uptime_seconds)}` : "";
   return [uptime, `${up}/${ports.length} ports up`].filter(Boolean).join(" · ");
+}
+
+function snmpFailure(t: Target): SnmpExtra | null {
+  if (t.type !== "snmp") return null;
+  const extra = t.latest?.extra as SnmpExtra | null | undefined;
+  return extra?.error ? extra : null;
 }
 
 function serviceDetail(t: Target): string | null {
@@ -33,18 +39,20 @@ function serviceDetail(t: Target): string | null {
   return extra?.port != null ? `tcp port ${extra.port}` : null;
 }
 
-function Gauge({ pct }: { pct: number }) {
+function Gauge({ pct }: { pct: number | null }) {
   const r = 24;
   const c = 2 * Math.PI * r;
-  const clamped = Math.max(0, Math.min(100, pct));
+  const clamped = pct == null ? 0 : Math.max(0, Math.min(100, pct));
   return (
-    <div className="gauge">
+    <div className={`gauge ${pct == null ? "empty" : ""}`} title={pct == null ? "No CPU reading" : `CPU ${Math.round(clamped)}%`}>
       <svg width="56" height="56" viewBox="0 0 56 56">
         <circle className="track" cx="28" cy="28" r={r} fill="none" strokeWidth="5" />
-        <circle className="val" cx="28" cy="28" r={r} fill="none" strokeWidth="5"
-          strokeDasharray={c} strokeDashoffset={c * (1 - clamped / 100)} />
+        {pct != null && (
+          <circle className="val" cx="28" cy="28" r={r} fill="none" strokeWidth="5"
+            strokeDasharray={c} strokeDashoffset={c * (1 - clamped / 100)} />
+        )}
       </svg>
-      <span className="gtxt">{Math.round(clamped)}%</span>
+      <span className="gtxt">{pct == null ? "—" : `${Math.round(clamped)}%`}</span>
     </div>
   );
 }
@@ -67,6 +75,7 @@ export default function TargetCard({
   const s = target.latest;
   const status = !s ? "unknown" : s.up ? "up" : "down";
   const metric = primaryMetric(target);
+  const failure = snmpFailure(target);
   const detail = snmpDetail(target) ?? serviceDetail(target);
   const isGauge = target.type === "host" || target.type === "snmp";
 
@@ -89,12 +98,20 @@ export default function TargetCard({
       <div className="body">
         <span className="metric">{metric.value}<small>{metric.unit}</small></span>
         {isGauge
-          ? <Gauge pct={s?.cpu ?? 0} />
+          ? <Gauge pct={failure ? null : s?.cpu ?? null} />
           : <Signal up={status === "up"} latency={s?.latency_ms ?? null} />}
       </div>
 
       <div className="detail">
-        <span className="dtext">{detail ?? `${target.type} monitor`}</span>
+        {failure ? (
+          <span className="dtext err" title={failure.hint ? `${failure.error}\n${failure.hint}` : failure.error}>
+            <Icon name="alert-triangle" size={13} />
+            <span className="err-kind">{failure.error_kind ?? "error"}</span>
+            {failure.error}
+          </span>
+        ) : (
+          <span className="dtext">{detail ?? `${target.type} monitor`}</span>
+        )}
         <span className="cta">history <Icon name="arrow-right" size={13} /></span>
       </div>
     </div>

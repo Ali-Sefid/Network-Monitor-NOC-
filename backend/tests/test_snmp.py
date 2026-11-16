@@ -41,13 +41,24 @@ def test_poll_snmp_builds_sample_with_extra():
     assert "interfaces" in sample["extra"]
 
 
-def test_poll_snmp_handles_failure(monkeypatch):
+def test_poll_snmp_reports_why_it_failed(monkeypatch):
     def boom(target):
         raise RuntimeError("device unreachable")
     monkeypatch.setattr(snmp, "get_client", boom)
     sample = snmp.poll_snmp(_target())
     assert sample["up"] is False
-    assert sample["extra"] is None
+    assert sample["extra"]["error_kind"] == "client"
+    assert "device unreachable" in sample["extra"]["error"]
+    assert sample["extra"]["hint"]
+
+
+def test_poll_snmp_carries_a_typed_snmp_error(monkeypatch):
+    def boom(target):
+        raise snmp.SNMPError("no-response", "No SNMP response from the agent.", "Check the community.")
+    monkeypatch.setattr(snmp, "get_client", boom)
+    extra = snmp.poll_snmp(_target())["extra"]
+    assert extra == {"error": "No SNMP response from the agent.",
+                     "error_kind": "no-response", "hint": "Check the community."}
 
 
 def test_factory_selects_mock():

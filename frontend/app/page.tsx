@@ -6,6 +6,7 @@ import BandwidthChart from "@/components/BandwidthChart";
 import Discovery from "@/components/Discovery";
 import HistoryChart from "@/components/HistoryChart";
 import Notifications from "@/components/Notifications";
+import SnmpExplorer from "@/components/SnmpExplorer";
 import TargetCard from "@/components/TargetCard";
 import TargetManager from "@/components/TargetManager";
 import Topology from "@/components/Topology";
@@ -281,6 +282,9 @@ export default function Dashboard() {
               <span><em>avg</em>{latencyStats.avg.toFixed(1)} ms</span>
               <span><em>max</em>{latencyStats.max.toFixed(1)} ms</span>
             </div>
+          )}
+          {selectedTarget?.type === "snmp" && (
+            <SnmpExplorer target={selectedTarget} notify={notify} />
           )}
         </div>
         <AlertsPanel active={active} recent={recent} />

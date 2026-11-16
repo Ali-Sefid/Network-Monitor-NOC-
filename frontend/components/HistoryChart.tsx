@@ -75,14 +75,11 @@ export default function HistoryChart({ samples, type }: { samples: Sample[]; typ
             <YAxis tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} unit={unit} width={46}
               domain={isHost ? [0, 100] : [0, "auto"]} />
             <Tooltip content={<GlassTooltip unit={unit} />} cursor={{ stroke: "rgba(255,255,255,0.18)", strokeWidth: 1 }} />
-            {isHost ? (
-              <>
-                <Area type="monotone" dataKey="cpu" name="CPU" stroke={HUES.cpu} fill="url(#gCpu)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />
-                <Area type="monotone" dataKey="mem" name="Memory" stroke={HUES.mem} fill="url(#gMem)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />
-              </>
-            ) : (
-              <Area type="monotone" dataKey="latency" name="Latency" stroke={HUES.latency} fill="url(#gLat)" strokeWidth={2.4} dot={false} activeDot={{ r: 4.5, strokeWidth: 2, stroke: "#04060f" }} />
-            )}
+            {/* Flat children: recharts 2.15's memoized child scan drops graphical
+                items wrapped in a Fragment when another chart renders in the same pass. */}
+            {isHost && <Area type="monotone" dataKey="cpu" name="CPU" stroke={HUES.cpu} fill="url(#gCpu)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
+            {isHost && <Area type="monotone" dataKey="mem" name="Memory" stroke={HUES.mem} fill="url(#gMem)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
+            {!isHost && <Area type="monotone" dataKey="latency" name="Latency" stroke={HUES.latency} fill="url(#gLat)" strokeWidth={2.4} dot={false} activeDot={{ r: 4.5, strokeWidth: 2, stroke: "#04060f" }} />}
           </AreaChart>
         </ResponsiveContainer>
       </div>

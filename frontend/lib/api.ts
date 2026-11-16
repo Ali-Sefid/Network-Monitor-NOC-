@@ -11,11 +11,23 @@ export interface SnmpInterface {
 }
 
 export interface SnmpExtra {
-  sys_name: string | null;
-  sys_descr: string | null;
-  uptime_seconds: number | null;
-  interfaces: SnmpInterface[];
+  sys_name?: string | null;
+  sys_descr?: string | null;
+  uptime_seconds?: number | null;
+  interfaces?: SnmpInterface[];
+  /** Present instead of metrics when the poll failed — the reason is never silent. */
+  error?: string;
+  error_kind?: string;
+  hint?: string;
 }
+
+export type SnmpProtocol = "v1" | "v2c" | "v3";
+export type SnmpAuthProtocol = "none" | "md5" | "sha" | "sha224" | "sha256" | "sha384" | "sha512";
+export type SnmpPrivProtocol = "none" | "des" | "aes128" | "aes192" | "aes256";
+
+export const SNMP_PROTOCOLS: SnmpProtocol[] = ["v1", "v2c", "v3"];
+export const SNMP_AUTH_PROTOCOLS: SnmpAuthProtocol[] = ["none", "md5", "sha", "sha224", "sha256", "sha384", "sha512"];
+export const SNMP_PRIV_PROTOCOLS: SnmpPrivProtocol[] = ["none", "des", "aes128", "aes192", "aes256"];
 
 export interface ServiceExtra {
   port: number;
@@ -31,24 +43,32 @@ export interface Sample {
   extra?: SnmpExtra | ServiceExtra | null;
 }
 
-export interface Target {
+export interface SnmpConfig {
+  transport?: "mock" | "pysnmp";
+  protocol?: SnmpProtocol;
+  community?: string;
+  port?: number;
+  v3_user?: string;
+  v3_auth_protocol?: SnmpAuthProtocol;
+  v3_auth_key?: string;
+  v3_priv_protocol?: SnmpPrivProtocol;
+  v3_priv_key?: string;
+}
+
+export interface Target extends SnmpConfig {
   name: string;
   type: TargetType;
   address: string;
-  transport?: "mock" | "pysnmp";
-  community?: string;
   community_set?: boolean;
-  port?: number;
+  v3_auth_key_set?: boolean;
+  v3_priv_key_set?: boolean;
   latest: Sample | null;
 }
 
-export interface TargetInput {
+export interface TargetInput extends SnmpConfig {
   name: string;
   type: TargetType;
   address: string;
-  transport?: "mock" | "pysnmp";
-  community?: string;
-  port?: number;
 }
 
 export interface RuntimeSettings {
@@ -122,10 +142,41 @@ export interface BandwidthResponse {
 export const fetchBandwidth = (name: string, minutes = 60) =>
   get<BandwidthResponse>(`/api/targets/${encodeURIComponent(name)}/bandwidth?minutes=${minutes}`);
 
+// --- SNMP OID explorer (read-only GET / GETNEXT on a stored target) ---
+
+export interface SnmpRow {
+  oid: string;
+  type: string;
+  value: string;
+}
+
+export interface SnmpQueryResult {
+  ok: boolean;
+  target: string;
+  address: string;
+  oid: string;
+  mode: "get" | "walk";
+  rows: SnmpRow[];
+  truncated: boolean;
+  protocol?: SnmpProtocol;
+  port?: number;
+  elapsed_ms?: number;
+  error?: string;
+  error_kind?: string;
+  hint?: string;
+}
+
+export const snmpQuery = (name: string, oid: string, mode: "get" | "walk", maxRows?: number) =>
+  send<SnmpQueryResult>("POST", `/api/targets/${encodeURIComponent(name)}/snmp/query`,
+    { oid, mode, max_rows: maxRows });
+
 export const createTarget = (t: TargetInput) => send<Target>("POST", "/api/targets", t);
 export const updateTarget = (name: string, t: TargetInput) =>
   send<Target>("PUT", `/api/targets/${encodeURIComponent(name)}`, t);
 export const deleteTarget = (name: string) => send<void>("DELETE", `/api/targets/${encodeURIComponent(name)}`);
+/** Undo a delete server-side, so write-only SNMP credentials come back too. */
+export const restoreTarget = (name: string) =>
+  send<Target>("POST", `/api/targets/${encodeURIComponent(name)}/restore`);
 
 export const fetchSettings = () => get<RuntimeSettings>("/api/settings");
 export const updateSettings = (s: Partial<RuntimeSettings>) => send<RuntimeSettings>("PUT", "/api/settings", s);

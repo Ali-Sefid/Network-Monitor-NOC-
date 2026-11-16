@@ -17,6 +17,7 @@ from . import nmap_scan
 from . import notifications
 from . import ranges
 from . import runtime
+from . import snmp
 from . import topology
 from .targets import validate_target
 
@@ -41,12 +42,21 @@ def health():
 
 # --- Targets (read) ---
 
+SNMP_SECRETS = ("community", "v3_auth_key", "v3_priv_key")
+SNMP_CONFIG = ("transport", "protocol", "port", "v3_user", "v3_auth_protocol",
+               "v3_priv_protocol", *SNMP_SECRETS)
+
+DELETED_TARGET_KEEP = 20
+_deleted_targets: dict[str, dict] = {}
+
+
 def _redact_target(t: dict) -> dict:
-    """The SNMP community is a credential — expose only whether one is stored."""
+    """SNMP credentials are write-only — expose only whether one is stored."""
     out = dict(t)
-    if "community" in out:
-        out["community_set"] = bool(out["community"])
-        out["community"] = ""
+    for field in SNMP_SECRETS:
+        if field in out:
+            out[f"{field}_set"] = bool(out[field])
+            out[field] = ""
     return out
 
 
@@ -79,6 +89,37 @@ def target_bandwidth(name: str, minutes: int = 60):
     return bandwidth.bandwidth_report(name, minutes, samples)
 
 
+@router.post("/targets/{name}/snmp/query")
+async def snmp_query(name: str, payload: dict):
+    """Read-only OID explorer: one GET, or a bounded walk of a subtree.
+
+    The host and credentials come from the stored target, so this can never be
+    pointed at an arbitrary address. Only GET/GETNEXT are ever sent.
+    """
+    target = db.get_target(name)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Unknown target")
+    oid = str(payload.get("oid") or "")
+    mode = str(payload.get("mode") or "get")
+    try:
+        normalized = snmp.normalize_oid(oid)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    try:
+        result = await snmp.query_target(target, normalized, mode, payload.get("max_rows") or 200)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except snmp.SNMPError as exc:
+        return {"ok": False, "target": name, "address": target["address"],
+                "oid": normalized, "mode": mode, "rows": [], "truncated": False, **exc.as_dict()}
+    except Exception as exc:
+        return {"ok": False, "target": name, "address": target["address"], "oid": normalized,
+                "mode": mode, "rows": [], "truncated": False,
+                "error": f"{type(exc).__name__}: {exc}", "error_kind": "client",
+                "hint": "The SNMP client could not run — check the protocol and credentials."}
+    return {"ok": True, **result}
+
+
 # --- Targets (write) ---
 
 @router.post("/targets", status_code=201)
@@ -99,10 +140,12 @@ def update_target(name: str, payload: dict):
     if existing is None:
         raise HTTPException(status_code=404, detail="Unknown target")
     body = {**payload, "name": payload.get("name", name)}
-    # Write-only secret: a blank community means "keep the stored one", so editing
-    # an unrelated field can't silently wipe the credential.
-    if not body.get("community") and existing.get("community"):
-        body["community"] = existing["community"]
+    # A partial edit must not downgrade the SNMP version or wipe write-only
+    # credentials: anything the caller left out keeps its stored value.
+    if (body.get("type") or existing.get("type")) == "snmp":
+        for field in SNMP_CONFIG:
+            if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
+                body[field] = existing[field]
     try:
         target = validate_target(body)
     except (ValueError, TypeError) as exc:
@@ -117,10 +160,27 @@ def update_target(name: str, payload: dict):
 
 @router.delete("/targets/{name}", status_code=204)
 def delete_target(name: str):
-    if db.get_target(name) is None:
+    existing = db.get_target(name)
+    if existing is None:
         raise HTTPException(status_code=404, detail="Unknown target")
+    # Undo must not need the credentials back from the browser (they are never
+    # sent there), so the full row is kept server-side for a short while.
+    _deleted_targets[name] = existing
+    while len(_deleted_targets) > DELETED_TARGET_KEEP:
+        _deleted_targets.pop(next(iter(_deleted_targets)))
     db.delete_target(name)
     return None
+
+
+@router.post("/targets/{name}/restore")
+def restore_target(name: str):
+    if db.get_target(name) is not None:
+        raise HTTPException(status_code=409, detail=f"Target '{name}' already exists.")
+    snapshot = _deleted_targets.pop(name, None)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Nothing to restore for this target — add it again.")
+    db.upsert_target(snapshot)
+    return _redact_target(snapshot)
 
 
 # --- Runtime settings ---
