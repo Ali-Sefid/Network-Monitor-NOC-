@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon, { TYPE_ICON } from "@/components/Icon";
 import { fetchUptime, type TargetUptime, type UptimeHour, type UptimeReport as Report } from "@/lib/api";
 import { download } from "@/lib/topology";
@@ -112,17 +112,23 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const seq = useRef(0);
 
+  // Switching window re-issues the fetch; a slow older response must not
+  // overwrite the newer window's report (or clear its loading state).
   const load = useCallback(async () => {
+    const mine = ++seq.current;
     setLoading(true);
     try {
       const r = await fetchUptime(hours);
+      if (mine !== seq.current) return;
       setReport(r);
       setError(null);
     } catch (e) {
+      if (mine !== seq.current) return;
       setError(e instanceof Error ? e.message : "Cannot load the uptime report");
     } finally {
-      setLoading(false);
+      if (mine === seq.current) setLoading(false);
     }
   }, [hours]);
 

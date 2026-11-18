@@ -173,7 +173,7 @@ export default function SweepHistory({
   return (
     <section className={`sh ${collapsed ? "is-collapsed" : ""}`} aria-label="Sweep history">
       <div className="sh-head">
-        <button className="sh-title" onClick={() => setCollapsed((v) => !v)} aria-expanded={!collapsed}>
+        <button className="sh-title" onClick={() => { setCollapsed((v) => !v); setConfirmClear(false); }} aria-expanded={!collapsed}>
           <span className="sh-title-ico"><Icon name="clock" size={16} /></span>
           <h3>Sweep history</h3>
           <span className="sh-count">{archived.length}</span>
@@ -185,9 +185,14 @@ export default function SweepHistory({
             <Icon name="refresh" size={14} />Refresh
           </button>
           {confirmClear ? (
-            <button className="btn small danger" onClick={clearAll} disabled={working || archived.length === 0}>
-              <Icon name="trash" size={14} />Confirm clear
-            </button>
+            <>
+              <button className="btn small danger" onClick={clearAll} disabled={working || archived.length === 0}>
+                <Icon name="trash" size={14} />Confirm clear
+              </button>
+              <button className="btn small ghost" onClick={() => setConfirmClear(false)} disabled={working}>
+                <Icon name="x" size={14} />Cancel
+              </button>
+            </>
           ) : (
             <button className="btn small ghost" onClick={() => setConfirmClear(true)}
               disabled={working || archived.length === 0}>

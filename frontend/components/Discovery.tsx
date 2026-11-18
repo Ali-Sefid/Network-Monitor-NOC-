@@ -951,7 +951,10 @@ export default function Discovery({
                 <Icon name="download" size={14} />CSV
               </button>
               {confirmClear ? (
-                <button className="btn small danger" onClick={clearAll} disabled={busy}><Icon name="trash" size={14} />Confirm clear</button>
+                <>
+                  <button className="btn small danger" onClick={clearAll} disabled={busy}><Icon name="trash" size={14} />Confirm clear</button>
+                  <button className="btn small ghost" onClick={() => setConfirmClear(false)} disabled={busy}><Icon name="x" size={14} />Cancel</button>
+                </>
               ) : (
                 <button className="btn small ghost" onClick={() => setConfirmClear(true)} disabled={busy || hosts.length === 0}>
                   <Icon name="trash" size={14} />Clear list

@@ -1,4 +1,6 @@
 """Tests for alert delivery channels (mocked HTTP/SMTP — no real network)."""
+import ssl
+
 import pytest
 
 from app import alerts
@@ -117,6 +119,13 @@ def test_ntfy_payload(temp_db, capture_post):
     assert capture_post[0]["content"] == b"msg"
 
 
+def test_ntfy_topic_is_percent_encoded(temp_db, capture_post):
+    ok, _ = n._send_ntfy({"server": "https://ntfy.sh", "topic": "noc alerts/eu", "priority": "high"},
+                         "msg", "down", "r1")
+    assert ok
+    assert capture_post[0]["url"] == "https://ntfy.sh/noc%20alerts%2Feu"
+
+
 def test_webhook_payload(temp_db, capture_post):
     ok, _ = n._send_webhook({"url": "http://sink"}, "msg", "latency", "r1")
     assert ok
@@ -154,8 +163,9 @@ def test_email_sender(temp_db, monkeypatch):
         def __exit__(self, *a):
             return False
 
-        def starttls(self):
+        def starttls(self, context=None):
             sent["tls"] = True
+            sent["tls_context"] = context
 
         def login(self, user, password):
             sent["login"] = (user, password)
@@ -170,6 +180,10 @@ def test_email_sender(temp_db, monkeypatch):
     assert ok and detail == "sent"
     assert sent["tls"] and sent["login"] == ("u", "p")
     assert sent["to"] == "me@x" and "DOWN" in sent["subject"]
+    # STARTTLS must verify the server certificate, or the password is MITM-able.
+    ctx = sent["tls_context"]
+    assert ctx is not None and ctx.check_hostname is True
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
 
 
 # --- dispatch ---------------------------------------------------------------

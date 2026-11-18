@@ -12,9 +12,11 @@ and the editor treats them as write-only (blank = keep the stored value).
 import copy
 import logging
 import smtplib
+import ssl
 import time
 from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
+from urllib.parse import quote
 
 import httpx
 
@@ -172,7 +174,7 @@ def _send_slack(c: dict, message: str, kind: str, target: str) -> tuple[bool, st
 
 def _send_ntfy(c: dict, message: str, kind: str, target: str) -> tuple[bool, str]:
     server = (c.get("server") or "https://ntfy.sh").rstrip("/")
-    url = f"{server}/{c['topic']}"
+    url = f"{server}/{quote(str(c['topic']).strip(), safe='')}"
     headers = {"Title": f"Aurora NOC · {kind}", "Priority": c.get("priority", "high"), "Tags": "rotating_light"}
     return _post(url, content=message.encode("utf-8"), headers=headers)
 
@@ -192,7 +194,9 @@ def _send_email(c: dict, message: str, kind: str, target: str) -> tuple[bool, st
     try:
         with smtplib.SMTP(c["host"], int(c.get("port") or 587), timeout=10) as smtp:
             if c.get("use_tls", True):
-                smtp.starttls()
+                # smtplib's default context does not verify certificates, which
+                # would hand the SMTP password to any man-in-the-middle.
+                smtp.starttls(context=ssl.create_default_context())
             if c.get("username"):
                 smtp.login(c["username"], c.get("password", ""))
             smtp.send_message(msg)
