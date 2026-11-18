@@ -182,6 +182,10 @@ def normalize_oid(raw: str) -> str:
             "e.g. 1.3.6.1.2.1.1.1.0 (or iso.3.6.1.2.1.1.1.0)."
         )
     parts = text.split(".")
+    if any(not p for p in parts):
+        raise ValueError(
+            f"'{raw.strip()}' is not a numeric OID — it has an empty sub-identifier."
+        )
     if any(int(p) > 4294967295 for p in parts):
         raise ValueError("An OID sub-identifier cannot exceed 4294967295.")
     return ".".join(parts)
@@ -240,6 +244,14 @@ def _render(value) -> tuple[str, str]:
         return label, str(int(value))
     except (TypeError, ValueError):
         return label, value.prettyPrint() if hasattr(value, "prettyPrint") else str(value)
+
+
+def _int(value: object, default: int) -> int:
+    """A varbind that is missing or not a number must not fail the whole poll."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _memory_percent(storage: dict[str, object]) -> float | None:
@@ -385,11 +397,16 @@ class PysnmpClient(SNMPClient):
             interfaces.append({
                 "index": int(idx),
                 "name": str(if_name),
-                "oper_status": "up" if int(status.get(f"{OID_IF_OPER_STATUS}.{idx}", 2)) == 1 else "down",
-                "in_octets": int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}", 0)),
-                "out_octets": int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}", 0)),
+                "oper_status": "up" if _int(status.get(f"{OID_IF_OPER_STATUS}.{idx}"), 2) == 1 else "down",
+                "in_octets": _int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}"), 0),
+                "out_octets": _int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}"), 0),
             })
-        cpu_values = [int(v) for v in cpu.values()]
+        cpu_values = []
+        for v in cpu.values():
+            try:
+                cpu_values.append(int(v))
+            except (TypeError, ValueError):
+                continue  # one unreadable core must not drop the whole poll
         return {
             "sys_name": sys_name,
             "sys_descr": sys_descr,
@@ -430,6 +447,7 @@ class PysnmpClient(SNMPClient):
                     if ei or es:
                         # endOfMibView on an empty subtree is a normal stop, not a failure.
                         if rows:
+                            truncated = "endofmibview" not in str(ei or es).lower()
                             break
                         raise _classify(ei, es, base)
                     for var in var_binds:

@@ -344,9 +344,19 @@ export default function Discovery({
 
   const removeHost = async (ip: string) => {
     try {
-      await deleteDiscovered(ip);
+      const { host } = await deleteDiscovered(ip);
       setSelected((s) => { const n = new Set(s); n.delete(ip); return n; });
       await load();
+      notify(`Removed ${ip}`, "info", {
+        label: "Undo",
+        onClick: async () => {
+          try {
+            const { restored } = await restoreDiscovered([host]);
+            await load();
+            notify(restored ? `Restored ${ip}` : `${ip} is already back`, restored ? "success" : "info");
+          } catch (e) { notify(e instanceof Error ? e.message : "Undo failed", "error"); }
+        },
+      });
     } catch (e) { setError(e instanceof Error ? e.message : "Delete failed"); }
   };
 

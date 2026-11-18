@@ -9,8 +9,11 @@ export interface CidrInfo {
   private: boolean;
 }
 
-const CIDR_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/;
-const IP_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
+// ipaddress rejects leading zeros ("192.168.001.1"), so the preview must reject
+// them too — otherwise the UI promises a range the backend will refuse.
+const OCTET = "(?:0|[1-9]\\d{0,2})";
+const CIDR_RE = new RegExp(`^(${OCTET})\\.(${OCTET})\\.(${OCTET})\\.(${OCTET})(?:/(\\d+))?$`);
+const IP_RE = new RegExp(`^(${OCTET})\\.(${OCTET})\\.(${OCTET})\\.(${OCTET})$`);
 
 // ipaddress.IPv4Network.is_private: a range counts as private only when it sits
 // entirely inside one of these blocks, so the documentation and benchmarking
@@ -57,7 +60,7 @@ function rangeBounds(raw: string): { start: number; end: number } | null {
     if (!ro) return null;
     end = ro.reduce((n, o) => n * 256 + o, 0);
   } else {
-    if (!/^\d{1,3}$/.test(right) || Number(right) > 255) return null;
+    if (!/^\d+$/.test(right) || Number(right) > 255) return null;
     end = start - (start % 256) + Number(right);
   }
   if (start > end) return null;
@@ -107,7 +110,7 @@ export function cidrProblem(raw: string): string | null {
     if (!octets(left)) return "Range start must be a full IPv4 address, e.g. 192.168.200.1";
     const rightOk = right.includes(".")
       ? !!octets(right)
-      : /^\d{1,3}$/.test(right) && Number(right) <= 255;
+      : /^\d+$/.test(right) && Number(right) <= 255;
     if (!rightOk) return "Range end must be a full IPv4 address or a last octet 0–255, e.g. 192.168.200.10 or 10";
     return "Range start must not be after its end";
   }

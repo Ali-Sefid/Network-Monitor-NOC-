@@ -296,8 +296,8 @@ def restore_history(scans: list[dict]) -> int:
     return db.restore_scans(scans)
 
 
-def delete_host(ip: str) -> None:
-    db.delete_discovered_host(ip)
+def delete_host(ip: str) -> dict | None:
+    return db.delete_discovered_host(ip)
 
 
 async def shutdown() -> None:

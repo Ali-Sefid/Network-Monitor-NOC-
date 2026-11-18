@@ -212,6 +212,19 @@ def delete_target(name: str) -> None:
         conn.execute("DELETE FROM uptime_rollup WHERE target=?", (name,))
 
 
+def rename_target(old: str, new: str) -> None:
+    """Move a target to a new name, taking its history, alerts and rollups along.
+
+    Deleting and re-creating the row would silently destroy every sample and the
+    whole uptime/SLA record of a device that only got a nicer label.
+    """
+    with get_conn() as conn:
+        conn.execute("UPDATE targets SET name=? WHERE name=?", (new, old))
+        conn.execute("UPDATE samples SET target=? WHERE target=?", (new, old))
+        conn.execute("UPDATE alerts SET target=? WHERE target=?", (new, old))
+        conn.execute("UPDATE uptime_rollup SET target=? WHERE target=?", (new, old))
+
+
 def seed_targets_if_empty(targets: list[dict]) -> None:
     with get_conn() as conn:
         count = conn.execute("SELECT COUNT(*) FROM targets").fetchone()[0]
@@ -633,9 +646,14 @@ def upsert_deep_scan(ip: str, hostname: str | None, ports: list[dict], os_guess:
         )
 
 
-def delete_discovered_host(ip: str) -> None:
+def delete_discovered_host(ip: str) -> dict | None:
+    """Drop one host, handing it back so the UI can undo a single-row delete too."""
+    snapshot = next((h for h in list_discovered_hosts() if h["ip"] == ip), None)
+    if snapshot is None:
+        return None
     with get_conn() as conn:
         conn.execute("DELETE FROM discovered_hosts WHERE ip=?", (ip,))
+    return snapshot
 
 
 def clear_discovered_hosts() -> list[dict]:
@@ -831,6 +849,9 @@ def replace_saved_ranges(ranges: list, base_rev: int | None = None) -> bool:
     editing at once would silently overwrite each other's ranges.
     """
     with get_conn() as conn:
+        # IMMEDIATE takes the write lock before the revision is read: two operators
+        # saving at once must not both read rev N and both write rev N+1.
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT value FROM settings WHERE key='discovery_ranges_rev'").fetchone()
         try:
             rev = int(row["value"]) if row else 0

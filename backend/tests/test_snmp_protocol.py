@@ -494,3 +494,69 @@ def test_poll_memory_is_none_without_a_storage_table(monkeypatch):
     fake_poll_session(monkeypatch, POLL_GETS, poll_walks())
     out = snmp.PysnmpClient(snmp_target()).poll()
     assert out["mem_percent"] is None and out["cpu_percent"] == 7.0
+
+
+# --- sweep 2: one unreadable varbind must not fail the whole poll -------------
+
+def test_poll_survives_garbage_and_missing_interface_counters(monkeypatch):
+    walks = poll_walks()
+    walks[snmp.OID_IF_OPER_STATUS] = [
+        (None, 0, 0, vb(f"{snmp.OID_IF_OPER_STATUS}.1", OctetString("n/a")))]
+    walks[snmp.OID_IF_IN_OCTETS] = []  # the agent does not implement this subtree
+    fake_poll_session(monkeypatch, POLL_GETS, walks)
+    out = snmp.PysnmpClient(snmp_target()).poll()
+    iface = out["interfaces"][0]
+    assert iface["oper_status"] == "down", "an unreadable status must not be reported as up"
+    assert iface["in_octets"] == 0 and iface["out_octets"] == 200
+
+
+def test_poll_skips_an_unreadable_cpu_core(monkeypatch):
+    walks = poll_walks()
+    walks[snmp.OID_HR_CPU_LOAD] = [
+        (None, 0, 0, vb(f"{snmp.OID_HR_CPU_LOAD}.1", Integer32(10))),
+        (None, 0, 0, vb(f"{snmp.OID_HR_CPU_LOAD}.2", OctetString("busy"))),
+    ]
+    fake_poll_session(monkeypatch, POLL_GETS, walks)
+    assert snmp.PysnmpClient(snmp_target()).poll()["cpu_percent"] == 10.0
+
+
+def test_poll_cpu_is_none_when_no_core_is_readable(monkeypatch):
+    walks = poll_walks()
+    walks[snmp.OID_HR_CPU_LOAD] = [
+        (None, 0, 0, vb(f"{snmp.OID_HR_CPU_LOAD}.1", OctetString("?")))]
+    fake_poll_session(monkeypatch, POLL_GETS, walks)
+    assert snmp.PysnmpClient(snmp_target()).poll()["cpu_percent"] is None
+
+
+# --- sweep 2: a walk that dies halfway must say so ----------------------------
+
+def test_walk_error_after_rows_is_flagged_truncated(monkeypatch):
+    pages = [
+        (None, 0, 0, vb("1.3.6.1.2.1.2.2.1.2.1", OctetString("ether1"))),
+        ("No SNMP response received before timeout", 0, 0, ()),
+    ]
+    fake_session(monkeypatch, walk_pages=pages)
+    out = asyncio.run(snmp.query_target(snmp_target(), "1.3.6.1.2.1.2.2.1.2", "walk"))
+    assert len(out["rows"]) == 1
+    assert out["truncated"] is True, "partial results were presented as the whole subtree"
+
+
+def test_end_of_mib_after_rows_is_a_clean_stop(monkeypatch):
+    pages = [
+        (None, 0, 0, vb("1.3.6.1.2.1.2.2.1.2.1", OctetString("ether1"))),
+        ("endOfMibView", 0, 0, ()),
+    ]
+    fake_session(monkeypatch, walk_pages=pages)
+    out = asyncio.run(snmp.query_target(snmp_target(), "1.3.6.1.2.1.2.2.1.2", "walk"))
+    assert len(out["rows"]) == 1 and out["truncated"] is False
+
+
+def test_walk_error_before_any_row_is_a_typed_failure(monkeypatch):
+    fake_session(monkeypatch, walk_pages=[("No SNMP response received before timeout", 0, 0, ())])
+    with pytest.raises(snmp.SNMPError):
+        asyncio.run(snmp.query_target(snmp_target(), "1.3.6.1.2.1.2.2.1.2", "walk"))
+
+
+def test_a_trailing_dot_oid_gets_a_clear_message():
+    with pytest.raises(ValueError, match="empty sub-identifier"):
+        snmp.normalize_oid("1.3.6.")

@@ -153,7 +153,7 @@ def update_target(name: str, payload: dict):
     if target["name"] != name and db.get_target(target["name"]) is not None:
         raise HTTPException(status_code=409, detail=f"Target '{target['name']}' already exists.")
     if target["name"] != name:
-        db.delete_target(name)  # rename: drop old row (and its history)
+        db.rename_target(name, target["name"])  # history and uptime follow the rename
     db.upsert_target(target)
     return _redact_target(target)
 
@@ -303,10 +303,13 @@ def restore_discovered(payload: dict):
     return {"restored": discovery.restore_hosts([h for h in hosts if isinstance(h, dict)])}
 
 
-@router.delete("/discovery/hosts/{ip}", status_code=204)
+@router.delete("/discovery/hosts/{ip}")
 def delete_discovered(ip: str):
-    discovery.delete_host(ip)
-    return None
+    """Remove one host. The row comes back so the UI can offer Undo."""
+    removed = discovery.delete_host(ip)
+    if removed is None:
+        raise HTTPException(status_code=404, detail="That host is no longer in the discovery table.")
+    return {"host": removed}
 
 
 # --- Sweep history (every finished run, with the hosts it saw at the time) ---

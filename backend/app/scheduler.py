@@ -53,6 +53,7 @@ async def run_once(targets: list[dict]) -> None:
 def _persist(samples: list[dict]) -> None:
     knobs = runtime.get_runtime()
     active = {(a["target"], a["kind"]) for a in db.active_alerts()}
+    alerts.prune({s["target"] for s in samples})
     for sample in samples:
         try:
             db.insert_sample(**sample)
@@ -77,7 +78,7 @@ async def collection_loop(stop: asyncio.Event) -> None:
         try:
             targets = await asyncio.to_thread(db.list_targets)
             await run_once(targets)
-            interval = runtime.get_runtime()["interval_seconds"]
+            interval = (await asyncio.to_thread(runtime.get_runtime))["interval_seconds"]
         except Exception:
             # A transient failure (e.g. a SQLite lock during a discovery sweep)
             # must never terminate monitoring for the lifetime of the process.

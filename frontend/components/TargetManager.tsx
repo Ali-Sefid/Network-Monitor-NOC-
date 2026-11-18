@@ -45,8 +45,9 @@ function snmpProblem(f: TargetInput, stored?: Target): string | null {
 }
 
 export default function TargetManager({
-  open, onClose, targets, onChanged, notify,
-}: { open: boolean; onClose: () => void; targets: Target[]; onChanged: () => void; notify: Notify }) {
+  open, onClose, targets, onChanged, onRetarget, notify,
+}: { open: boolean; onClose: () => void; targets: Target[]; onChanged: () => void;
+     onRetarget: (oldName: string, newName?: string) => void; notify: Notify }) {
   const [tab, setTab] = useState<"targets" | "settings">("targets");
   const [form, setForm] = useState<TargetInput>(BLANK);
   const [editing, setEditing] = useState<string | null>(null);
@@ -97,7 +98,11 @@ export default function TargetManager({
     if (problem) { setError(problem); return; }
     setBusy(true); setError(null);
     try {
-      if (editing) { await updateTarget(editing, form); notify(`Updated “${form.name}”`); }
+      if (editing) {
+        await updateTarget(editing, form);
+        if (form.name !== editing) onRetarget(editing, form.name);
+        notify(`Updated “${form.name}”`);
+      }
       else { await createTarget(form); notify(`Added “${form.name}”`); }
       setForm(BLANK); setEditing(null);
       onChanged();
@@ -110,6 +115,7 @@ export default function TargetManager({
     setBusy(true); setError(null);
     try {
       await deleteTarget(name);
+      onRetarget(name);
       setConfirmDelete(null);
       if (editing === name) { setEditing(null); setForm(BLANK); }
       onChanged();

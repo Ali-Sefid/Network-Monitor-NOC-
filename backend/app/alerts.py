@@ -32,6 +32,20 @@ LATENCY_HYSTERESIS = 0.8
 LATENCY_COOLDOWN_SECONDS = 300.0
 
 
+def prune(names: set[str]) -> None:
+    """Forget running state for targets that no longer exist.
+
+    Without this a deleted target's failure count survives in memory, so re-adding
+    it under the same name could alert on its very first check.
+    """
+    for name in list(_fail_counts):
+        if name not in names:
+            del _fail_counts[name]
+    for name in list(_latency_opened_at):
+        if name not in names:
+            del _latency_opened_at[name]
+
+
 def evaluate(sample: dict, *, active: set[tuple[str, str]] | None = None,
              knobs: dict | None = None) -> None:
     target = sample["target"]

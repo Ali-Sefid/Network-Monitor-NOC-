@@ -405,7 +405,7 @@ export const clearDiscovered = () => send<{ hosts: DiscoveredHost[] }>("DELETE",
 export const restoreDiscovered = (hosts: DiscoveredHost[]) =>
   send<{ restored: number }>("POST", "/api/discovery/hosts/restore", { hosts });
 export const deleteDiscovered = (ip: string) =>
-  send<void>("DELETE", `/api/discovery/hosts/${encodeURIComponent(ip)}`);
+  send<{ host: DiscoveredHost }>("DELETE", `/api/discovery/hosts/${encodeURIComponent(ip)}`);
 
 export interface ScanHost { ip: string; hostname: string | null; latency_ms: number | null }
 export interface ScanRecord extends ScanState {

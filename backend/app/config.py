@@ -10,7 +10,9 @@ class Settings(BaseSettings):
     db_path: str = str(Path(__file__).resolve().parent.parent / "data" / "monitor.db")
     targets_file: str = str(Path(__file__).resolve().parent.parent / "targets.toml")
     interval_seconds: int = 15
-    history_minutes: int = 120
+    # Must cover the dashboard's largest chart window (6h), or that window silently
+    # shows less history than it promises.
+    history_minutes: int = 360
     # Alert tuning
     down_after_samples: int = 3          # consecutive failures before a "down" alert
     latency_threshold_ms: float = 500.0  # alert if ping latency exceeds this

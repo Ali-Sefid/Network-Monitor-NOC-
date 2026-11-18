@@ -5,12 +5,14 @@ performs real network I/O (collectors and ping are monkeypatched).
 """
 import asyncio
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app import alerts, bandwidth, database as db, discovery, nmap_scan, scheduler, targets
+from app import alerts, bandwidth, database as db, discovery, nmap_scan, runtime, scheduler, targets
 from app.config import settings
 
 
@@ -491,3 +493,155 @@ def test_real_scan_resolution_is_never_cached(nmap_cache, monkeypatch):
     monkeypatch.setattr(nmap_scan.shutil, "which", lambda name: "/usr/bin/nmap")
     assert nmap_scan.nmap_available() is False  # the UI hint may lag briefly
     assert nmap_scan.find_nmap() == "/usr/bin/nmap"  # but a scan sees it immediately
+
+
+# --- sweep 2: renaming a target must not destroy its history -----------------
+
+def _rollup(target: str, bucket: int = 1_700_000_000) -> None:
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO uptime_rollup(target,bucket,samples,up_samples,down_seconds,outages,longest_outage_s) "
+            "VALUES(?,?,?,?,?,?,?)", (target, bucket, 10, 9, 60.0, 1, 60.0))
+
+
+def test_rename_takes_history_alerts_and_rollups_along(temp_db):
+    db.upsert_target({"name": "old", "type": "ping", "address": "127.0.0.1"})
+    db.insert_sample("old", True, latency_ms=5)
+    db.open_alert("old", "down", "was down")
+    _rollup("old")
+
+    db.rename_target("old", "new")
+
+    assert db.get_target("old") is None
+    assert db.get_target("new")["address"] == "127.0.0.1"
+    assert len(db.history("new", 60)) == 1, "renaming a device threw away its samples"
+    assert db.history("old", 60) == []
+    assert [a["target"] for a in db.active_alerts()] == ["new"]
+    with db.get_conn() as conn:
+        rows = conn.execute("SELECT target FROM uptime_rollup").fetchall()
+    assert [r["target"] for r in rows] == ["new"], "the SLA record did not follow the rename"
+
+
+def test_api_rename_keeps_the_history_endpoint_working(client):
+    client.post("/api/targets", json={"name": "r1", "type": "ping", "address": "127.0.0.1"})
+    db.insert_sample("r1", True, latency_ms=7)
+    r = client.put("/api/targets/r1", json={"name": "core", "type": "ping", "address": "127.0.0.1"})
+    assert r.status_code == 200
+    assert client.get("/api/targets/r1/history").status_code == 404
+    kept = client.get("/api/targets/core/history?minutes=60")
+    assert kept.status_code == 200
+    assert len(kept.json()["samples"]) == 1
+
+
+def test_rename_onto_an_existing_name_is_still_a_conflict(client):
+    client.post("/api/targets", json={"name": "a", "type": "ping", "address": "127.0.0.1"})
+    client.post("/api/targets", json={"name": "b", "type": "ping", "address": "127.0.0.2"})
+    db.insert_sample("a", True, latency_ms=1)
+    assert client.put("/api/targets/a", json={"name": "b", "type": "ping", "address": "127.0.0.1"}).status_code == 409
+    assert len(db.history("a", 60)) == 1, "a rejected rename must not touch the data"
+
+
+# --- sweep 2: deleting one discovered host must be undoable ------------------
+
+def test_delete_one_host_hands_back_the_full_row(client):
+    db.upsert_discovered_host("192.168.200.5", "printer", 3.2, 1)
+    db.upsert_deep_scan("192.168.200.5", "printer",
+                        [{"port": 9100, "protocol": "tcp", "service": "jetdirect",
+                          "product": "HP JetDirect", "version": None}], "HP LaserJet")
+    r = client.delete("/api/discovery/hosts/192.168.200.5")
+    assert r.status_code == 200
+    host = r.json()["host"]
+    assert host["ip"] == "192.168.200.5" and host["hostname"] == "printer"
+    assert host["os_guess"] == "HP LaserJet" and host["open_ports"][0]["port"] == 9100
+    assert db.list_discovered_hosts() == []
+
+    restored = client.post("/api/discovery/hosts/restore", json={"hosts": [host]})
+    assert restored.json()["restored"] == 1
+    back = db.list_discovered_hosts()[0]
+    assert back["open_ports"][0]["port"] == 9100 and back["os_guess"] == "HP LaserJet"
+    assert back["latency_ms"] == 3.2
+
+
+def test_deleting_an_unknown_host_is_a_404(client):
+    r = client.delete("/api/discovery/hosts/192.168.200.99")
+    assert r.status_code == 404
+    assert "no longer" in r.json()["detail"]
+
+
+# --- sweep 2: the saved-ranges revision guard must survive concurrency -------
+
+def test_concurrent_range_saves_cannot_both_win(temp_db):
+    db.replace_saved_ranges([{"name": "seed", "cidr": "192.168.200.0/24"}])
+    base = db.get_ranges_revision()
+
+    def save(i: int) -> bool:
+        return db.replace_saved_ranges([{"name": f"op{i}", "cidr": "192.168.200.0/24"}], base_rev=base)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(save, range(8)))
+
+    assert sum(results) == 1, "two operators both wrote over the same revision"
+    assert db.get_ranges_revision() == base + 1
+    assert len(db.get_saved_ranges()) == 1
+
+
+# --- sweep 2: retention must cover the largest chart window ------------------
+
+def test_six_hour_window_keeps_six_hours_of_samples(temp_db):
+    assert settings.history_minutes >= 360, "the 6h chart window would silently show less history"
+    old = time.time() - 5 * 3600
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO samples(target,ts,up,latency_ms) VALUES(?,?,?,?)", ("r1", old, 1, 4.0))
+    db.prune_samples()
+    assert len(db.history("r1", 360)) == 1
+
+
+# --- sweep 2: alert state must not outlive its target ------------------------
+
+def test_prune_forgets_deleted_targets(temp_db):
+    knobs = {"down_after_samples": 3, "latency_threshold_ms": 500.0}
+    for _ in range(2):
+        alerts.evaluate(_sample("r1", up=False), active=set(), knobs=knobs)
+    alerts._latency_opened_at["r1"] = time.time()
+    assert alerts._fail_counts["r1"] == 2
+
+    alerts.prune({"someone-else"})
+
+    assert "r1" not in alerts._fail_counts and "r1" not in alerts._latency_opened_at
+    # Re-added under the same name: its first failure must not trip a 3-strike alert.
+    alerts.evaluate(_sample("r1", up=False), active=set(), knobs=knobs)
+    assert db.active_alerts() == []
+
+
+def test_collection_cycle_prunes_state_of_removed_targets(temp_db, monkeypatch):
+    alerts._fail_counts["gone"] = 2
+    monkeypatch.setattr(scheduler, "collect_target", lambda t: _sample(t["name"]))
+    asyncio.run(scheduler.run_once([{"name": "r1", "type": "host", "address": "localhost"}]))
+    assert "gone" not in alerts._fail_counts
+    assert "r1" in alerts._fail_counts or db.history("r1", 60), "the live target was pruned too"
+
+
+# --- sweep 2: blocking settings reads stay off the event loop ----------------
+
+def test_runtime_knobs_are_read_on_a_worker_thread(temp_db, monkeypatch):
+    db.upsert_target({"name": "r1", "type": "host", "address": "localhost"})
+    monkeypatch.setattr(scheduler, "collect_target", lambda t: _sample(t["name"]))
+    seen: list[threading.Thread] = []
+    real = runtime.get_runtime
+
+    def spy():
+        seen.append(threading.current_thread())
+        return real()
+
+    monkeypatch.setattr(runtime, "get_runtime", spy)
+
+    async def go():
+        stop = asyncio.Event()
+        task = asyncio.create_task(scheduler.collection_loop(stop))
+        await asyncio.sleep(0.3)
+        stop.set()
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(go())
+    assert seen, "the cycle never read the runtime knobs"
+    assert all(t is not threading.main_thread() for t in seen), "SQLite ran on the event loop"

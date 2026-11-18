@@ -178,7 +178,7 @@ in the **Settings** tab (stored in the DB, overriding the env default).
 | Variable | Default | Meaning |
 |---|---|---|
 | `MONITOR_INTERVAL_SECONDS` | `15` | Seconds between collection cycles *(editable in-app)* |
-| `MONITOR_HISTORY_MINUTES` | `120` | How long raw samples are kept |
+| `MONITOR_HISTORY_MINUTES` | `360` | How long raw samples are kept (covers the 6h chart window) |
 | `MONITOR_DOWN_AFTER_SAMPLES` | `3` | Consecutive failures before a "down" alert *(editable in-app)* |
 | `MONITOR_LATENCY_THRESHOLD_MS` | `500` | Latency above this raises an alert *(editable in-app)* |
 | `MONITOR_SLA_TARGET_PCT` | `99.9` | Availability goal used by the Reports view *(editable in-app)* |

@@ -66,6 +66,13 @@ export default function Dashboard() {
     }
   }, []);
 
+  // A delete or rename has to leave local state immediately: waiting for the next
+  // poll lets the history interval fire once at a name the backend no longer knows.
+  const retarget = useCallback((oldName: string, newName?: string) => {
+    setTargets((prev) => prev.filter((t) => t.name !== oldName));
+    setSelected((cur) => (cur === oldName ? newName ?? null : cur));
+  }, []);
+
   useEffect(() => {
     refresh();
     const id = setInterval(refresh, POLL_MS);
@@ -296,7 +303,7 @@ export default function Dashboard() {
         onOpenTopology={() => setShowTopology(true)} />
       <UptimeReport open={showReport} onClose={() => setShowReport(false)} />
       <Notifications open={showNotify} onClose={() => setShowNotify(false)} notify={notify} browser={browser} />
-      <TargetManager open={showManager} onClose={() => setShowManager(false)} targets={targets} onChanged={refresh} notify={notify} />
+      <TargetManager open={showManager} onClose={() => setShowManager(false)} targets={targets} onChanged={refresh} onRetarget={retarget} notify={notify} />
       <Toasts toasts={toasts} onDismiss={dismiss} />
     </div>
   );
