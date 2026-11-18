@@ -820,7 +820,7 @@ button { font-family: inherit; }
 /* ============================================================
    SUBNET DISCOVERY
    ============================================================ */
-.dis-modal { max-width: 920px; }
+.dis-modal { max-width: 920px; container-type: inline-size; container-name: dis; }
 .dis-mh-ico { background: linear-gradient(135deg, var(--cyan), var(--green)); box-shadow: 0 6px 18px rgba(52,211,153,0.35); }
 
 .dis-form { padding: 4px 0 6px; }
@@ -1041,11 +1041,13 @@ button { font-family: inherit; }
 .dis-search { flex: 1; min-width: 200px; }
 .dis-empty { padding: 34px 16px; }
 
-.dis-table { border: 1px solid var(--stroke-2); border-radius: 14px; overflow: hidden; background: var(--glass-2); }
-.dis-row { display: grid; grid-template-columns: 30px minmax(96px,1fr) minmax(88px,1fr) minmax(150px,1.7fr) 72px 82px 94px 114px; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--stroke-2); }
+.dis-table { border: 1px solid var(--stroke-2); border-radius: 14px; overflow: auto; max-height: 380px; background: var(--glass-2); }
+/* IP track must fit a full dotted quad in the mono face; the actions track is a
+   fixed width shared by header and body rows so every column lines up. */
+.dis-row { display: grid; grid-template-columns: 30px minmax(122px,1.05fr) minmax(84px,1fr) minmax(140px,1.6fr) 70px 84px 88px 132px; align-items: center; gap: 8px; padding: 9px 12px; border-bottom: 1px solid var(--stroke-2); }
 .dis-row:last-child { border-bottom: none; }
-.dis-head { background: rgba(255,255,255,0.04); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); position: sticky; top: 0; z-index: 1; }
-.dis-body { max-height: 340px; overflow-y: auto; }
+.dis-head { background: rgb(15, 21, 38); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); position: sticky; top: 0; z-index: 1; }
+.dis-body { overflow: visible; }
 .dis-body .dis-row { transition: background 0.14s; }
 .dis-body .dis-row:hover { background: rgba(255,255,255,0.035); }
 .dis-row.sel { background: rgba(34,211,238,0.08); }
@@ -1058,7 +1060,8 @@ button { font-family: inherit; }
 .dis-lat, .dis-seen { color: var(--muted); font-size: 12px; }
 .dis-none { color: var(--faint); }
 .dis-new { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--cyan); background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.25); padding: 2px 8px; border-radius: 999px; }
-.dis-act { display: flex; align-items: center; gap: 6px; justify-content: flex-end; }
+.dis-act { display: flex; align-items: center; gap: 6px; justify-content: flex-end; overflow: visible; }
+.dis-act .btn, .dis-act .icon-btn { flex-shrink: 0; }
 .dis-del { width: 28px; height: 28px; padding: 0; flex-shrink: 0; }
 .dis-del:hover { color: var(--red); border-color: rgba(244,63,94,0.4); }
 .dis-no-match { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 26px; color: var(--faint); font-size: 13px; }
@@ -1071,6 +1074,20 @@ button { font-family: inherit; }
 .dis-port.more { color: var(--muted); background: var(--glass-2); border-color: var(--stroke-2); }
 .dis-os { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--violet); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dis-os svg { flex-shrink: 0; }
+
+/* Breakpoints follow the modal's own width, not the viewport: the discovery
+   modal is narrower than the window on laptops and full-width on phones. */
+@container dis (max-width: 879px) {
+  .dis-row { grid-template-columns: 30px minmax(122px,1fr) 70px 88px 132px; }
+  .dis-host, .dis-seen, .dis-svc { display: none; }
+}
+@container dis (max-width: 543px) {
+  .dis-row { grid-template-columns: 28px minmax(122px,1fr) 116px; gap: 4px; padding: 8px; }
+  .dis-lat, .dis-state { display: none; }
+  .dis-act { gap: 4px; }
+  .dis-act .btn { padding: 5px 8px; }
+  .dis-del { width: 24px; height: 24px; }
+}
 
 /* --- opt-in deep-scan (nmap) control panel --- */
 .dis-deep { margin: 14px 0 4px; padding: 14px 16px; border-radius: 16px; background: linear-gradient(158deg, rgba(167,139,250,0.07), rgba(34,211,238,0.04)); border: 1px solid rgba(167,139,250,0.22); }
@@ -1279,8 +1296,6 @@ button { font-family: inherit; }
   .topo-side { width: 100%; max-height: 44vh; border-left: none; border-top: 1px solid var(--stroke); }
   .topo-canvas { min-height: 46vh; }
   .ts-layouts { grid-template-columns: repeat(4, 1fr); }
-  .dis-row { grid-template-columns: 30px minmax(100px,1fr) 70px 96px 116px; }
-  .dis-host, .dis-seen, .dis-svc { display: none; }
   .cdp-row, .lldp-row { grid-template-columns: 24px minmax(72px,1fr) minmax(92px,1.2fr) minmax(76px,1fr) minmax(84px,1fr) 104px; }
   .cdp-row > :nth-child(4), .cdp-row > :nth-child(6) { display: none; }
   .lldp-row > :nth-child(4), .lldp-row > :nth-child(6) { display: none; }
@@ -1297,9 +1312,6 @@ button { font-family: inherit; }
   .dis-knobs { gap: 10px; }
   .dis-knobs .field { min-width: 120px; }
   .dis-go { width: 100%; }
-  .dis-row { grid-template-columns: 28px minmax(90px,1fr) 44px; gap: 6px; padding: 8px 10px; }
-  .dis-lat, .dis-state { display: none; }
-  .dis-act .btn { padding: 5px 8px; }
   .dis-deep-opts { grid-template-columns: 1fr; }
   .dis-deep-foot { flex-direction: column; align-items: stretch; }
   .dis-deep-foot .btn { width: 100%; }

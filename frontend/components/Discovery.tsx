@@ -1004,7 +1004,7 @@ export default function Discovery({
                       {!h.monitored && <input type="checkbox" checked={selected.has(h.ip)} onChange={() => toggle(h.ip)} aria-label={`Select ${h.ip}`} />}
                     </span>
                     <span className="dis-cell dis-ip mono">{h.ip}</span>
-                    <span className="dis-cell dis-host">{h.hostname || <span className="dis-none">—</span>}</span>
+                    <span className="dis-cell dis-host" title={h.hostname || undefined}>{h.hostname || <span className="dis-none">—</span>}</span>
                     <span className="dis-cell dis-svc">
                       {h.open_ports && h.open_ports.length > 0 ? (
                         <span className="dis-svc-wrap">
