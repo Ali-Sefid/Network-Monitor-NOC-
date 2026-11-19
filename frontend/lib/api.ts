@@ -19,6 +19,8 @@ export interface SnmpExtra {
   error?: string;
   error_kind?: string;
   hint?: string;
+  /** A custom monitoring OID was enabled but unreadable — the poll still succeeded. */
+  custom_oid_error?: string | null;
 }
 
 export type SnmpProtocol = "v1" | "v2c" | "v3";
@@ -53,6 +55,10 @@ export interface SnmpConfig {
   v3_auth_key?: string;
   v3_priv_protocol?: SnmpPrivProtocol;
   v3_priv_key?: string;
+  /** Off (the default) means polling uses the standard HOST-RESOURCES MIB OIDs. */
+  custom_oids?: boolean;
+  cpu_oid?: string;
+  mem_oid?: string;
 }
 
 export interface Target extends SnmpConfig {
@@ -330,6 +336,8 @@ export interface CDPState {
   device: string;
   status: ScanStatus;
   found: number;
+  total: number;
+  scanned: number;
   started_at: number;
   finished_at: number | null;
   error: string | null;
@@ -355,6 +363,8 @@ export interface LLDPState {
   device: string;
   status: ScanStatus;
   found: number;
+  total: number;
+  scanned: number;
   started_at: number;
   finished_at: number | null;
   error: string | null;
@@ -423,14 +433,14 @@ export const clearScanHistory = () => send<{ scans: ScanDetail[] }>("DELETE", "/
 export const restoreScanHistory = (scans: ScanDetail[]) =>
   send<{ restored: number }>("POST", "/api/discovery/scans/restore", { scans });
 export const startCDP = (device: string, opts: {
-  community?: string; port?: number; mock?: boolean; timeout?: number;
+  community?: string; port?: number; mock?: boolean; timeout?: number; allow_public?: boolean;
 }) => send<CDPState>("POST", "/api/discovery/cdp", { device, ...opts });
 export const cancelCDP = () => send<CDPState | null>("POST", "/api/discovery/cdp/cancel");
 export const clearCDP = () => send<{ neighbors: CDPNeighbor[] }>("DELETE", "/api/discovery/cdp/neighbors");
 export const restoreCDP = (neighbors: CDPNeighbor[]) =>
   send<{ restored: number }>("POST", "/api/discovery/cdp/neighbors/restore", { neighbors });
 export const startLLDP = (device: string, opts: {
-  community?: string; port?: number; mock?: boolean; timeout?: number;
+  community?: string; port?: number; mock?: boolean; timeout?: number; allow_public?: boolean;
 }) => send<LLDPState>("POST", "/api/discovery/lldp", { device, ...opts });
 export const cancelLLDP = () => send<LLDPState | null>("POST", "/api/discovery/lldp/cancel");
 export const clearLLDP = () => send<{ neighbors: LLDPNeighbor[] }>("DELETE", "/api/discovery/lldp/neighbors");

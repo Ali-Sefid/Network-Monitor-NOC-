@@ -11,7 +11,7 @@ import {
   startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
   type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanRecord, type ScanState, type TopoNode,
 } from "@/lib/api";
-import { containsAddress, isPrivateCidr } from "@/lib/cidr";
+import { MAX_NEIGHBOR_DEVICES, addresses, cidrProblem, containsAddress, isPrivateCidr, parseCidr } from "@/lib/cidr";
 import { download } from "@/lib/topology";
 
 const CONCURRENCY = [8, 16, 24, 48, 64];
@@ -67,6 +67,29 @@ function portLabel(p: OpenPort): string {
   return p.service ? `${p.port} · ${p.service}` : `${p.port}/${p.protocol}`;
 }
 
+/** One device, a CIDR or a start-end range — validated the way the backend will. */
+function neighborSpec(raw: string): { hosts: number | null; problem: string | null } {
+  const problem = cidrProblem(raw);
+  if (problem) return { hosts: null, problem };
+  const info = parseCidr(raw);
+  if (!info) return { hosts: null, problem: "Enter a device IP, CIDR or start–end range" };
+  if (info.hosts > MAX_NEIGHBOR_DEVICES) {
+    return { hosts: info.hosts, problem: `Neighbor queries cap at ${MAX_NEIGHBOR_DEVICES} devices — this range has ${info.hosts}` };
+  }
+  return { hosts: info.hosts, problem: null };
+}
+
+/** Neighbor rows arrive sorted by reporting device; group them so a range reads clearly. */
+function groupByDevice<T extends { device: string }>(rows: T[]): { device: string; rows: T[] }[] {
+  const map = new Map<string, T[]>();
+  for (const r of rows) {
+    const list = map.get(r.device);
+    if (list) list.push(r);
+    else map.set(r.device, [r]);
+  }
+  return [...map.entries()].map(([device, list]) => ({ device, rows: list }));
+}
+
 export default function Discovery({
   open, onClose, notify, onChanged, onOpenTopology,
 }: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void; onOpenTopology: () => void }) {
@@ -101,6 +124,7 @@ export default function Discovery({
   const [cdpCommunity, setCdpCommunity] = useState("public");
   const [cdpMock, setCdpMock] = useState(false);
   const [cdpAuthorized, setCdpAuthorized] = useState(false);
+  const [cdpAllowPublic, setCdpAllowPublic] = useState(false);
   const [lldpScan, setLldpScan] = useState<LLDPState | null>(null);
   const [lldpNeighbors, setLldpNeighbors] = useState<LLDPNeighbor[]>([]);
   const [showLldp, setShowLldp] = useState(false);
@@ -108,6 +132,7 @@ export default function Discovery({
   const [lldpCommunity, setLldpCommunity] = useState("public");
   const [lldpMock, setLldpMock] = useState(false);
   const [lldpAuthorized, setLldpAuthorized] = useState(false);
+  const [lldpAllowPublic, setLldpAllowPublic] = useState(false);
   const [cdpSelected, setCdpSelected] = useState<Set<number>>(new Set());
   const [lldpSelected, setLldpSelected] = useState<Set<number>>(new Set());
   const [confirmClearCdp, setConfirmClearCdp] = useState(false);
@@ -215,6 +240,16 @@ export default function Discovery({
   const deepRunning = deepScan?.status === "running";
   const cdpRunning = cdpScan?.status === "running";
   const lldpRunning = lldpScan?.status === "running";
+  const cdpSpec = neighborSpec(cdpDevice);
+  const lldpSpec = neighborSpec(lldpDevice);
+  const cdpPct = cdpScan?.total ? Math.round((cdpScan.scanned / cdpScan.total) * 100) : 0;
+  const lldpPct = lldpScan?.total ? Math.round((lldpScan.scanned / lldpScan.total) * 100) : 0;
+  const cdpGroups = useMemo(() => groupByDevice(cdpNeighbors), [cdpNeighbors]);
+  const lldpGroups = useMemo(() => groupByDevice(lldpNeighbors), [lldpNeighbors]);
+
+  // A public opt-in belongs to one range only — never carry it to the next.
+  useEffect(() => { setCdpAllowPublic(false); }, [cdpDevice]);
+  useEffect(() => { setLldpAllowPublic(false); }, [lldpDevice]);
 
   const start = async () => {
     setBusy(true); setError(null);
@@ -279,13 +314,14 @@ export default function Discovery({
   };
 
   const startCdp = async () => {
+    if (cdpSpec.problem) { setError(cdpSpec.problem); return; }
     setBusy(true); setError(null);
     try {
       const s = await startCDP(cdpDevice.trim(), {
-        community: cdpCommunity.trim() || undefined, mock: cdpMock,
+        community: cdpCommunity.trim() || undefined, mock: cdpMock, allow_public: cdpAllowPublic,
       });
       setCdpScan(s); setShowCdp(true);
-      notify(`Querying CDP on ${s.device} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
+      notify(`Querying CDP on ${s.device} · ${plural(s.total, "device")} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start the CDP query");
     } finally { setBusy(false); }
@@ -297,13 +333,14 @@ export default function Discovery({
   };
 
   const startLldp = async () => {
+    if (lldpSpec.problem) { setError(lldpSpec.problem); return; }
     setBusy(true); setError(null);
     try {
       const s = await startLLDP(lldpDevice.trim(), {
-        community: lldpCommunity.trim() || undefined, mock: lldpMock,
+        community: lldpCommunity.trim() || undefined, mock: lldpMock, allow_public: lldpAllowPublic,
       });
       setLldpScan(s); setShowLldp(true);
-      notify(`Querying LLDP on ${s.device} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
+      notify(`Querying LLDP on ${s.device} · ${plural(s.total, "device")} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start the LLDP query");
     } finally { setBusy(false); }
@@ -669,7 +706,7 @@ export default function Discovery({
               <span className="dis-deep-ico cdp-ico"><Icon name="network" size={18} /></span>
               <div className="dis-deep-title">
                 <h3>CDP neighbors <span className="dis-deep-badge cdp-badge">Cisco</span></h3>
-                <p>Read a device&apos;s CDP cache over SNMP (read-only)</p>
+                <p>Read the CDP cache of a device or range over SNMP (read-only)</p>
               </div>
               <button className={`chip ${showCdp ? "active" : ""}`} onClick={() => setShowCdp((v) => !v)} aria-expanded={showCdp}>
                 <Icon name="sliders" size={13} />{showCdp ? "Hide options" : "Options"}
@@ -684,9 +721,20 @@ export default function Discovery({
             {showCdp && (
               <div className="dis-deep-opts cdp-opts">
                 <div className="field">
-                  <label htmlFor="cdp-device">Device IP</label>
+                  <label htmlFor="cdp-device">Device IP, CIDR or range</label>
                   <input id="cdp-device" className="input" value={cdpDevice} onChange={(e) => setCdpDevice(e.target.value)}
-                    placeholder="10.0.0.1" spellCheck={false} disabled={cdpRunning} />
+                    placeholder="10.0.0.1 · 10.0.0.0/24 · 10.0.0.1-10" spellCheck={false} disabled={cdpRunning}
+                    onKeyDown={(e) => { if (e.key === "Enter" && !cdpRunning && cdpAuthorized) startCdp(); }} />
+                  <p className="hint-text">
+                    <Icon name={cdpSpec.problem ? "alert-triangle" : "info"} size={14} />
+                    {cdpSpec.problem ?? `${addresses(cdpSpec.hosts ?? 0)} · up to ${MAX_NEIGHBOR_DEVICES} devices per query`}
+                  </p>
+                  {!isPrivateCidr(cdpDevice) && (
+                    <label className="dis-deep-auth">
+                      <input type="checkbox" checked={cdpAllowPublic} onChange={(e) => setCdpAllowPublic(e.target.checked)} disabled={cdpRunning} />
+                      Allow public range — I am authorized to query it
+                    </label>
+                  )}
                 </div>
                 <div className="field">
                   <label htmlFor="cdp-community">SNMP community</label>
@@ -710,6 +758,11 @@ export default function Discovery({
                   <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(cdpScan)}</span>
                   <span className="dis-meta found"><Icon name="check-circle" size={13} />{cdpScan.found} neighbors</span>
                 </div>
+                <div className="dis-bar"><span style={{ width: `${cdpPct}%` }} /></div>
+                <div className="dis-progress-foot">
+                  <span>{cdpScan.scanned} / {cdpScan.total} devices queried</span>
+                  <span>{cdpPct}%</span>
+                </div>
                 {cdpScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{cdpScan.error}</div>}
               </div>
             )}
@@ -717,12 +770,12 @@ export default function Discovery({
             <div className="dis-deep-foot">
               <label className="dis-deep-auth">
                 <input type="checkbox" checked={cdpAuthorized} onChange={(e) => setCdpAuthorized(e.target.checked)} disabled={cdpRunning} />
-                I manage this device / am authorized to query it
+                I manage these devices / am authorized to query them
               </label>
               {cdpRunning ? (
                 <button className="btn danger" onClick={cancelCdp}><Icon name="pause" size={16} />Cancel CDP query</button>
               ) : (
-                <button className="btn success" onClick={startCdp} disabled={busy || !cdpDevice.trim() || !cdpAuthorized}>
+                <button className="btn success" onClick={startCdp} disabled={busy || !cdpDevice.trim() || !cdpAuthorized || !!cdpSpec.problem}>
                   <Icon name="network" size={16} />Query CDP
                 </button>
               )}
@@ -755,44 +808,53 @@ export default function Discovery({
 
             {cdpNeighbors.length > 0 && (
               <div className="cdp-table" role="table" aria-label="CDP neighbors">
-                <div className="cdp-row cdp-head" role="row">
-                  <span className="cdp-cell dis-check">
-                    <input type="checkbox" checked={allCdpSelected} onChange={() => toggleAllNeighbors("cdp")} aria-label="Select all CDP neighbors" />
-                  </span>
-                  <span className="cdp-cell">Local port</span>
-                  <span className="cdp-cell">Neighbor</span>
-                  <span className="cdp-cell">Remote port</span>
-                  <span className="cdp-cell">Mgmt IP</span>
-                  <span className="cdp-cell">Platform</span>
-                  <span className="cdp-cell">Capabilities</span>
-                  <span className="cdp-cell nb-act">Map</span>
-                </div>
                 <div className="cdp-body">
-                  {cdpNeighbors.map((n) => (
-                    <div key={n.id} className={`cdp-row ${cdpSelected.has(n.id) ? "sel" : ""}`} role="row">
-                      <span className="cdp-cell dis-check">
-                        <input type="checkbox" checked={cdpSelected.has(n.id)} onChange={() => toggleNeighbor("cdp", n.id)} aria-label={`Select ${n.neighbor_device}`} />
-                      </span>
-                      <span className="cdp-cell mono">{n.local_port}</span>
-                      <span className="cdp-cell cdp-dev">{n.neighbor_device}</span>
-                      <span className="cdp-cell mono">{n.neighbor_port || "—"}</span>
-                      <span className="cdp-cell mono">{n.neighbor_ip || "—"}</span>
-                      <span className="cdp-cell cdp-plat">{n.platform || "—"}</span>
-                      <span className="cdp-cell cdp-caps">
-                        {n.capabilities.map((c) => <span key={c} className="cdp-cap">{c}</span>)}
-                      </span>
-                      <span className="cdp-cell nb-act">
-                        {isMapped(n) ? (
-                          <button className="nb-mapped" onClick={openMap} title="Already on the topology map — open it">
-                            <Icon name="check-circle" size={13} />On map
-                          </button>
-                        ) : (
-                          <button className="btn small ghost nb-add" onClick={() => addToMap("cdp", [n])} disabled={mapBusy !== null}
-                            title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
-                            <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
-                          </button>
-                        )}
-                      </span>
+                  <div className="cdp-row cdp-head" role="row">
+                    <span className="cdp-cell dis-check">
+                      <input type="checkbox" checked={allCdpSelected} onChange={() => toggleAllNeighbors("cdp")} aria-label="Select all CDP neighbors" />
+                    </span>
+                    <span className="cdp-cell">Local port</span>
+                    <span className="cdp-cell">Neighbor</span>
+                    <span className="cdp-cell">Remote port</span>
+                    <span className="cdp-cell">Mgmt IP</span>
+                    <span className="cdp-cell">Platform</span>
+                    <span className="cdp-cell">Capabilities</span>
+                    <span className="cdp-cell nb-act">Map</span>
+                  </div>
+                  {cdpGroups.map((g) => (
+                    <div key={g.device}>
+                      <div className="nb-group">
+                        <Icon name="network" size={12} />
+                        <span className="nb-group-ip">{g.device}</span>
+                        <span className="nb-group-n">{plural(g.rows.length, "neighbor")}</span>
+                      </div>
+                      {g.rows.map((n) => (
+                        <div key={n.id} className={`cdp-row ${cdpSelected.has(n.id) ? "sel" : ""}`} role="row">
+                          <span className="cdp-cell dis-check">
+                            <input type="checkbox" checked={cdpSelected.has(n.id)} onChange={() => toggleNeighbor("cdp", n.id)} aria-label={`Select ${n.neighbor_device}`} />
+                          </span>
+                          <span className="cdp-cell mono">{n.local_port}</span>
+                          <span className="cdp-cell cdp-dev">{n.neighbor_device}</span>
+                          <span className="cdp-cell mono">{n.neighbor_port || "—"}</span>
+                          <span className="cdp-cell mono">{n.neighbor_ip || "—"}</span>
+                          <span className="cdp-cell cdp-plat">{n.platform || "—"}</span>
+                          <span className="cdp-cell cdp-caps">
+                            {n.capabilities.map((c) => <span key={c} className="cdp-cap">{c}</span>)}
+                          </span>
+                          <span className="cdp-cell nb-act">
+                            {isMapped(n) ? (
+                              <button className="nb-mapped" onClick={openMap} title="Already on the topology map — open it">
+                                <Icon name="check-circle" size={13} />On map
+                              </button>
+                            ) : (
+                              <button className="btn small ghost nb-add" onClick={() => addToMap("cdp", [n])} disabled={mapBusy !== null}
+                                title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
+                                <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                      ))}
                     </div>
                   ))}
                 </div>
@@ -805,7 +867,7 @@ export default function Discovery({
               <span className="dis-deep-ico lldp-ico"><Icon name="network" size={18} /></span>
               <div className="dis-deep-title">
                 <h3>LLDP neighbors <span className="dis-deep-badge lldp-badge">802.1AB</span></h3>
-                <p>Read a device&apos;s LLDP remote table over SNMP (read-only)</p>
+                <p>Read the LLDP remote table of a device or range over SNMP (read-only)</p>
               </div>
               <button className={`chip ${showLldp ? "active" : ""}`} onClick={() => setShowLldp((v) => !v)} aria-expanded={showLldp}>
                 <Icon name="sliders" size={13} />{showLldp ? "Hide options" : "Options"}
@@ -820,9 +882,20 @@ export default function Discovery({
             {showLldp && (
               <div className="dis-deep-opts lldp-opts">
                 <div className="field">
-                  <label htmlFor="lldp-device">Device IP</label>
+                  <label htmlFor="lldp-device">Device IP, CIDR or range</label>
                   <input id="lldp-device" className="input" value={lldpDevice} onChange={(e) => setLldpDevice(e.target.value)}
-                    placeholder="10.0.0.1" spellCheck={false} disabled={lldpRunning} />
+                    placeholder="10.0.0.1 · 10.0.0.0/24 · 10.0.0.1-10" spellCheck={false} disabled={lldpRunning}
+                    onKeyDown={(e) => { if (e.key === "Enter" && !lldpRunning && lldpAuthorized) startLldp(); }} />
+                  <p className="hint-text">
+                    <Icon name={lldpSpec.problem ? "alert-triangle" : "info"} size={14} />
+                    {lldpSpec.problem ?? `${addresses(lldpSpec.hosts ?? 0)} · up to ${MAX_NEIGHBOR_DEVICES} devices per query`}
+                  </p>
+                  {!isPrivateCidr(lldpDevice) && (
+                    <label className="dis-deep-auth">
+                      <input type="checkbox" checked={lldpAllowPublic} onChange={(e) => setLldpAllowPublic(e.target.checked)} disabled={lldpRunning} />
+                      Allow public range — I am authorized to query it
+                    </label>
+                  )}
                 </div>
                 <div className="field">
                   <label htmlFor="lldp-community">SNMP community</label>
@@ -846,6 +919,11 @@ export default function Discovery({
                   <span className="dis-meta"><Icon name="clock" size={13} />{fmtElapsed(lldpScan)}</span>
                   <span className="dis-meta found"><Icon name="check-circle" size={13} />{lldpScan.found} neighbors</span>
                 </div>
+                <div className="dis-bar"><span style={{ width: `${lldpPct}%` }} /></div>
+                <div className="dis-progress-foot">
+                  <span>{lldpScan.scanned} / {lldpScan.total} devices queried</span>
+                  <span>{lldpPct}%</span>
+                </div>
                 {lldpScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{lldpScan.error}</div>}
               </div>
             )}
@@ -853,12 +931,12 @@ export default function Discovery({
             <div className="dis-deep-foot">
               <label className="dis-deep-auth">
                 <input type="checkbox" checked={lldpAuthorized} onChange={(e) => setLldpAuthorized(e.target.checked)} disabled={lldpRunning} />
-                I manage this device / am authorized to query it
+                I manage these devices / am authorized to query them
               </label>
               {lldpRunning ? (
                 <button className="btn danger" onClick={cancelLldp}><Icon name="pause" size={16} />Cancel LLDP query</button>
               ) : (
-                <button className="btn success" onClick={startLldp} disabled={busy || !lldpDevice.trim() || !lldpAuthorized}>
+                <button className="btn success" onClick={startLldp} disabled={busy || !lldpDevice.trim() || !lldpAuthorized || !!lldpSpec.problem}>
                   <Icon name="network" size={16} />Query LLDP
                 </button>
               )}
@@ -891,44 +969,53 @@ export default function Discovery({
 
             {lldpNeighbors.length > 0 && (
               <div className="lldp-table" role="table" aria-label="LLDP neighbors">
-                <div className="lldp-row lldp-head" role="row">
-                  <span className="lldp-cell dis-check">
-                    <input type="checkbox" checked={allLldpSelected} onChange={() => toggleAllNeighbors("lldp")} aria-label="Select all LLDP neighbors" />
-                  </span>
-                  <span className="lldp-cell">Local port</span>
-                  <span className="lldp-cell">Neighbor</span>
-                  <span className="lldp-cell">Remote port</span>
-                  <span className="lldp-cell">Mgmt IP</span>
-                  <span className="lldp-cell">Chassis ID</span>
-                  <span className="lldp-cell">Capabilities</span>
-                  <span className="lldp-cell nb-act">Map</span>
-                </div>
                 <div className="lldp-body">
-                  {lldpNeighbors.map((n) => (
-                    <div key={n.id} className={`lldp-row ${lldpSelected.has(n.id) ? "sel" : ""}`} role="row">
-                      <span className="lldp-cell dis-check">
-                        <input type="checkbox" checked={lldpSelected.has(n.id)} onChange={() => toggleNeighbor("lldp", n.id)} aria-label={`Select ${n.neighbor_device}`} />
-                      </span>
-                      <span className="lldp-cell mono">{n.local_port}</span>
-                      <span className="lldp-cell lldp-dev" title={n.sys_desc || undefined}>{n.neighbor_device}</span>
-                      <span className="lldp-cell mono">{n.neighbor_port || "—"}</span>
-                      <span className="lldp-cell mono">{n.neighbor_ip || "—"}</span>
-                      <span className="lldp-cell mono lldp-chassis">{n.chassis_id || "—"}</span>
-                      <span className="lldp-cell lldp-caps">
-                        {n.capabilities.map((c) => <span key={c} className="lldp-cap">{c}</span>)}
-                      </span>
-                      <span className="lldp-cell nb-act">
-                        {isMapped(n) ? (
-                          <button className="nb-mapped" onClick={openMap} title="Already on the topology map — open it">
-                            <Icon name="check-circle" size={13} />On map
-                          </button>
-                        ) : (
-                          <button className="btn small ghost nb-add" onClick={() => addToMap("lldp", [n])} disabled={mapBusy !== null}
-                            title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
-                            <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
-                          </button>
-                        )}
-                      </span>
+                  <div className="lldp-row lldp-head" role="row">
+                    <span className="lldp-cell dis-check">
+                      <input type="checkbox" checked={allLldpSelected} onChange={() => toggleAllNeighbors("lldp")} aria-label="Select all LLDP neighbors" />
+                    </span>
+                    <span className="lldp-cell">Local port</span>
+                    <span className="lldp-cell">Neighbor</span>
+                    <span className="lldp-cell">Remote port</span>
+                    <span className="lldp-cell">Mgmt IP</span>
+                    <span className="lldp-cell">Chassis ID</span>
+                    <span className="lldp-cell">Capabilities</span>
+                    <span className="lldp-cell nb-act">Map</span>
+                  </div>
+                  {lldpGroups.map((g) => (
+                    <div key={g.device}>
+                      <div className="nb-group">
+                        <Icon name="network" size={12} />
+                        <span className="nb-group-ip">{g.device}</span>
+                        <span className="nb-group-n">{plural(g.rows.length, "neighbor")}</span>
+                      </div>
+                      {g.rows.map((n) => (
+                        <div key={n.id} className={`lldp-row ${lldpSelected.has(n.id) ? "sel" : ""}`} role="row">
+                          <span className="lldp-cell dis-check">
+                            <input type="checkbox" checked={lldpSelected.has(n.id)} onChange={() => toggleNeighbor("lldp", n.id)} aria-label={`Select ${n.neighbor_device}`} />
+                          </span>
+                          <span className="lldp-cell mono">{n.local_port}</span>
+                          <span className="lldp-cell lldp-dev" title={n.sys_desc || undefined}>{n.neighbor_device}</span>
+                          <span className="lldp-cell mono">{n.neighbor_port || "—"}</span>
+                          <span className="lldp-cell mono">{n.neighbor_ip || "—"}</span>
+                          <span className="lldp-cell mono lldp-chassis">{n.chassis_id || "—"}</span>
+                          <span className="lldp-cell lldp-caps">
+                            {n.capabilities.map((c) => <span key={c} className="lldp-cap">{c}</span>)}
+                          </span>
+                          <span className="lldp-cell nb-act">
+                            {isMapped(n) ? (
+                              <button className="nb-mapped" onClick={openMap} title="Already on the topology map — open it">
+                                <Icon name="check-circle" size={13} />On map
+                              </button>
+                            ) : (
+                              <button className="btn small ghost nb-add" onClick={() => addToMap("lldp", [n])} disabled={mapBusy !== null}
+                                title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
+                                <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
+                              </button>
+                            )}
+                          </span>
+                        </div>
+                      ))}
                     </div>
                   ))}
                 </div>

@@ -1,5 +1,6 @@
 """Tests for CDP neighbor discovery (pure parse/decode + mocked job — no real SNMP)."""
 import asyncio
+import time
 
 import pytest
 
@@ -97,10 +98,27 @@ def test_mock_neighbors_deterministic_and_shaped():
 
 # --- validation / concurrency ---
 
-def test_start_rejects_non_device_input(temp_db):
-    for bad in ("", "not-an-ip", "192.168.1.0/24"):  # a CIDR is not a single device
+def test_start_rejects_bad_device(temp_db):
+    for bad in ("", "not-an-ip", "10.0.0.9-10.0.0.1"):
         with pytest.raises(ValueError):
             asyncio.run(cdp.start_cdp_scan(bad, mock=True))
+
+
+def test_start_caps_the_device_count(temp_db):
+    with pytest.raises(ValueError, match="cap at"):
+        asyncio.run(cdp.start_cdp_scan("10.0.0.0/24", mock=True))  # 254 devices
+
+
+def test_public_space_needs_an_explicit_opt_in(temp_db):
+    with pytest.raises(ValueError, match="not a private range"):
+        asyncio.run(cdp.start_cdp_scan("8.8.8.8", mock=True))
+
+    async def go():
+        snap = await cdp.start_cdp_scan("8.8.8.8", mock=True, allow_public=True)
+        await cdp._task
+        return snap
+
+    assert asyncio.run(go())["device"] == "8.8.8.8/32"
 
 
 def test_concurrent_query_rejected(temp_db):
@@ -142,6 +160,107 @@ def test_replace_semantics_and_multi_device(temp_db):
     assert len(db.list_cdp_neighbors("10.0.0.1")) == len(cdp.mock_neighbors("10.0.0.1"))
     assert len(db.list_cdp_neighbors()) == 2 * len(cdp.mock_neighbors("10.0.0.1"))
     db.clear_cdp_neighbors()
+    assert db.list_cdp_neighbors() == []
+
+
+# --- CIDR / range queries ---
+
+def test_range_and_cidr_query_every_device(temp_db):
+    async def go(spec):
+        await cdp.start_cdp_scan(spec, mock=True)
+        await cdp._task
+        return cdp.status()
+
+    snap = asyncio.run(go("10.0.0.1-10.0.0.3"))
+    assert snap["device"] == "10.0.0.1-10.0.0.3"
+    assert snap["total"] == 3 and snap["scanned"] == 3 and snap["status"] == "done"
+    per_device = len(cdp.mock_neighbors("10.0.0.1"))
+    assert snap["found"] == 3 * per_device
+    assert {r["device"] for r in db.list_cdp_neighbors()} == {"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+
+    db.clear_cdp_neighbors()
+    snap = asyncio.run(go("10.0.0.0/30"))  # network + broadcast are not hosts
+    assert snap["total"] == 2 and snap["device"] == "10.0.0.0/30"
+    assert {r["device"] for r in db.list_cdp_neighbors()} == {"10.0.0.1", "10.0.0.2"}
+
+
+def test_one_dead_device_does_not_sink_the_range(temp_db, monkeypatch):
+    real = cdp.mock_neighbors
+
+    def flaky(device):
+        if device == "10.0.0.2":
+            raise OSError("agent unreachable")
+        return real(device)
+
+    monkeypatch.setattr(cdp, "mock_neighbors", flaky)
+
+    async def go():
+        await cdp.start_cdp_scan("10.0.0.1-10.0.0.3", mock=True)
+        await cdp._task
+
+    asyncio.run(go())
+    snap = cdp.status()
+    assert snap["status"] == "done" and snap["scanned"] == 2
+    assert "10.0.0.2" in snap["error"] and "OSError" in snap["error"]
+    assert {r["device"] for r in db.list_cdp_neighbors()} == {"10.0.0.1", "10.0.0.3"}
+
+
+# --- cancel must land while the query is still running ---
+
+def test_cancel_stops_a_range_query_and_keeps_what_finished(temp_db, monkeypatch):
+    monkeypatch.setattr(cdp, "MOCK_DELAY", 0.02)
+
+    async def go():
+        snap = await cdp.start_cdp_scan("10.0.0.1-10.0.0.40", mock=True)
+        assert snap["total"] == 40
+        await asyncio.sleep(0.05)
+        cancelled = await cdp.cancel()
+        assert cancelled["status"] == "cancelled"  # final state now, not on the next poll
+        try:
+            await cdp._task
+        except asyncio.CancelledError:
+            pass
+        return cdp.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "cancelled"
+    assert 0 < snap["scanned"] < 40
+    assert snap["finished_at"] is not None
+    assert len(db.list_cdp_neighbors()) == snap["found"]
+
+
+def test_cancel_interrupts_an_in_flight_snmp_walk(temp_db, monkeypatch):
+    """The regression: Cancel used to be noticed only after the whole walk returned."""
+    class SlowClient:
+        def __init__(self, device, community, port, timeout, should_cancel):
+            self.device = device
+            self.should_cancel = should_cancel
+
+        async def neighbors_async(self):
+            for _ in range(200):  # ~4s of walking, far longer than the test waits
+                if self.should_cancel():
+                    return []
+                await asyncio.sleep(0.02)
+            return cdp.mock_neighbors(self.device)
+
+    monkeypatch.setattr(cdp, "PysnmpCDPClient", SlowClient)
+
+    async def go():
+        started = time.monotonic()
+        await cdp.start_cdp_scan("10.0.0.1-10.0.0.4")  # real SNMP mode, faked agent
+        await asyncio.sleep(0.05)
+        cancelled = await cdp.cancel()
+        assert cancelled["status"] == "cancelled"  # final state now, not on the next poll
+        try:
+            await cdp._task
+        except asyncio.CancelledError:
+            pass
+        return cdp.status(), time.monotonic() - started
+
+    snap, elapsed = asyncio.run(go())
+    assert snap["status"] == "cancelled"
+    assert snap["scanned"] == 0 and snap["found"] == 0
+    assert elapsed < 1.5  # prompt, not after the walk finished
     assert db.list_cdp_neighbors() == []
 
 

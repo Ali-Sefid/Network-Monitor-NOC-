@@ -20,20 +20,29 @@ ifIndex against ifDescr gives the human-readable local port (GigabitEthernet0/1)
 
 Safety by design:
   * Read-only SNMP (community string, GET/walk only). Never writes to the device.
-  * Opt-in and authorization-gated in the UI; you point it at a device you manage.
+  * Opt-in and authorization-gated in the UI; you point it at devices you manage.
+    A single IP, a CIDR or a start-end range is accepted, capped at MAX_DEVICES
+    and refused for public space unless the operator explicitly opts in.
   * Mock-first: a simulated neighbor table lets the UI be demonstrated with no
     hardware, exactly like the SNMP and nmap features.
 """
 import asyncio
-import ipaddress
 import logging
 import socket
 import time
 
 from . import database as db
 from .config import settings
+from .discovery import parse_network, spec_is_private, spec_label
 
 log = logging.getLogger("cdp")
+
+# A neighbor query walks ~8 SNMP columns per device, so the device budget is much
+# smaller than a ping sweep's: 64 devices is already several minutes of walking.
+MAX_DEVICES = 64
+CONCURRENCY = 4
+# Mock mode answers instantly; pace it so progress and Cancel behave like a real run.
+MOCK_DELAY = 0.4
 
 # --- CISCO-CDP-MIB cdpCacheTable columns (index = ifIndex.deviceIndex) ---
 OID_CDP_CACHE = "1.3.6.1.4.1.9.9.23.1.2.1.1"
@@ -193,21 +202,25 @@ class PysnmpCDPClient:
     """Read a real device's cdpCacheTable over SNMPv2c (read-only walk)."""
 
     def __init__(self, device: str, community: str | None = None,
-                 port: int | None = None, timeout: int = DEFAULT_TIMEOUT):
+                 port: int | None = None, timeout: int = DEFAULT_TIMEOUT,
+                 should_cancel=None):
         self.device = device
         self.community = community or settings.snmp_community
         self.port = int(port or settings.snmp_port)
         self.timeout = timeout
+        self._should_cancel = should_cancel or (lambda: False)
 
     def neighbors(self) -> list[dict]:
-        return asyncio.run(self._async())
+        return asyncio.run(self.neighbors_async())
 
-    async def _async(self) -> list[dict]:
+    async def neighbors_async(self) -> list[dict]:
         from pysnmp.hlapi.v3arch.asyncio import (
             CommunityData, ContextData, ObjectIdentity, ObjectType, SnmpEngine,
             UdpTransportTarget, walk_cmd,
         )
 
+        if self._should_cancel():
+            return []
         engine = SnmpEngine()
         transport = await UdpTransportTarget.create(
             (self.device, self.port), timeout=self.timeout, retries=1)
@@ -219,66 +232,110 @@ class PysnmpCDPClient:
             async for ei, es, _, var_binds in walk_cmd(
                 engine, auth, transport, context, ObjectType(ObjectIdentity(oid)),
             ):
-                if ei or es:
+                # Checked per response so Cancel lands mid-walk, not after it.
+                if self._should_cancel() or ei or es:
                     break
                 for var in var_binds:
                     res[str(var[0])] = var[1]
             return res
 
         walks = {}
-        for c in (OID_CDP_DEVICE_ID, OID_CDP_DEVICE_PORT, OID_CDP_ADDR,
-                  OID_CDP_ADDR_TYPE, OID_CDP_PLATFORM, OID_CDP_VERSION,
-                  OID_CDP_CAPABILITIES):
-            walks[c] = await walk(c)
-        if_descr = await walk(OID_IF_DESCR)
-        engine.close_dispatcher()
+        try:
+            for c in (OID_CDP_DEVICE_ID, OID_CDP_DEVICE_PORT, OID_CDP_ADDR,
+                      OID_CDP_ADDR_TYPE, OID_CDP_PLATFORM, OID_CDP_VERSION,
+                      OID_CDP_CAPABILITIES):
+                if self._should_cancel():
+                    break
+                walks[c] = await walk(c)
+            if_descr = {} if self._should_cancel() else await walk(OID_IF_DESCR)
+        finally:
+            engine.close_dispatcher()
         return parse_cdp_walk(walks, if_descr)
 
 
 def _snapshot() -> dict | None:
     if _state is None:
         return None
-    keys = ("id", "device", "status", "found", "started_at", "finished_at", "error", "mode", "port")
+    keys = ("id", "device", "status", "found", "total", "scanned",
+            "started_at", "finished_at", "error", "mode", "port")
     return {k: _state[k] for k in keys}
 
 
 async def start_cdp_scan(device: str, *, community: str | None = None,
                          port: int | None = None, mock: bool = False,
-                         timeout: int = DEFAULT_TIMEOUT) -> dict:
-    """Query one device's CDP cache. Must be called from the running event loop."""
+                         timeout: int = DEFAULT_TIMEOUT,
+                         allow_public: bool = False) -> dict:
+    """Query the CDP cache of one device, a CIDR or a start-end range.
+
+    Must be called from the running event loop.
+    """
     global _state, _task, _cancel
     if _state and _state["status"] == "running":
         raise RuntimeError("A CDP query is already running — cancel it first.")
-    device = (device or "").strip()
-    try:
-        ipaddress.ip_address(device)
-    except ValueError as exc:
-        raise ValueError(f"Invalid device IP '{device}'. CDP queries target one device, not a range.") from exc
+    spec = (device or "").strip()
+    hosts = parse_network(spec)
+    label = spec_label(spec)
+    if len(hosts) > MAX_DEVICES:
+        raise ValueError(
+            f"{label} covers {len(hosts)} devices. CDP queries cap at {MAX_DEVICES} devices "
+            "per run — narrow the range or query it in batches.")
+    if not allow_public and not spec_is_private(spec):
+        raise ValueError(
+            f"{label} is not a private range. Only query devices you manage — tick "
+            "'allow public range' if you are authorized to query it.")
     timeout = max(5, min(int(timeout), 120))
     _cancel = asyncio.Event()
     _state = {
-        "id": int(time.time() * 1000), "device": device, "status": "running",
-        "found": 0, "started_at": time.time(), "finished_at": None, "error": None,
+        "id": int(time.time() * 1000), "device": label, "status": "running",
+        "found": 0, "total": len(hosts), "scanned": 0,
+        "started_at": time.time(), "finished_at": None, "error": None,
         "mode": "mock" if mock else "snmp", "port": int(port or settings.snmp_port),
     }
-    _task = asyncio.create_task(_run(device, community, port, mock, timeout))
+    _task = asyncio.create_task(_run(hosts, community, port, mock, timeout))
     return _snapshot()
 
 
-async def _run(device: str, community: str | None, port: int | None,
+async def _run(hosts: list[str], community: str | None, port: int | None,
                mock: bool, timeout: int) -> None:
     global _state
+    sem = asyncio.Semaphore(CONCURRENCY)
+    failures: list[str] = []
+
+    async def one(ip: str) -> None:
+        async with sem:
+            if _cancel.is_set():
+                return
+            try:
+                if mock:
+                    await asyncio.sleep(MOCK_DELAY)
+                    rows = mock_neighbors(ip)
+                else:
+                    client = PysnmpCDPClient(ip, community, port, timeout, _cancel.is_set)
+                    rows = await client.neighbors_async()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failures.append(f"{ip} — {type(exc).__name__}: {exc}")
+                return
+            if _cancel.is_set():
+                return
+            # Each device lands as it finishes, so a cancel keeps what was read.
+            # Written inline (a few rows, WAL) so the counters cannot drift from
+            # the stored rows when a cancel arrives mid-write.
+            db.replace_cdp_neighbors(ip, rows)
+            _state["found"] += len(rows)
+            _state["scanned"] += 1
+
     try:
-        if mock:
-            results = await asyncio.to_thread(mock_neighbors, device)
-        else:
-            client = PysnmpCDPClient(device, community, port, timeout)
-            results = await asyncio.to_thread(client.neighbors)
+        await asyncio.gather(*(one(ip) for ip in hosts))
         if _cancel.is_set():
             _state["status"] = "cancelled"
+        elif failures:
+            _state["error"] = "; ".join(failures[:3])
+            if len(failures) > 3:
+                _state["error"] += f" (+{len(failures) - 3} more)"
+            _state["status"] = "error" if _state["scanned"] == 0 else "done"
         else:
-            db.replace_cdp_neighbors(device, results)
-            _state["found"] = len(results)
             _state["status"] = "done"
     except asyncio.CancelledError:
         _state["status"] = "cancelled"
@@ -290,9 +347,19 @@ async def _run(device: str, community: str | None, port: int | None,
         _state["finished_at"] = time.time()
 
 
-def cancel() -> dict | None:
+async def cancel() -> dict | None:
     if _state and _state["status"] == "running" and _cancel is not None:
         _cancel.set()
+        # A single SNMP request can block for the whole timeout, so abort the task
+        # as well — waiting for the walk to notice the flag made Cancel look dead.
+        if _task is not None:
+            _task.cancel()
+            # _run turns the cancellation into a final state; awaiting it here means
+            # the caller sees "cancelled" now instead of on the next status poll.
+            try:
+                await _task
+            except asyncio.CancelledError:
+                pass
     return _snapshot()
 
 

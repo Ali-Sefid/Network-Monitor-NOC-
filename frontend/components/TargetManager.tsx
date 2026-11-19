@@ -28,9 +28,25 @@ const PRIV_LABEL: Record<SnmpPrivProtocol, string> = {
   none: "none (noPriv)", des: "DES", aes128: "AES-128", aes192: "AES-192", aes256: "AES-256",
 };
 
+/** Mirrors normalize_oid in app/snmp.py so a bad OID is caught before the round trip. */
+function oidProblem(raw: string): string | null {
+  const text = raw.trim().replace(/^\.+/, "");
+  if (!text) return null;
+  const body = /^iso$/i.test(text) ? "1" : /^iso\./i.test(text) ? `1.${text.slice(4)}` : text;
+  if (!/^\d+(\.\d+)*$/.test(body)) return "Use the dotted numeric form, e.g. 1.3.6.1.2.1.25.3.3.1.2";
+  if (body.split(".").some((p) => Number(p) > 4294967295)) return "An OID sub-identifier cannot exceed 4294967295.";
+  return null;
+}
+
 /** Mirrors the backend rules so a bad credential is caught before the round trip. */
 function snmpProblem(f: TargetInput, stored?: Target): string | null {
-  if (f.type !== "snmp" || (f.protocol ?? "v2c") !== "v3") return null;
+  if (f.type !== "snmp") return null;
+  // The OIDs are stored (and normalized) even while the toggle is off.
+  for (const [label, value] of [["CPU", f.cpu_oid], ["Memory", f.mem_oid]] as const) {
+    const problem = oidProblem(value ?? "");
+    if (problem) return `${label} monitoring OID — ${problem}`;
+  }
+  if ((f.protocol ?? "v2c") !== "v3") return null;
   if (!f.v3_user?.trim()) return "SNMPv3 needs a security username.";
   const auth = f.v3_auth_protocol ?? "none";
   const priv = f.v3_priv_protocol ?? "none";
@@ -80,6 +96,9 @@ export default function TargetManager({
   const privProtocol = form.v3_priv_protocol ?? "none";
   const problem = snmpProblem(form, stored);
   const privActive = privProtocol !== "none" && authProtocol !== "none";
+  const customOn = Boolean(form.custom_oids);
+  // A stored OID stays editable while the toggle is off, so it can be fixed or cleared.
+  const oidFields = customOn || Boolean(form.cpu_oid?.trim() || form.mem_oid?.trim());
 
   const startEdit = (t: Target) => {
     setEditing(t.name);
@@ -90,6 +109,7 @@ export default function TargetManager({
       v3_user: t.v3_user, v3_auth_protocol: t.v3_auth_protocol ?? "none",
       v3_auth_key: t.v3_auth_key, v3_priv_protocol: t.v3_priv_protocol ?? "none",
       v3_priv_key: t.v3_priv_key,
+      custom_oids: t.custom_oids ?? false, cpu_oid: t.cpu_oid ?? "", mem_oid: t.mem_oid ?? "",
     });
     setError(null);
   };
@@ -246,7 +266,7 @@ export default function TargetManager({
                   </div>
 
                   {form.transport === "mock" && (
-                    <p className="hint-text"><Icon name="info" size={14} />The mock transport simulates a switch, so the version and credentials below are stored but never used.</p>
+                    <p className="hint-text"><Icon name="info" size={14} />The mock transport simulates a switch, so the version, credentials and monitoring OIDs below are stored but never used.</p>
                   )}
 
                   {protocol !== "v3" ? (
@@ -307,6 +327,39 @@ export default function TargetManager({
                       </p>
                     </div>
                   )}
+                  <div className="snmp-oids">
+                    <div className="oid-head">
+                      <span className="f-ico"><Icon name="cpu" size={16} /></span>
+                      <div className="oid-title">
+                        <strong>Custom monitoring OIDs</strong>
+                        <span>{customOn ? "CPU and memory come from the OIDs below" : "CPU and memory come from the standard MIB"}</span>
+                      </div>
+                      <button type="button" role="switch" aria-checked={customOn} aria-label="Custom monitoring OIDs"
+                        className={`switch ${customOn ? "on" : ""}`} onClick={() => set({ custom_oids: !customOn })}>
+                        <span className="knob" />
+                      </button>
+                    </div>
+                    <p className="hint-text">
+                      <Icon name="info" size={14} />
+                      {customOn
+                        ? "Each OID must report a percentage (0–100). An exact instance is read with GET; if the agent has nothing there, the subtree is walked and averaged. Leave a field blank to keep the standard OID for that metric."
+                        : "Off — polling reads hrProcessorLoad and hrStorageTable from HOST-RESOURCES-MIB. OIDs you find in the explorer are only used once this is on."}
+                    </p>
+                    {oidFields && (
+                      <div className="form-grid">
+                        <div className="field">
+                          <label htmlFor="tm-cpu-oid">CPU OID</label>
+                          <input id="tm-cpu-oid" className="input mono" value={form.cpu_oid ?? ""} spellCheck={false} autoComplete="off"
+                            onChange={(e) => set({ cpu_oid: e.target.value })} placeholder="blank = hrProcessorLoad" />
+                        </div>
+                        <div className="field">
+                          <label htmlFor="tm-mem-oid">Memory OID</label>
+                          <input id="tm-mem-oid" className="input mono" value={form.mem_oid ?? ""} spellCheck={false} autoComplete="off"
+                            onChange={(e) => set({ mem_oid: e.target.value })} placeholder="blank = hrStorageTable" />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   {problem && <p className="form-problem"><Icon name="alert-triangle" size={14} />{problem}</p>}
                 </div>
               )}

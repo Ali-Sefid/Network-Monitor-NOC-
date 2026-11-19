@@ -3,6 +3,10 @@
 
 export const MAX_HOSTS = 1024;
 
+// CDP/LLDP walk ~8-10 SNMP columns per device, so their device budget is far
+// smaller than a ping sweep's. Keep in sync with MAX_DEVICES in app/cdp.py + lldp.py.
+export const MAX_NEIGHBOR_DEVICES = 64;
+
 export interface CidrInfo {
   network: string;
   hosts: number;

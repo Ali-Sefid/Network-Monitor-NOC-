@@ -22,6 +22,10 @@ OIDs (Object Identifiers). The common ones used here come from two standard MIBs
 Interface octets are *counters*: to get bandwidth you sample twice and compute
 (delta bytes / delta seconds).
 
+CPU and memory come from those standard HOST-RESOURCES OIDs unless the operator
+explicitly turns on custom monitoring OIDs for the target — the ones they found
+with the read-only OID explorer. Off (the default) always means the standard MIB.
+
 Three protocol versions, one client:
   v1   community string, 32-bit counters only, no Counter64
   v2c  community string, 64-bit counters, richer error codes (the usual choice)
@@ -276,6 +280,15 @@ def _memory_percent(storage: dict[str, object]) -> float | None:
     return round(used / size * 100, 1) if size > 0 else None
 
 
+def _percent(value: object) -> float | None:
+    """A custom monitoring OID has to report a percentage; anything else is unusable."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return None
+    return round(n, 1) if 0 <= n <= 100 else None
+
+
 class SNMPClient:
     """Interface: poll() returns a normalized metrics dict (see MockSNMPClient)."""
     def poll(self) -> dict:
@@ -337,6 +350,10 @@ class PysnmpClient(SNMPClient):
         self.name = target["name"]
         self.protocol = target.get("protocol") or "v2c"
         self.port = int(target.get("port", settings.snmp_port))
+        # Explorer OIDs only drive monitoring when the operator turned them on.
+        self.custom_oids = bool(target.get("custom_oids"))
+        self.cpu_oid = str(target.get("cpu_oid") or "").strip()
+        self.mem_oid = str(target.get("mem_oid") or "").strip()
 
     def poll(self) -> dict:
         return asyncio.run(self._poll_async())
@@ -386,8 +403,7 @@ class PysnmpClient(SNMPClient):
             status = await walk(OID_IF_OPER_STATUS)
             in_oct = await walk(OID_IF_IN_OCTETS)
             out_oct = await walk(OID_IF_OUT_OCTETS)
-            cpu = await walk(OID_HR_CPU_LOAD)
-            storage = await walk(OID_HR_STORAGE)
+            cpu_percent, mem_percent, oid_error = await self._health(get, walk)
         finally:
             engine.close_dispatcher()
 
@@ -401,20 +417,65 @@ class PysnmpClient(SNMPClient):
                 "in_octets": _int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}"), 0),
                 "out_octets": _int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}"), 0),
             })
-        cpu_values = []
-        for v in cpu.values():
-            try:
-                cpu_values.append(int(v))
-            except (TypeError, ValueError):
-                continue  # one unreadable core must not drop the whole poll
         return {
             "sys_name": sys_name,
             "sys_descr": sys_descr,
             "uptime_seconds": uptime_ticks / 100.0,
-            "cpu_percent": round(sum(cpu_values) / len(cpu_values), 1) if cpu_values else None,
-            "mem_percent": _memory_percent(storage),
+            "cpu_percent": cpu_percent,
+            "mem_percent": mem_percent,
+            "custom_oid_error": oid_error,
             "interfaces": interfaces,
         }
+
+    async def _read_percent(self, label: str, oid: str, get, walk) -> tuple[float | None, str | None]:
+        """Read one operator-chosen OID as a percentage.
+
+        The exact instance is tried first: an explorer row is usually a specific
+        index (hrProcessorLoad.2), and walking that yields nothing because the next
+        OID already leaves the subtree. Only when the agent has no value there is
+        the OID treated as a subtree and averaged, which per-core CPU loads need.
+        A bad OID must not fail the poll — the system OIDs already proved it alive.
+        """
+        try:
+            base = normalize_oid(oid)
+            try:
+                value = _percent(await get(base))
+            except SNMPError as exc:
+                if exc.kind != "no-such-oid":
+                    raise
+                nums = [p for p in (_percent(v) for v in (await walk(base)).values()) if p is not None]
+                value = round(sum(nums) / len(nums), 1) if nums else None
+        except SNMPError as exc:
+            return None, f"{label} OID {oid}: {exc.message}"
+        except ValueError as exc:
+            return None, f"{label} OID {oid}: {exc}"
+        if value is None:
+            return None, f"{label} OID {oid} did not return a percentage (0–100)."
+        return value, None
+
+    async def _health(self, get, walk) -> tuple[float | None, float | None, str | None]:
+        """CPU/memory from the standard HOST-RESOURCES MIB by default, or from the
+        operator's own OIDs when custom monitoring is explicitly enabled."""
+        errors: list[str] = []
+        if self.custom_oids and self.cpu_oid:
+            cpu, err = await self._read_percent("CPU", self.cpu_oid, get, walk)
+            if err:
+                errors.append(err)
+        else:
+            values = []
+            for v in (await walk(OID_HR_CPU_LOAD)).values():
+                try:
+                    values.append(int(v))
+                except (TypeError, ValueError):
+                    continue  # one unreadable core must not drop the whole poll
+            cpu = round(sum(values) / len(values), 1) if values else None
+        if self.custom_oids and self.mem_oid:
+            mem, err = await self._read_percent("Memory", self.mem_oid, get, walk)
+            if err:
+                errors.append(err)
+        else:
+            mem = _memory_percent(await walk(OID_HR_STORAGE))
+        return cpu, mem, "; ".join(errors) or None
 
     async def query(self, oid: str, mode: str = "get", max_rows: int = QUERY_DEFAULT_ROWS) -> dict:
         """Read-only GET or bounded subtree walk, returning typed rows."""
@@ -503,6 +564,8 @@ def poll_snmp(target: dict) -> dict:
         "uptime_seconds": data.get("uptime_seconds"),
         "interfaces": data.get("interfaces", []),
     }
+    if data.get("custom_oid_error"):
+        extra["custom_oid_error"] = data["custom_oid_error"]
     return {"up": True, "cpu": data.get("cpu_percent"), "mem": data.get("mem_percent"), "extra": extra}
 
 

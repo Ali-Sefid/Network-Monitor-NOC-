@@ -427,7 +427,7 @@ def get_deep_scan():
     return {"deep_scan": nmap_scan.status(), "nmap_available": nmap_scan.nmap_available()}
 
 
-# --- CDP neighbor discovery (read-only SNMP CISCO-CDP-MIB query of one device) ---
+# --- CDP neighbor discovery (read-only SNMP CISCO-CDP-MIB query of a device or range) ---
 
 class CDPPayload(BaseModel):
     device: str
@@ -435,6 +435,7 @@ class CDPPayload(BaseModel):
     port: int | None = None
     mock: bool = False
     timeout: int | None = None
+    allow_public: bool = False
 
 
 @router.post("/discovery/cdp")
@@ -446,6 +447,7 @@ async def start_cdp(payload: CDPPayload):
             port=payload.port,
             mock=payload.mock,
             timeout=payload.timeout or cdp.DEFAULT_TIMEOUT,
+            allow_public=payload.allow_public,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -454,8 +456,9 @@ async def start_cdp(payload: CDPPayload):
 
 
 @router.post("/discovery/cdp/cancel")
-def cancel_cdp():
-    return cdp.cancel()
+async def cancel_cdp():
+    # async so the cancel runs on the event loop that owns the query task.
+    return await cdp.cancel()
 
 
 @router.get("/discovery/cdp")
@@ -477,7 +480,7 @@ def restore_cdp(payload: dict):
     return {"restored": db.restore_cdp_neighbors([n for n in rows if isinstance(n, dict)])}
 
 
-# --- LLDP neighbor discovery (read-only SNMP LLDP-MIB query of one device) ---
+# --- LLDP neighbor discovery (read-only SNMP LLDP-MIB query of a device or range) ---
 
 class LLDPPayload(BaseModel):
     device: str
@@ -485,6 +488,7 @@ class LLDPPayload(BaseModel):
     port: int | None = None
     mock: bool = False
     timeout: int | None = None
+    allow_public: bool = False
 
 
 @router.post("/discovery/lldp")
@@ -496,6 +500,7 @@ async def start_lldp(payload: LLDPPayload):
             port=payload.port,
             mock=payload.mock,
             timeout=payload.timeout or lldp.DEFAULT_TIMEOUT,
+            allow_public=payload.allow_public,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -504,8 +509,9 @@ async def start_lldp(payload: LLDPPayload):
 
 
 @router.post("/discovery/lldp/cancel")
-def cancel_lldp():
-    return lldp.cancel()
+async def cancel_lldp():
+    # async so the cancel runs on the event loop that owns the query task.
+    return await lldp.cancel()
 
 
 @router.get("/discovery/lldp")

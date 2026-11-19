@@ -10,6 +10,7 @@ import pytest
 from pysnmp.proto.rfc1902 import (
     Counter32, Counter64, Gauge32, Integer32, IpAddress, ObjectIdentifier, OctetString, TimeTicks,
 )
+from pysnmp.proto.rfc1905 import NoSuchInstance
 from pysnmp.smi.rfc1902 import ObjectIdentity, ObjectType
 
 from app import database as db, snmp
@@ -434,7 +435,8 @@ def fake_poll_session(monkeypatch, gets, walks):
 
     async def get_cmd(*a, **kw):
         oid = str(a[4].resolve_with_mib(_mib_view())[0])
-        return (None, 0, 0, vb(oid, gets[oid]))
+        # A real agent answers NoSuchInstance for a GET on a subtree or a dead index.
+        return (None, 0, 0, vb(oid, gets.get(oid, NoSuchInstance())))
 
     async def walk_cmd(*a, **kw):
         for page in walks.get(str(a[4].resolve_with_mib(_mib_view())[0]), []):
@@ -560,3 +562,110 @@ def test_walk_error_before_any_row_is_a_typed_failure(monkeypatch):
 def test_a_trailing_dot_oid_gets_a_clear_message():
     with pytest.raises(ValueError, match="empty sub-identifier"):
         snmp.normalize_oid("1.3.6.")
+
+
+# --- explorer OIDs drive monitoring only when the user turns them on ----------
+
+CUSTOM_CPU = "1.3.6.1.4.1.14988.1.1.3.10"     # a vendor CPU subtree (per-core rows)
+CUSTOM_MEM = "1.3.6.1.4.1.14988.1.1.3.11.0"   # a vendor memory instance
+
+
+def test_custom_oid_fields_default_off_and_are_normalized():
+    t = snmp_target()
+    assert t["custom_oids"] is False and t["cpu_oid"] == "" and t["mem_oid"] == ""
+    t = snmp_target(custom_oids=True, cpu_oid="iso.3.6.1.4.1.14988.1.1.3.10", mem_oid=".1.2.3.0")
+    assert t["custom_oids"] is True
+    assert t["cpu_oid"] == CUSTOM_CPU and t["mem_oid"] == "1.2.3.0"
+
+
+def test_a_bad_custom_oid_is_rejected_at_save():
+    with pytest.raises(ValueError, match="CPU monitoring OID"):
+        snmp_target(cpu_oid="hrProcessorLoad")
+    with pytest.raises(ValueError, match="memory monitoring OID"):
+        snmp_target(mem_oid="1.3.6.")
+
+
+def test_stored_custom_oids_are_ignored_while_the_toggle_is_off(monkeypatch):
+    walks = poll_walks()
+    walks[CUSTOM_CPU] = [(None, 0, 0, vb(f"{CUSTOM_CPU}.1", Integer32(91)))]
+    fake_poll_session(monkeypatch, {**POLL_GETS, CUSTOM_MEM: Integer32(63)}, walks)
+    out = snmp.PysnmpClient(snmp_target(cpu_oid=CUSTOM_CPU, mem_oid=CUSTOM_MEM)).poll()
+    assert out["cpu_percent"] == 7.0      # standard hrProcessorLoad, not the vendor OID
+    assert out["mem_percent"] is None     # standard hrStorageTable, which is empty here
+    assert out["custom_oid_error"] is None
+
+
+def test_enabled_custom_oids_replace_the_defaults(monkeypatch):
+    walks = poll_walks()
+    walks[CUSTOM_CPU] = [
+        (None, 0, 0, vb(f"{CUSTOM_CPU}.1", Integer32(40))),
+        (None, 0, 0, vb(f"{CUSTOM_CPU}.2", Integer32(60))),
+    ]
+    fake_poll_session(monkeypatch, {**POLL_GETS, CUSTOM_MEM: Gauge32(63)}, walks)
+    out = snmp.PysnmpClient(snmp_target(custom_oids=True, cpu_oid=CUSTOM_CPU, mem_oid=CUSTOM_MEM)).poll()
+    assert out["cpu_percent"] == 50.0   # subtree averaged
+    assert out["mem_percent"] == 63.0   # instance GET
+    assert out["custom_oid_error"] is None
+
+
+def test_an_adopted_explorer_row_is_read_as_an_instance(monkeypatch):
+    """The regression: walking hrProcessorLoad.2 returns nothing (the next OID already
+    leaves the subtree), so an adopted row reported 'no percentage' while GET showed one."""
+    row = f"{snmp.OID_HR_CPU_LOAD}.2"
+    walks = poll_walks()
+    walks[snmp.OID_HR_CPU_LOAD] = [
+        (None, 0, 0, vb(f"{snmp.OID_HR_CPU_LOAD}.1", Integer32(90))),
+        (None, 0, 0, vb(row, Integer32(12))),
+    ]
+    fake_poll_session(monkeypatch, {**POLL_GETS, row: Integer32(12)}, walks)
+    out = snmp.PysnmpClient(snmp_target(custom_oids=True, cpu_oid=row)).poll()
+    assert out["cpu_percent"] == 12.0   # the adopted core, not the 51.0 subtree average
+    assert out["custom_oid_error"] is None
+
+
+def test_enabled_toggle_with_blank_fields_still_uses_the_defaults(monkeypatch):
+    fake_poll_session(monkeypatch, POLL_GETS, poll_walks())
+    out = snmp.PysnmpClient(snmp_target(custom_oids=True)).poll()
+    assert out["cpu_percent"] == 7.0 and out["custom_oid_error"] is None
+
+
+def test_an_unanswered_custom_oid_does_not_mark_the_device_down(monkeypatch):
+    fake_poll_session(monkeypatch, {**POLL_GETS, CUSTOM_MEM: Integer32(4000)}, poll_walks())
+    t = snmp_target(custom_oids=True, cpu_oid="1.3.6.1.4.1.99999.1", mem_oid=CUSTOM_MEM)
+    out = snmp.PysnmpClient(t).poll()
+    assert out["sys_name"] == "rtr"                 # the poll itself succeeded
+    assert out["cpu_percent"] is None and out["mem_percent"] is None
+    assert "did not return a percentage" in out["custom_oid_error"]
+    assert "CPU OID" in out["custom_oid_error"] and "Memory OID" in out["custom_oid_error"]
+
+
+def test_a_missing_custom_instance_is_reported_not_fatal(monkeypatch):
+    fake_poll_session(monkeypatch, {**POLL_GETS, CUSTOM_MEM: NoSuchInstance()}, poll_walks())
+    out = snmp.PysnmpClient(snmp_target(custom_oids=True, mem_oid=CUSTOM_MEM)).poll()
+    assert out["mem_percent"] is None
+    assert "Memory OID" in out["custom_oid_error"]
+    assert out["cpu_percent"] == 7.0                # the untouched default still works
+
+
+def test_poll_snmp_surfaces_the_custom_oid_problem(monkeypatch):
+    fake_poll_session(monkeypatch, POLL_GETS, poll_walks())
+    sample = snmp.poll_snmp(snmp_target(custom_oids=True, cpu_oid="1.3.6.1.4.1.99999.1"))
+    assert sample["up"] is True and sample["cpu"] is None
+    assert "CPU OID" in sample["extra"]["custom_oid_error"]
+
+
+def test_api_stores_the_toggle_and_the_oids(client):
+    r = client.post("/api/targets", json={
+        "name": "rtr", "type": "snmp", "address": "192.0.2.10",
+        "custom_oids": True, "cpu_oid": CUSTOM_CPU, "mem_oid": CUSTOM_MEM,
+    })
+    assert r.status_code == 201
+    stored = db.get_target("rtr")
+    assert stored["custom_oids"] is True and stored["cpu_oid"] == CUSTOM_CPU
+    listed = client.get("/api/targets").json()[0]
+    assert listed["custom_oids"] is True and listed["mem_oid"] == CUSTOM_MEM
+    # Turning the toggle off keeps the OIDs so turning it back on loses nothing.
+    client.put("/api/targets/rtr", json={"name": "rtr", "type": "snmp", "address": "192.0.2.10",
+                                         "custom_oids": False, "cpu_oid": CUSTOM_CPU})
+    stored = db.get_target("rtr")
+    assert stored["custom_oids"] is False and stored["cpu_oid"] == CUSTOM_CPU

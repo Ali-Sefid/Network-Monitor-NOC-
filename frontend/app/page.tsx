@@ -291,7 +291,7 @@ export default function Dashboard() {
             </div>
           )}
           {selectedTarget?.type === "snmp" && (
-            <SnmpExplorer target={selectedTarget} notify={notify} />
+            <SnmpExplorer target={selectedTarget} notify={notify} onChanged={refresh} />
           )}
         </div>
         <AlertsPanel active={active} recent={recent} />

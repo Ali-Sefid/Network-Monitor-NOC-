@@ -8,7 +8,7 @@ import tomllib
 from pathlib import Path
 
 from .config import settings
-from .snmp import AUTH_PROTOCOLS, PRIV_PROTOCOLS, SNMP_PROTOCOLS
+from .snmp import AUTH_PROTOCOLS, PRIV_PROTOCOLS, SNMP_PROTOCOLS, normalize_oid
 
 log = logging.getLogger("targets")
 
@@ -83,6 +83,18 @@ def validate_target(raw: dict) -> dict:
             if not 1 <= port <= 65535:
                 raise ValueError("SNMP port must be between 1 and 65535.")
             cleaned["port"] = port
+
+        # Custom monitoring OIDs are stored even while the toggle is off, so
+        # turning it off and on again does not lose the operator's work.
+        cleaned["custom_oids"] = bool(raw.get("custom_oids", False))
+        for field, label in (("cpu_oid", "CPU"), ("mem_oid", "memory")):
+            value = str(raw.get(field) or "").strip()
+            if value:
+                try:
+                    value = normalize_oid(value)
+                except ValueError as exc:
+                    raise ValueError(f"{label} monitoring OID — {exc}") from exc
+            cleaned[field] = value
     if kind == "service":
         port = int(raw.get("port", 443))
         if not 1 <= port <= 65535:

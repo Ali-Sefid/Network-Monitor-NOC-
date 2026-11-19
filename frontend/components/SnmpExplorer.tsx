@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { snmpQuery, type SnmpQueryResult, type Target } from "@/lib/api";
+import { snmpQuery, updateTarget, type SnmpExtra, type SnmpQueryResult, type Target } from "@/lib/api";
 import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 
@@ -23,6 +23,14 @@ const ROW_LIMITS = [50, 200, 500];
 
 /** net-snmp's own output shape, so a result can be pasted straight into a ticket. */
 const asText = (r: SnmpQueryResult) => r.rows.map((x) => `${x.oid} = ${x.type}: ${x.value}`).join("\n");
+
+/** Monitoring reads a percentage, so only a 0–100 number can drive CPU or memory. */
+function percentValue(raw: string): number | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const n = Number(text);
+  return Number.isFinite(n) && n >= 0 && n <= 100 ? n : null;
+}
 
 /** The Clipboard API is absent on plain-HTTP LAN origins and can stall on a
  *  suppressed permission prompt, so fall back to a selection-based copy. */
@@ -50,7 +58,7 @@ async function copyText(text: string): Promise<boolean> {
   return ok;
 }
 
-export default function SnmpExplorer({ target, notify }: { target: Target; notify: Notify }) {
+export default function SnmpExplorer({ target, notify, onChanged }: { target: Target; notify: Notify; onChanged: () => void }) {
   const [open, setOpen] = useState(false);
   const [oid, setOid] = useState("1.3.6.1.2.1.1.1.0");
   const [mode, setMode] = useState<"get" | "walk">("get");
@@ -58,8 +66,40 @@ export default function SnmpExplorer({ target, notify }: { target: Target; notif
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<SnmpQueryResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState<string | null>(null);
 
   useEffect(() => { setResult(null); setError(null); }, [target.name]);
+
+  const customOn = Boolean(target.custom_oids);
+  const cpuOid = target.cpu_oid?.trim() ?? "";
+  const memOid = target.mem_oid?.trim() ?? "";
+  const mock = target.transport === "mock";
+  const oidError = (target.latest?.extra as SnmpExtra | null | undefined)?.custom_oid_error ?? null;
+
+  /** Adopting is an explicit opt-in: it turns custom monitoring on for this target. */
+  const saveOids = async (key: string, patch: { custom_oids: boolean; cpu_oid: string; mem_oid: string }, message: string) => {
+    setSaving(key);
+    try {
+      await updateTarget(target.name, { name: target.name, type: target.type, address: target.address, ...patch });
+      onChanged();
+      notify(message, "success");
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "The monitoring OIDs could not be saved", "error");
+    } finally { setSaving(null); }
+  };
+
+  const adopt = (metric: "cpu" | "mem", rowOid: string) => saveOids(
+    `${metric}:${rowOid}`,
+    { custom_oids: true, cpu_oid: metric === "cpu" ? rowOid : cpuOid, mem_oid: metric === "mem" ? rowOid : memOid },
+    `${metric === "cpu" ? "CPU" : "Memory"} monitoring now reads ${rowOid}`,
+  );
+
+  const useStandard = () => saveOids(
+    "off",
+    // The OIDs stay stored, so turning custom monitoring back on keeps the operator's work.
+    { custom_oids: false, cpu_oid: cpuOid, mem_oid: memOid },
+    "Monitoring is back on the standard HOST-RESOURCES OIDs",
+  );
 
   const run = async (nextOid?: string, nextMode?: "get" | "walk") => {
     const useOid = (nextOid ?? oid).trim();
@@ -91,12 +131,38 @@ export default function SnmpExplorer({ target, notify }: { target: Target; notif
         <span className="sx-ico"><Icon name="braces" size={15} /></span>
         <span className="sx-title">OID explorer</span>
         <span className="sx-sub">read-only GET / walk · typed values</span>
+        {oidError && <span className="sx-flag" title={oidError}><Icon name="alert-triangle" size={13} />custom OID</span>}
         {rows.length > 0 && !failed && <span className="sx-count">{rows.length}</span>}
         <span className="sx-caret"><Icon name="chevron-down" size={16} /></span>
       </button>
 
       {open && (
         <div className="sx-body">
+          <div className={`sx-monitor ${customOn ? "on" : ""}`}>
+            <Icon name={customOn ? "cpu" : "shield-check"} size={15} />
+            <div className="sx-monitor-text">
+              <strong>{customOn ? "Custom monitoring OIDs are on" : "Monitoring uses the standard OIDs"}</strong>
+              <span>
+                {customOn
+                  ? `CPU ${cpuOid || "hrProcessorLoad (default)"} · Memory ${memOid || "hrStorageTable (default)"}`
+                  : "hrProcessorLoad + hrStorageTable from HOST-RESOURCES-MIB. Adopt a row below to override CPU or memory."}
+                {mock && " The mock transport simulates values, so these OIDs are stored but never polled."}
+              </span>
+            </div>
+            {customOn && (
+              <button className="btn small ghost" disabled={saving != null} onClick={useStandard}>
+                <Icon name="undo" size={14} />Use standard OIDs
+              </button>
+            )}
+          </div>
+
+          {oidError && (
+            <div className="sx-trunc">
+              <Icon name="alert-triangle" size={13} />
+              <span>{oidError} The device is still polled — turn custom OIDs off or adopt one that reports a percentage.</span>
+            </div>
+          )}
+
           <div className="sx-quick">
             {QUICK.map((q) => (
               <button key={q.label} className={`sx-chip ${oid === q.oid && mode === q.mode ? "on" : ""}`}
@@ -188,7 +254,14 @@ export default function SnmpExplorer({ target, notify }: { target: Target; notif
                       <tr><th>OID</th><th>Type</th><th>Value</th><th aria-label="Actions" /></tr>
                     </thead>
                     <tbody>
-                      {rows.map((r) => (
+                      {rows.map((r) => {
+                        const usable = percentValue(r.value) != null;
+                        const why = mock
+                          ? "The mock transport simulates values — custom OIDs are not polled"
+                          : usable
+                            ? "Read this OID instead of the standard one"
+                            : "Monitoring OIDs must report a percentage (0–100)";
+                        return (
                         <tr key={r.oid}>
                           <td className="sx-c-oid">
                             <button className="sx-oidlink" onClick={() => setOid(r.oid)} title="Use this OID">{r.oid}</button>
@@ -196,13 +269,28 @@ export default function SnmpExplorer({ target, notify }: { target: Target; notif
                           <td className="sx-c-type"><span className={`sx-type t-${r.type.toLowerCase()}`}>{r.type}</span></td>
                           <td className="sx-c-val" title={r.value}>{r.value}</td>
                           <td className="sx-c-act">
-                            <button className="icon-btn" onClick={() => copy(`${r.oid} = ${r.type}: ${r.value}`, r.oid)}
-                              aria-label={`Copy ${r.oid}`} title="Copy as OID = TYPE: value">
-                              <Icon name="save" size={14} />
-                            </button>
+                            <div className="sx-acts">
+                              {(["cpu", "mem"] as const).map((metric) => {
+                                const current = customOn && r.oid === (metric === "cpu" ? cpuOid : memOid);
+                                return (
+                                  <button key={metric} className={`sx-adopt ${current ? "on" : ""}`}
+                                    disabled={!usable || mock || saving != null}
+                                    onClick={() => adopt(metric, r.oid)}
+                                    aria-label={`Use ${r.oid} for ${metric === "cpu" ? "CPU" : "memory"} monitoring`}
+                                    title={current ? `Currently read for ${metric === "cpu" ? "CPU" : "memory"} — ${why}` : why}>
+                                    {metric === "cpu" ? "CPU" : "MEM"}
+                                  </button>
+                                );
+                              })}
+                              <button className="icon-btn" onClick={() => copy(`${r.oid} = ${r.type}: ${r.value}`, r.oid)}
+                                aria-label={`Copy ${r.oid}`} title="Copy as OID = TYPE: value">
+                                <Icon name="save" size={14} />
+                              </button>
+                            </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
