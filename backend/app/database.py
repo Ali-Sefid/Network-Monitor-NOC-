@@ -26,6 +26,13 @@ CREATE TABLE IF NOT EXISTS settings (
     value       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS topology_baselines (
+    id          INTEGER PRIMARY KEY,
+    name        TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    graph       TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS samples (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     target      TEXT NOT NULL,
@@ -317,6 +324,21 @@ def latest_samples() -> list[dict]:
             SELECT s.* FROM samples s
             JOIN (SELECT target, MAX(ts) AS mts FROM samples GROUP BY target) m
               ON s.target = m.target AND s.ts = m.mts
+            """
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def latest_monitored_samples() -> list[dict]:
+    """Look up the latest reading for each current target using the sample index."""
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.* FROM targets t
+            JOIN samples s ON s.id = (
+                SELECT id FROM samples WHERE target = t.name
+                ORDER BY ts DESC, id DESC LIMIT 1
+            )
             """
         ).fetchall()
     return [dict(r) for r in rows]
@@ -896,3 +918,30 @@ def set_topology_graph(graph: dict) -> None:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (json.dumps(graph),),
         )
+
+
+def insert_topology_baseline(name: str, graph: dict) -> dict:
+    created_at = time.time()
+    with get_conn() as conn:
+        cursor = conn.execute(
+            "INSERT INTO topology_baselines(name, created_at, graph) VALUES (?, ?, ?)",
+            (name, created_at, json.dumps(graph)),
+        )
+        return {"id": cursor.lastrowid, "name": name, "created_at": created_at}
+
+
+def list_topology_baselines() -> list[dict]:
+    with get_conn() as conn:
+        return [dict(row) for row in conn.execute(
+            "SELECT id, name, created_at FROM topology_baselines ORDER BY id DESC"
+        )]
+
+
+def get_topology_baseline(baseline_id: int) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, name, created_at, graph FROM topology_baselines WHERE id=?", (baseline_id,)
+        ).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "graph": json.loads(row["graph"])}

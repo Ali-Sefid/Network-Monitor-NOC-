@@ -18,16 +18,16 @@ import psutil
 
 from .snmp import poll_snmp
 
-_IS_WINDOWS = platform.system() == "Windows"
+_SYSTEM = platform.system()
 # Matches "time=12.3 ms", "time<1ms", "time=12ms" across Windows/Linux/macOS.
 _TIME_RE = re.compile(r"time[=<]\s*([\d.]+)\s*ms", re.IGNORECASE)
 
 
 def ping_host(address: str, timeout: int = 2) -> tuple[bool, float | None]:
     """Return (is_up, latency_ms). Uses the system ping so no raw-socket/admin needed."""
-    count_flag = "-n" if _IS_WINDOWS else "-c"
-    timeout_flag = "-w" if _IS_WINDOWS else "-W"
-    timeout_val = str(timeout * 1000) if _IS_WINDOWS else str(timeout)
+    count_flag = "-n" if _SYSTEM == "Windows" else "-c"
+    timeout_flag = "-w" if _SYSTEM == "Windows" else "-W"
+    timeout_val = str(timeout * 1000) if _SYSTEM in {"Windows", "Darwin"} else str(timeout)
     cmd = ["ping", count_flag, "1", timeout_flag, timeout_val, address]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 2)

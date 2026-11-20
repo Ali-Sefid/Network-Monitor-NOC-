@@ -2,6 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from "react";
 import Icon from "@/components/Icon";
+import DeviceInventoryPanel from "@/components/DeviceInventoryPanel";
+import TopologyBaselines from "@/components/TopologyBaselines";
 import type { Notify } from "@/components/Toast";
 import {
   autoTopology, clearTopology, fetchTopology, saveTopology,
@@ -42,7 +44,7 @@ function stripLive(g: TopoGraph): TopoGraph {
   return {
     nodes: g.nodes.map((n) => ({
       id: n.id, label: n.label, type: n.type, target: n.target ?? null,
-      address: n.address ?? "", x: n.x, y: n.y, meta: n.meta ?? {},
+      address: n.address ?? "", x: n.x, y: n.y, meta: n.meta ?? {}, inventory: n.inventory,
     })),
     links: g.links,
   };
@@ -591,9 +593,12 @@ export default function Topology({
             <div className="ts-btn-row">
               <button className="btn small" onClick={doAuto} disabled={busy}><Icon name="zap" size={14} />Auto-build</button>
               {confirmClear
-                ? <button className="btn small danger" onClick={doClear} disabled={busy}><Icon name="trash" size={14} />Confirm</button>
+                ? <button className="btn small danger" onClick={doClear} disabled={busy}><Icon name="trash" size={14} />Confirm clear</button>
                 : <button className="btn small ghost" onClick={() => setConfirmClear(true)} disabled={busy || graph.nodes.length === 0}><Icon name="trash" size={14} />Clear map</button>}
             </div>
+            {confirmClear && graph.nodes.some((node) => Object.keys(node.inventory ?? {}).length > 0) && (
+              <p className="ts-insp-empty">Clearing the map also removes its device inventory.</p>
+            )}
           </section>
 
           <section className="ts-sec">
@@ -604,6 +609,21 @@ export default function Topology({
               <button className="btn small ghost" onClick={exportJson} disabled={!graph.nodes.length}><Icon name="braces" size={14} />JSON</button>
             </div>
           </section>
+
+          <DeviceInventoryPanel graph={graph} selected={selNode} busy={busy}
+            onSelect={(id) => setSel({ kind: "node", id })}
+            onEdit={(id, inventory) => patchNode(id, { inventory })}
+            onExport={() => {
+              const topology = stripLive(graph);
+              const inventory = topology.nodes.map((node) => ({
+                id: node.id, name: node.label, type: node.type, address: node.address,
+                monitored_target: node.target, ...node.inventory,
+              }));
+              download("topology-inventory.json", JSON.stringify({ inventory, topology }, null, 2), "application/json");
+              notify("Exported topology and inventory", "success");
+            }} />
+
+          <TopologyBaselines canSave={loaded && !!graph.nodes.length} dirty={dirty} busy={busy} notify={notify} />
 
           <section className="ts-sec ts-inspector">
             <div className="ts-head"><Icon name="pencil" size={15} />Inspector</div>

@@ -1,4 +1,10 @@
-"""Unit tests for the collector's ping output parsing (no network needed)."""
+"""Unit tests for the collector's ping command and output parsing."""
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+
+from app import collector
 from app.collector import _TIME_RE
 
 
@@ -16,3 +22,19 @@ def test_parses_sub_millisecond():
 
 def test_no_match_returns_none():
     assert _TIME_RE.search("Request timed out.") is None
+
+
+@pytest.mark.parametrize(("system", "flags"), [
+    ("Darwin", ["-c", "1", "-W", "2000"]),
+    ("Linux", ["-c", "1", "-W", "2"]),
+    ("Windows", ["-n", "1", "-w", "2000"]),
+])
+def test_ping_uses_platform_timeout_units(system, flags, monkeypatch):
+    monkeypatch.setattr(collector, "_SYSTEM", system)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout="time=5 ms"))
+    monkeypatch.setattr(collector.subprocess, "run", run)
+
+    assert collector.ping_host("127.0.0.1", timeout=2) == (True, 5.0)
+    run.assert_called_once_with(
+        ["ping", *flags, "127.0.0.1"], capture_output=True, text=True, timeout=4
+    )

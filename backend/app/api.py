@@ -62,7 +62,7 @@ def _redact_target(t: dict) -> dict:
 
 @router.get("/targets")
 def list_targets():
-    latest = {s["target"]: _decode_extra(s) for s in db.latest_samples()}
+    latest = {s["target"]: _decode_extra(s) for s in db.latest_monitored_samples()}
     out = []
     for t in db.list_targets():
         sample = latest.get(t["name"], {})
@@ -70,7 +70,7 @@ def list_targets():
     return out
 
 
-@router.get("/targets/{name}/history")
+@router.get("/targets/{name:path}/history")
 def target_history(name: str, minutes: int = 60):
     if db.get_target(name) is None:
         raise HTTPException(status_code=404, detail="Unknown target")
@@ -79,7 +79,7 @@ def target_history(name: str, minutes: int = 60):
     return {"target": name, "minutes": minutes, "samples": samples}
 
 
-@router.get("/targets/{name}/bandwidth")
+@router.get("/targets/{name:path}/bandwidth")
 def target_bandwidth(name: str, minutes: int = 60):
     """Per-interface in/out throughput (bps), derived from SNMP counter deltas."""
     if db.get_target(name) is None:
@@ -89,7 +89,7 @@ def target_bandwidth(name: str, minutes: int = 60):
     return bandwidth.bandwidth_report(name, minutes, samples)
 
 
-@router.post("/targets/{name}/snmp/query")
+@router.post("/targets/{name:path}/snmp/query")
 async def snmp_query(name: str, payload: dict):
     """Read-only OID explorer: one GET, or a bounded walk of a subtree.
 
@@ -134,7 +134,7 @@ def create_target(payload: dict):
     return _redact_target(target)
 
 
-@router.put("/targets/{name}")
+@router.put("/targets/{name:path}")
 def update_target(name: str, payload: dict):
     existing = db.get_target(name)
     if existing is None:
@@ -158,7 +158,7 @@ def update_target(name: str, payload: dict):
     return _redact_target(target)
 
 
-@router.delete("/targets/{name}", status_code=204)
+@router.delete("/targets/{name:path}", status_code=204)
 def delete_target(name: str):
     existing = db.get_target(name)
     if existing is None:
@@ -172,7 +172,7 @@ def delete_target(name: str):
     return None
 
 
-@router.post("/targets/{name}/restore")
+@router.post("/targets/{name:path}/restore")
 def restore_target(name: str):
     if db.get_target(name) is not None:
         raise HTTPException(status_code=409, detail=f"Target '{name}' already exists.")
@@ -557,6 +557,31 @@ def auto_topology(payload: dict | None = None):
 @router.delete("/topology")
 def delete_topology():
     return topology.clear_graph()
+
+
+class TopologyBaselinePayload(BaseModel):
+    name: str
+
+
+@router.get("/topology/baselines")
+def list_topology_baselines():
+    return db.list_topology_baselines()
+
+
+@router.post("/topology/baselines", status_code=201)
+def save_topology_baseline(payload: TopologyBaselinePayload):
+    try:
+        return topology.save_baseline(payload.name)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/topology/baselines/{baseline_id}/compare")
+def compare_topology_baseline(baseline_id: int):
+    report = topology.compare_baseline(baseline_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Unknown topology baseline")
+    return report
 
 
 class NeighborImportPayload(BaseModel):

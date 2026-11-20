@@ -32,7 +32,8 @@ def _failed_sample(name: str) -> dict:
             "status_code": None, "cpu": None, "mem": None, "extra": None}
 
 
-async def run_once(targets: list[dict]) -> None:
+async def run_once(targets: list[dict]) -> int:
+    """Collect and persist one cycle, then return its configured polling interval."""
     sem = asyncio.Semaphore(MAX_CONCURRENT_CHECKS)
 
     async def check(target: dict) -> dict:
@@ -46,11 +47,12 @@ async def run_once(targets: list[dict]) -> None:
                 return _failed_sample(target["name"])
 
     samples = await asyncio.gather(*(check(t) for t in targets))
-    await asyncio.to_thread(_persist, samples)
+    interval = await asyncio.to_thread(_persist, samples)
     await asyncio.to_thread(_maintain)
+    return interval
 
 
-def _persist(samples: list[dict]) -> None:
+def _persist(samples: list[dict]) -> int:
     knobs = runtime.get_runtime()
     active = {(a["target"], a["kind"]) for a in db.active_alerts()}
     alerts.prune({s["target"] for s in samples})
@@ -60,6 +62,8 @@ def _persist(samples: list[dict]) -> None:
             alerts.evaluate(sample, active=active, knobs=knobs)
         except Exception:
             log.exception("Could not persist/alert sample for %s", sample["target"])
+
+    return knobs["interval_seconds"]
 
 
 def _maintain() -> None:
@@ -77,8 +81,7 @@ async def collection_loop(stop: asyncio.Event) -> None:
         interval = settings.interval_seconds
         try:
             targets = await asyncio.to_thread(db.list_targets)
-            await run_once(targets)
-            interval = (await asyncio.to_thread(runtime.get_runtime))["interval_seconds"]
+            interval = await run_once(targets)
         except Exception:
             # A transient failure (e.g. a SQLite lock during a discovery sweep)
             # must never terminate monitoring for the lifetime of the process.

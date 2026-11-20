@@ -1058,6 +1058,7 @@ button { font-family: inherit; }
 .dis-ip { color: var(--ink); font-weight: 600; }
 .dis-host { color: var(--muted); }
 .dis-lat, .dis-seen { color: var(--muted); font-size: 12px; }
+.dis-state { display: flex; align-items: center; justify-content: center; }
 .dis-none { color: var(--faint); }
 .dis-new { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--cyan); background: rgba(34,211,238,0.12); border: 1px solid rgba(34,211,238,0.25); padding: 2px 8px; border-radius: 999px; }
 .dis-act { display: flex; align-items: center; gap: 6px; justify-content: flex-end; overflow: visible; }
@@ -1248,6 +1249,20 @@ button { font-family: inherit; }
 .ts-sec { padding: 16px 18px; border-bottom: 1px solid var(--stroke-2); }
 .ts-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: var(--muted); margin-bottom: 14px; }
 .ts-head svg { color: var(--cyan); }
+.topo-baselines h3 { margin-top: 0; }
+.topo-baselines .field + .field { margin-top: 12px; }
+.topo-baselines .input { width: 100%; min-width: 0; }
+.topo-baselines p, .topo-baseline-report li { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.topo-baseline-report ul { list-style: none; margin: 8px 0; padding: 0; }
+.topo-baseline-report li { padding: 8px 0; border-top: 1px solid var(--stroke-2); }
+.topo-baseline-report strong { display: block; color: var(--ink); }
+.topo-baseline-action { display: block; text-transform: capitalize; }
+.topo-inventory h3 { margin-top: 0; }
+.topo-inventory .input, .topo-inventory .select { width: 100%; min-width: 0; }
+.topo-inventory textarea { resize: vertical; }
+.topo-inventory-fields { border: 0; border-top: 1px solid var(--stroke-2); padding: 12px 0 0; margin: 0 0 12px; min-width: 0; }
+.topo-inventory-fields legend { font-weight: 650; overflow-wrap: anywhere; max-width: 100%; }
+.topo-inventory p { color: var(--muted); font-size: 12px; margin: 0; }
 .ts-layouts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .ts-layout { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 8px; border-radius: 12px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); background: var(--glass-2); border: 1px solid var(--stroke-2); transition: all 0.15s; }
 .ts-layout:hover { color: var(--ink); border-color: var(--stroke); transform: translateY(-1px); }

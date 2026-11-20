@@ -6,8 +6,8 @@ export interface SnmpInterface {
   index: number;
   name: string;
   oper_status: "up" | "down";
-  in_octets: number;
-  out_octets: number;
+  in_octets: number | null;
+  out_octets: number | null;
 }
 
 export interface SnmpExtra {
@@ -453,6 +453,8 @@ export type TopoNodeType =
   | "router" | "switch" | "firewall" | "server" | "cloud" | "ap" | "host" | "service" | "generic";
 export type TopoLinkKind = "ethernet" | "fiber" | "wireless" | "logical";
 export type TopoStatus = "up" | "down" | "unknown";
+export type InventoryField = "site" | "vlan" | "role" | "owner" | "serial_number" | "notes";
+export type DeviceInventory = Partial<Record<InventoryField, string>>;
 
 export interface TopoNode {
   id: string;
@@ -463,6 +465,7 @@ export interface TopoNode {
   x: number;
   y: number;
   meta?: Record<string, unknown>;
+  inventory?: DeviceInventory;
   status?: TopoStatus;
   latency_ms?: number | null;
 }
@@ -477,6 +480,26 @@ export interface TopoLink {
 }
 
 export interface TopoGraph { nodes: TopoNode[]; links: TopoLink[] }
+
+export interface TopologyBaseline { id: number; name: string; created_at: number }
+export interface TopologyChange {
+  kind: "device" | "link";
+  action: "added" | "removed" | "changed";
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  fields: string[];
+}
+export interface TopologyComparison {
+  baseline: TopologyBaseline;
+  compared_at: number;
+  changes: TopologyChange[];
+}
+
+export const fetchTopologyBaselines = () => get<TopologyBaseline[]>("/api/topology/baselines");
+export const saveTopologyBaseline = (name: string) =>
+  send<TopologyBaseline>("POST", "/api/topology/baselines", { name });
+export const compareTopologyBaseline = (id: number) =>
+  get<TopologyComparison>(`/api/topology/baselines/${id}/compare`);
 
 export const fetchTopology = () => get<TopoGraph>("/api/topology");
 export const saveTopology = (g: TopoGraph) => send<TopoGraph>("PUT", "/api/topology", g);

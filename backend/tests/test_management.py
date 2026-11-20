@@ -1,9 +1,13 @@
 """Tests for runtime target management + settings (DB-backed, no network)."""
+from urllib.parse import quote
+
 import pytest
+from fastapi.testclient import TestClient
 
 from app import database as db
 from app import runtime
 from app.config import settings
+from app.main import app
 from app.targets import validate_target
 
 
@@ -39,6 +43,39 @@ def test_target_crud_roundtrip(temp_db):
     assert len(db.list_targets()) == 1
     db.delete_target("r1")
     assert db.get_target("r1") is None
+
+
+def test_target_with_slash_can_be_managed(temp_db):
+    client = TestClient(app)
+    name = "HQ/Core Switch"
+    path = f"/api/targets/{quote(name, safe='')}"
+    target = {"name": name, "type": "snmp", "address": "mock", "transport": "mock"}
+
+    assert client.post("/api/targets", json=target).status_code == 201
+    assert client.get(f"{path}/history").status_code == 200
+    assert client.get(f"{path}/bandwidth").status_code == 200
+    query = client.post(f"{path}/snmp/query", json={"oid": "1.3.6.1.2.1.1.5.0"})
+    assert query.status_code == 422  # Mock targets cannot query a real agent.
+    assert client.put(path, json={**target, "address": "edited"}).json()["address"] == "edited"
+    assert client.delete(path).status_code == 204
+    restored = client.post(f"{path}/restore")
+    assert restored.status_code == 200
+    assert restored.json()["name"] == name
+
+
+def test_targets_list_uses_latest_reading_and_keeps_unsampled_targets(temp_db):
+    for name in ("current", "waiting"):
+        db.upsert_target({"name": name, "type": "host", "address": "localhost"})
+    with db.get_conn() as conn:
+        conn.executemany(
+            "INSERT INTO samples(target, ts, up) VALUES (?, ?, ?)",
+            [("current", 20, 0), ("current", 20, 1), ("current", 10, 0), ("orphan", 30, 1)],
+        )
+
+    latest = db.latest_monitored_samples()
+    assert [(row["target"], row["up"]) for row in latest] == [("current", 1)]
+    targets = {row["name"]: row["latest"] for row in TestClient(app).get("/api/targets").json()}
+    assert targets == {"current": latest[0], "waiting": None}
 
 
 def test_snmp_config_persisted(temp_db):

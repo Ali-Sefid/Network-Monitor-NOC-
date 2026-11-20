@@ -250,12 +250,12 @@ def _render(value) -> tuple[str, str]:
         return label, value.prettyPrint() if hasattr(value, "prettyPrint") else str(value)
 
 
-def _int(value: object, default: int) -> int:
+def _int(value: object) -> int | None:
     """A varbind that is missing or not a number must not fail the whole poll."""
     try:
         return int(value)
     except (TypeError, ValueError):
-        return default
+        return None
 
 
 def _memory_percent(storage: dict[str, object]) -> float | None:
@@ -413,9 +413,9 @@ class PysnmpClient(SNMPClient):
             interfaces.append({
                 "index": int(idx),
                 "name": str(if_name),
-                "oper_status": "up" if _int(status.get(f"{OID_IF_OPER_STATUS}.{idx}"), 2) == 1 else "down",
-                "in_octets": _int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}"), 0),
-                "out_octets": _int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}"), 0),
+                "oper_status": "up" if _int(status.get(f"{OID_IF_OPER_STATUS}.{idx}")) == 1 else "down",
+                "in_octets": _int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}")),
+                "out_octets": _int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}")),
             })
         return {
             "sys_name": sys_name,

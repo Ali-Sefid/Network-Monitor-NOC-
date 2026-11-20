@@ -1,9 +1,11 @@
 """Tests for the topology graph (DB-backed, no network)."""
 import pytest
+from fastapi.testclient import TestClient
 
 from app import database as db
 from app import topology
 from app.config import settings
+from app.main import app
 
 
 @pytest.fixture()
@@ -16,6 +18,74 @@ def temp_db(tmp_path, monkeypatch):
 def test_empty_graph(temp_db):
     g = topology.get_graph()
     assert g == {"nodes": [], "links": []}
+
+
+def test_inventory_persists_and_survives_auto_build(temp_db):
+    db.upsert_target({"name": "Router", "type": "ping", "address": "127.0.0.1"})
+    router = {"id": "r", "label": "Router", "target": "Router",
+              "inventory": {"site": " Main office ", "vlan": "10, 20", "owner": 42, "unknown": "omit"}}
+    standalone = {"id": "spare", "label": "Spare switch",
+                  "inventory": {"serial_number": "ABC123", "notes": "Rack 2\nShelf 1"}}
+    topology.save_graph({"nodes": [router, standalone], "links": []})
+    saved = topology.get_graph()["nodes"]
+    assert saved[0]["inventory"] == {"site": "Main office", "vlan": "10, 20"}
+    assert saved[1]["inventory"] == standalone["inventory"]
+    rebuilt = {node["label"]: node for node in topology.auto_graph()["nodes"]}
+    assert rebuilt["Router"]["inventory"] == saved[0]["inventory"]
+    assert rebuilt["Spare switch"]["inventory"] == saved[1]["inventory"]
+
+
+def test_baseline_reports_removal_of_inventory_fields(temp_db):
+    node = {"id": "r", "label": "Router", "inventory": {"site": "Main office"}}
+    topology.save_graph({"nodes": [node], "links": []})
+    baseline = topology.save_baseline("Before")
+    topology.save_graph({"nodes": [{**node, "inventory": {"site": " "}}], "links": []})
+    changes = topology.compare_baseline(baseline["id"])["changes"]
+    assert len(changes) == 1
+    assert changes[0]["fields"] == ["inventory"]
+    assert "inventory" not in changes[0]["after"]
+
+
+def test_baseline_api_compares_saved_documentation(temp_db):
+    client = TestClient(app)
+    base_url = "/api/topology/baselines"
+    assert client.post(base_url, json={"name": "Empty"}).status_code == 422
+    router = {"id": "r", "label": "Router", "target": "Router", "type": "router"}
+    switch = {"id": "s", "label": "Switch", "type": "switch"}
+    old_host = {"id": "old", "label": "Old host"}
+    new_host = {"id": "new", "label": "New host"}
+    uplink = {"id": "uplink", "source": "r", "target": "s", "label": "Gi1 ↔ Gi2", "speed": "1G"}
+    retired = {"id": "retired", "source": "s", "target": "old"}
+    topology.save_graph({"nodes": [router, switch, old_host], "links": [uplink, retired]})
+
+    saved = client.post(base_url, json={"name": " Initial install "})
+    assert saved.status_code == 201
+    baseline = saved.json()
+    assert baseline["name"] == "Initial install"
+    assert client.get(base_url).json() == [baseline]
+    compare_url = f"{base_url}/{baseline['id']}/compare"
+
+    topology.save_graph({"nodes": [{**router, "x": 50, "status": "down"}, switch, old_host],
+                         "links": [retired, uplink]})
+    assert client.get(compare_url).json()["changes"] == []
+
+    topology.save_graph({
+        "nodes": [router, {**switch, "label": "Core"}, new_host],
+        "links": [{**uplink, "label": "Gi1 ↔ Gi3"},
+                  {"id": "replacement", "source": "s", "target": "new"}],
+    })
+    report = client.get(compare_url).json()
+    assert report["baseline"] == baseline
+    changes = {(row["kind"], row["action"]): row for row in report["changes"]}
+    assert set(changes) == {(kind, action) for kind in ("device", "link")
+                            for action in ("added", "removed", "changed")}
+    assert changes["device", "changed"]["fields"] == ["label"]
+    link = changes["link", "changed"]
+    assert link["fields"] == ["label"]
+    assert link["before"]["target_label"] == "Switch"
+    assert link["after"]["target_label"] == "Core"
+    assert link["after"]["label"] == "Gi1 ↔ Gi3"
+    assert client.get(f"{base_url}/999/compare").status_code == 404
 
 
 def test_auto_graph_builds_from_targets(temp_db):

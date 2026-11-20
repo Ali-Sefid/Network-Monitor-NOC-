@@ -14,12 +14,15 @@ operator then drags, relabels, and reconnects to match reality.
 """
 import math
 import re
+import time
 import uuid
 
 from . import database as db
 
 NODE_TYPES = ("router", "switch", "firewall", "server", "cloud", "ap", "host", "service", "generic")
 LINK_KINDS = ("ethernet", "fiber", "wireless", "logical")
+INVENTORY_FIELDS = {"site": 120, "vlan": 80, "role": 120, "owner": 120,
+                    "serial_number": 120, "notes": 2000}
 
 # Map a monitored target type to a device shape on the map.
 _TARGET_DEVICE = {"ping": "generic", "http": "cloud", "host": "server", "snmp": "switch", "service": "service"}
@@ -50,6 +53,16 @@ def _nid() -> str:
     return uuid.uuid4().hex[:10]
 
 
+def _normalize_inventory(raw: object) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        field: value.strip()[:limit]
+        for field, limit in INVENTORY_FIELDS.items()
+        if isinstance(value := raw.get(field), str) and value.strip()
+    }
+
+
 def _normalize(graph: dict) -> dict:
     """Coerce a stored/incoming graph into a clean, valid shape.
 
@@ -66,6 +79,7 @@ def _normalize(graph: dict) -> dict:
             continue
         seen.add(nid)
         ntype = n.get("type")
+        inventory = _normalize_inventory(n.get("inventory"))
         nodes.append({
             "id": nid,
             "label": str(n.get("label") or nid),
@@ -75,6 +89,7 @@ def _normalize(graph: dict) -> dict:
             "x": float(n.get("x") or 0.0),
             "y": float(n.get("y") or 0.0),
             "meta": n.get("meta") if isinstance(n.get("meta"), dict) else {},
+            **({"inventory": inventory} if inventory else {}),
         })
     links: list[dict] = []
     lseen: set[str] = set()
@@ -129,9 +144,60 @@ def clear_graph() -> dict:
     return get_graph()
 
 
+def save_baseline(name: str) -> dict:
+    name = name.strip()
+    if not name or len(name) > 100:
+        raise ValueError("Name the baseline using 1–100 characters.")
+    graph = _normalize(db.get_topology_graph() or _empty())
+    if not graph["nodes"]:
+        raise ValueError("Add and save a device before saving a baseline.")
+    return db.insert_topology_baseline(name, graph)
+
+
+def _documented_graph(graph: dict) -> dict:
+    """Compare documentation fields and ignore canvas positions and live health."""
+    labels = {node["id"]: node["label"] for node in graph["nodes"]}
+    return {
+        "nodes": [{k: v for k, v in node.items() if k not in {"x", "y"}} for node in graph["nodes"]],
+        "links": [
+            {
+                **link,
+                "source_label": labels[link["source"]],
+                "target_label": labels[link["target"]],
+            }
+            for link in graph["links"]
+        ],
+    }
+
+
+def compare_baseline(baseline_id: int) -> dict | None:
+    baseline = db.get_topology_baseline(baseline_id)
+    if baseline is None:
+        return None
+    previous = _documented_graph(_normalize(baseline.pop("graph")))
+    current = _documented_graph(_normalize(db.get_topology_graph() or _empty()))
+    changes = []
+    for collection, kind in (("nodes", "device"), ("links", "link")):
+        before = {row["id"]: row for row in previous[collection]}
+        after = {row["id"]: row for row in current[collection]}
+        for key in dict.fromkeys([*before, *after]):
+            old, new = before.get(key), after.get(key)
+            if old is None:
+                changes.append({"kind": kind, "action": "added", "before": None, "after": new, "fields": []})
+            elif new is None:
+                changes.append({"kind": kind, "action": "removed", "before": old, "after": None, "fields": []})
+            else:
+                fields = [field for field in dict.fromkeys([*old, *new])
+                          if field not in {"source_label", "target_label"} and old.get(field) != new.get(field)]
+                if fields:
+                    changes.append({"kind": kind, "action": "changed", "before": old, "after": new, "fields": fields})
+    return {"baseline": baseline, "compared_at": time.time(), "changes": changes}
+
+
 def auto_graph(include_discovered: bool = False) -> dict:
     """Build a starter topology from monitored targets (and optionally discovered hosts)."""
     targets = db.list_targets()
+    previous = _normalize(db.get_topology_graph() or _empty())
     nodes: list[dict] = [
         {"id": "cloud", "label": "Internet", "type": "cloud", "target": None, "address": "", "x": 0.0, "y": -260.0, "meta": {}},
         {"id": "core", "label": "Core switch", "type": "switch", "target": None, "address": "", "x": 0.0, "y": 0.0, "meta": {}},
@@ -167,6 +233,21 @@ def auto_graph(include_discovered: bool = False) -> dict:
             })
             links.append({"id": _nid(), "source": "core", "target": nid, "label": "", "kind": "ethernet", "speed": ""})
 
+    # Keep inventory on rebuilt devices. Keep unmatched inventoried devices as
+    # standalone nodes so refreshing discovery cannot discard handover records.
+    for old in previous["nodes"]:
+        if not old.get("inventory"):
+            continue
+        match = next((node for node in nodes if not node.get("inventory") and (
+            node["id"] == old["id"]
+            or (old["target"] and node["target"] == old["target"])
+            or (old["address"] and old["meta"].get("discovered") and node["meta"].get("discovered")
+                and node["address"] == old["address"])
+        )), None)
+        if match is not None:
+            match["inventory"] = old["inventory"]
+        else:
+            nodes.append(old)
     db.set_topology_graph(_normalize({"nodes": nodes, "links": links}))
     return get_graph()
 

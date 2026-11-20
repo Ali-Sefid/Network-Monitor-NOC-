@@ -501,15 +501,20 @@ def test_poll_memory_is_none_without_a_storage_table(monkeypatch):
 # --- sweep 2: one unreadable varbind must not fail the whole poll -------------
 
 def test_poll_survives_garbage_and_missing_interface_counters(monkeypatch):
+    from app.bandwidth import interface_rates
+
     walks = poll_walks()
     walks[snmp.OID_IF_OPER_STATUS] = [
         (None, 0, 0, vb(f"{snmp.OID_IF_OPER_STATUS}.1", OctetString("n/a")))]
-    walks[snmp.OID_IF_IN_OCTETS] = []  # the agent does not implement this subtree
     fake_poll_session(monkeypatch, POLL_GETS, walks)
+    earlier = snmp.PysnmpClient(snmp_target()).poll()
+    walks[snmp.OID_IF_IN_OCTETS] = []  # the agent omitted this subtree
     out = snmp.PysnmpClient(snmp_target()).poll()
     iface = out["interfaces"][0]
     assert iface["oper_status"] == "down", "an unreadable status must not be reported as up"
-    assert iface["in_octets"] == 0 and iface["out_octets"] == 200
+    assert iface["in_octets"] is None and iface["out_octets"] == 200
+    rates = interface_rates([{"ts": 0, "extra": earlier}, {"ts": 15, "extra": out}])
+    assert rates[0]["points"] == [{"ts": 15, "in_bps": None, "out_bps": 0.0}]
 
 
 def test_poll_skips_an_unreadable_cpu_core(monkeypatch):

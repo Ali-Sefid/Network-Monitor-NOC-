@@ -643,5 +643,5 @@ def test_runtime_knobs_are_read_on_a_worker_thread(temp_db, monkeypatch):
         await asyncio.wait_for(task, 5)
 
     asyncio.run(go())
-    assert seen, "the cycle never read the runtime knobs"
+    assert len(seen) == 1, "the cycle should read runtime settings once"
     assert all(t is not threading.main_thread() for t in seen), "SQLite ran on the event loop"
