@@ -407,6 +407,7 @@ button { font-family: inherit; }
 .input:focus, .select:focus { outline: none; border-color: rgba(34,211,238,0.55); box-shadow: 0 0 0 3px rgba(34,211,238,0.13); }
 .select { appearance: none; cursor: pointer; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%2397a3c7' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 13px center; padding-right: 36px; }
 .select option { background: #0b1120; color: var(--ink); }
+.input:disabled, .select:disabled { opacity: 0.62; cursor: not-allowed; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .form-grid .field.full { grid-column: 1 / -1; }
 .hint-text { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; margin: 14px 0 0; }
@@ -1259,6 +1260,9 @@ button { font-family: inherit; }
 .topo-baseline-action { display: block; text-transform: capitalize; }
 .topo-inventory h3 { margin-top: 0; }
 .topo-inventory .input, .topo-inventory .select { width: 100%; min-width: 0; }
+/* The shared search pill is sized for the full-width toolbar; in the sidebar it
+   must fill the column instead of keeping the toolbar's 220px floor. */
+.topo-inventory .inv-search { flex: none; width: 100%; min-width: 0; }
 .topo-inventory textarea { resize: vertical; }
 .topo-inventory-fields { border: 0; border-top: 1px solid var(--stroke-2); padding: 12px 0 0; margin: 0 0 12px; min-width: 0; }
 .topo-inventory-fields legend { font-weight: 650; overflow-wrap: anywhere; max-width: 100%; }
@@ -1450,6 +1454,15 @@ button { font-family: inherit; }
 }
 .form-problem svg { flex-shrink: 0; margin-top: 1px; }
 
+/* a hypervisor target is inventory-derived — the manager shows its vSphere identity, it never edits it */
+.tm-hv { margin-top: 14px; padding: 12px 13px; border-radius: 14px; background: rgba(96,165,250,0.05); border: 1px solid rgba(96,165,250,0.22); }
+.tm-hv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 2px 16px; }.tm-hv-grid > div { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12px; padding-bottom: 6px; border-bottom: 1px dashed var(--stroke-2); min-width: 0; }
+.tm-hv-grid span { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); white-space: nowrap; }
+.tm-hv-grid b { color: var(--ink); font-weight: 650; text-align: right; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tm-hv-grid b.mono { font-family: var(--mono); font-size: 11px; font-weight: 400; color: var(--cyan); }
+.tm-hv .hint-text { align-items: flex-start; margin-top: 10px; line-height: 1.45; }
+.tm-hv .hint-text svg { flex-shrink: 0; margin-top: 2px; }
+
 .err-kind {
   display: inline-block; font-family: var(--mono); font-size: 10px; font-weight: 700; letter-spacing: 0.04em;
   text-transform: uppercase; padding: 2px 7px; margin-right: 7px; border-radius: 7px; white-space: nowrap;
@@ -1627,4 +1640,197 @@ button { font-family: inherit; }
 
 @media (prefers-reduced-motion: reduce) {
   .sx-caret, .sx-chip, .sx-toggle { transition: none !important; }
+}
+
+/* ============================================================
+   HYPERVISOR MONITORING — ESXi / vCenter read-only inventory
+   Blue field accent: a management API, not a wire protocol.
+   ============================================================ */
+.dis-hv { background: linear-gradient(158deg, rgba(96,165,250,0.07), rgba(34,211,238,0.04)); border-color: rgba(96,165,250,0.24); }
+.hv-ico { color: #93c5fd; background: rgba(96,165,250,0.14); border-color: rgba(96,165,250,0.3); }
+.hv-badge { color: #93c5fd; background: rgba(96,165,250,0.14); border-color: rgba(96,165,250,0.3); }
+.hv-head-actions { display: flex; align-items: center; gap: 8px; }
+.hv-detected { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 700; padding: 4px 9px; border-radius: 999px; white-space: nowrap; }
+.hv-detected.vc { color: var(--magenta); background: rgba(232,121,249,0.12); border: 1px solid rgba(232,121,249,0.3); }
+.hv-detected.esxi { color: #93c5fd; background: rgba(96,165,250,0.12); border: 1px solid rgba(96,165,250,0.3); }
+
+/* failures carry the reason, the same way SNMP and CDP poll errors do */
+.hv-err { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; padding: 10px 12px; border-radius: 10px; font-size: 12.5px; line-height: 1.5; color: #fda4af; background: rgba(244,63,94,0.08); border: 1px solid rgba(244,63,94,0.3); }
+.hv-err svg { flex-shrink: 0; margin-top: 1px; }
+.hv-err-x { margin-left: auto; flex-shrink: 0; }
+
+/* trust-on-first-use: the fingerprint is shown before any credential is sent */
+.hv-approve { margin-top: 12px; padding: 14px; border-radius: 12px; background: rgba(251,191,36,0.06); border: 1px solid rgba(251,191,36,0.28); }
+.hv-approve-head { display: flex; align-items: center; gap: 8px; font-size: 13.5px; font-weight: 700; color: var(--ink); }
+.hv-approve-head svg { color: var(--amber); flex-shrink: 0; }
+.hv-approve-text { margin: 8px 0 0; font-size: 12px; line-height: 1.55; color: var(--muted); }
+.hv-pin { margin-top: 10px; padding: 10px 12px; border-radius: 10px; font-family: var(--mono); font-size: 12px; color: #fde68a; background: rgba(3,6,15,0.5); border: 1px dashed rgba(251,191,36,0.4); word-break: break-all; }
+.hv-approve-meta { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: 11px; color: var(--faint); }
+.hv-approve-meta span { display: inline-flex; align-items: center; gap: 5px; }
+.hv-link { background: none; border: none; padding: 0; cursor: pointer; font: inherit; font-size: 11px; color: var(--cyan); display: inline-flex; align-items: center; gap: 4px; }
+.hv-link:hover { text-decoration: underline; }
+.hv-cert { margin: 8px 0 0; padding: 10px 12px; border-radius: 10px; max-height: 180px; overflow: auto; font-family: var(--mono); font-size: 11px; line-height: 1.45; color: var(--muted); background: rgba(3,6,15,0.5); border: 1px solid var(--stroke-2); white-space: pre-wrap; word-break: break-all; }
+.hv-approve-foot { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+
+.hv-form { margin-top: 12px; }
+.hv-form-row { display: grid; grid-template-columns: minmax(0,1.15fr) minmax(0,1fr); gap: 12px 14px; }
+.hv-field-end { margin: 0; min-width: 0; }
+.hv-host-input { display: flex; align-items: center; gap: 8px; }
+.hv-host-input > svg { color: var(--muted); flex-shrink: 0; }
+.hv-host-input .input:not(.hv-port) { flex: 1; min-width: 0; }
+/* the port rides with the address it belongs to, so it reads as one field */
+.hv-port { width: 74px; flex-shrink: 0; text-align: center; }
+.hv-creds { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; align-content: start; }
+.hv-creds .field { margin: 0; min-width: 0; }
+.hv-opts { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; border-radius: 10px; background: var(--glass-2); border: 1px solid var(--stroke-2); }
+.hv-more { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.hv-foot-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+.hv-status { display: flex; align-items: center; gap: 10px 12px; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: rgba(3,6,15,0.4); border: 1px solid var(--stroke-2); }
+.hv-endpoint { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--ink); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-user, .hv-product, .hv-meta { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.hv-product { color: var(--faint); }
+.hv-phase { font-family: var(--mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--cyan); }
+.hv-confirm { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; padding: 9px 12px; border-radius: 10px; font-size: 11.5px; line-height: 1.5; color: #fcd34d; background: rgba(251,191,36,0.08); border: 1px solid rgba(251,191,36,0.25); }
+.hv-confirm svg { flex-shrink: 0; margin-top: 1px; }
+.hv-progress { margin-top: 12px; }
+
+.hv-detail { margin-top: 12px; padding: 12px; border-radius: 12px; background: var(--glass-2); border: 1px solid var(--stroke-2); }
+.hv-detail-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 6px 18px; }
+.hv-detail-grid span { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-size: 12px; padding-bottom: 6px; border-bottom: 1px dashed var(--stroke-2); }
+.hv-detail-grid em { font-style: normal; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); white-space: nowrap; }
+.hv-detail-grid b { color: var(--ink); font-weight: 650; text-align: right; overflow: hidden; text-overflow: ellipsis; }
+.hv-detail-grid b.mono { font-family: var(--mono); font-size: 11px; font-weight: 400; color: var(--cyan); }
+
+/* one card per ESXi host — a vCenter fans out into several */
+.hv-hosts { display: grid; gap: 12px; margin-top: 12px; }
+.hv-hosts.many { grid-template-columns: repeat(auto-fit, minmax(268px, 1fr)); }
+.hv-host { padding: 12px 13px; border-radius: 12px; background: rgba(96,165,250,0.05); border: 1px solid rgba(96,165,250,0.22); min-width: 0; }
+.hv-host-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hv-host-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 13px; font-weight: 700; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-host-name svg { color: #93c5fd; flex-shrink: 0; }
+.hv-host-ver { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--faint); white-space: nowrap; }
+.hv-state { display: inline-flex; align-items: center; gap: 5px; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; padding: 3px 8px; border-radius: 999px; white-space: nowrap; }
+.hv-state .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.hv-state.ok { color: var(--green); background: rgba(52,211,153,0.12); }
+.hv-state.warn { color: var(--amber); background: rgba(251,191,36,0.12); }
+.hv-state.bad { color: var(--rose); background: rgba(244,63,94,0.13); }
+.hv-host-meters { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
+.hv-meter { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.hv-meter-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.hv-meter-top b { font-size: 14px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.hv-meter-top b.none { font-size: 12px; color: var(--faint); }
+.hv-meter-top em { font-style: normal; font-family: var(--mono); font-size: 10px; color: var(--faint); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-track { display: block; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.07); overflow: hidden; }
+.hv-track i { display: block; height: 100%; border-radius: 999px; transition: width 0.35s ease; }
+.hv-track.cpu i { background: linear-gradient(90deg, var(--cyan), var(--blue)); }
+.hv-track.mem i { background: linear-gradient(90deg, var(--violet), var(--magenta)); }
+.hv-host-facts { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 10px; }
+.hv-host-facts span { display: inline-flex; align-items: baseline; gap: 6px; font-size: 11.5px; }
+.hv-host-facts em { font-style: normal; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--faint); }
+.hv-host-facts b { color: var(--ink); font-weight: 650; font-variant-numeric: tabular-nums; }
+.hv-warn-fact em, .hv-warn-fact b { color: var(--amber); }
+.hv-host-model { margin-top: 8px; font-size: 10.5px; color: var(--faint); }
+
+.hv-ds { margin-top: 14px; }
+.hv-sub-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); }
+.hv-ds-row { display: grid; grid-template-columns: minmax(0,1.4fr) 78px minmax(70px,1fr) auto 82px; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--stroke-2); }
+.hv-ds-row:last-child { border-bottom: none; }
+.hv-ds-name { font-size: 12.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-ds-type { font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+.hv-ds-bar { height: 6px; border-radius: 999px; background: rgba(255,255,255,0.07); overflow: hidden; }
+.hv-ds-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--blue), var(--indigo)); transition: width 0.35s ease; }
+/* near-full datastores are how a hypervisor outage usually starts */
+.hv-ds-bar i.hot { background: linear-gradient(90deg, var(--amber), var(--red)); }
+.hv-ds-nums { display: flex; align-items: baseline; justify-content: flex-end; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+.hv-ds-nums b { color: var(--ink); }
+.hv-ds-flag { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; text-align: right; white-space: nowrap; }
+.hv-ds-flag.ok { color: var(--faint); }
+.hv-ds-flag.bad { color: var(--rose); }
+
+.hv-vm-head { margin-top: 16px; }
+.hv-vm-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.hv-search { min-width: 210px; }
+.hv-monitor-bar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--glass-2); border: 1px solid var(--stroke-2); }
+.hv-hint { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.hv-monitor-bar .btn.success:disabled { opacity: 0.5; }
+
+.hv-table { margin-top: 12px; border: 1px solid var(--stroke-2); border-radius: 12px; overflow: hidden; background: rgba(255,255,255,0.02); }
+/* head inside the scrolling body: a head outside the gutter drifts column by column */
+.hv-body { max-height: 330px; overflow-y: auto; }
+.hv-row { display: grid; grid-template-columns: 24px minmax(118px,1.4fr) minmax(82px,0.9fr) 76px minmax(94px,1fr) minmax(88px,0.9fr) 132px minmax(76px,0.8fr) 116px; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--stroke-2); }
+.hv-row:last-child { border-bottom: none; }
+.hv-head { position: sticky; top: 0; z-index: 2; height: 34px; box-sizing: border-box; background: rgb(25, 30, 47); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); }
+.hv-cell { font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.hv-body .hv-row { transition: background 0.14s; }
+.hv-body .hv-row:not(.hv-head):hover { background: rgba(255,255,255,0.035); }
+.hv-body .hv-row.sel { background: rgba(96,165,250,0.09); }
+.hv-body .hv-row.tpl { opacity: 0.72; }
+.hv-name { display: flex; flex-direction: column; gap: 2px; }
+.hv-name-text { color: var(--ink); font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-spec { display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; overflow: hidden; font-family: var(--mono); font-size: 10px; color: var(--faint); white-space: nowrap; }
+.hv-tpl, .hv-tools { flex-shrink: 0; font-family: var(--font); font-size: 9.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; padding: 1px 6px; border-radius: 999px; }
+.hv-tpl { color: var(--violet); background: rgba(167,139,250,0.12); }
+.hv-tools { color: var(--amber); background: rgba(251,191,36,0.12); }
+.hv-power { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; white-space: nowrap; }
+.hv-power .dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.hv-power.on { color: var(--green); background: rgba(52,211,153,0.12); }
+.hv-power.off { color: var(--faint); background: rgba(255,255,255,0.06); }
+.hv-power.susp { color: var(--amber); background: rgba(251,191,36,0.12); }
+.hv-load { display: flex; flex-direction: column; gap: 4px; }
+.hv-load-row { display: grid; grid-template-columns: 26px minmax(24px,1fr) auto; align-items: center; gap: 6px; }
+.hv-load-row em { font-style: normal; font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; color: var(--faint); }
+.hv-load-row b { min-width: 34px; text-align: right; font-family: var(--mono); font-size: 10.5px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.hv-ip { font-family: var(--mono); font-size: 11.5px; }
+.hv-dstore { font-size: 11.5px; }
+.hv-act { display: flex; justify-content: flex-end; overflow: visible; }
+.hv-mon { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; font-size: 11px; font-weight: 700; color: var(--green); background: rgba(52,211,153,0.1); border: 1px solid rgba(52,211,153,0.28); padding: 5px 8px; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-mon svg { flex-shrink: 0; }
+.hv-add.btn.small { padding: 6px 9px; white-space: nowrap; }
+.hv-add:hover { color: #dbeafe; border-color: rgba(96,165,250,0.45); background: rgba(96,165,250,0.12); }
+.hv-empty { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 22px 14px; font-size: 12.5px; color: var(--faint); }
+.hv-empty-state { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; padding: 12px; border-radius: 12px; font-size: 12.5px; color: var(--muted); background: var(--glass-2); border: 1px dashed var(--stroke); }
+.hv-empty-state svg { color: var(--cyan); flex-shrink: 0; }
+.hv-empty-state .btn { margin-left: auto; }
+.hv-foot-note { display: flex; align-items: center; gap: 7px; margin-top: 10px; }
+
+/* the selected hypervisor target, in the history panel */
+.hv-facts { margin-top: 12px; padding: 12px 13px; border-radius: 14px; background: rgba(96,165,250,0.05); border: 1px solid rgba(96,165,250,0.2); }
+.hv-facts-head { display: flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: #bfdbfe; margin-bottom: 10px; }
+.hv-facts-head svg { color: var(--blue); flex-shrink: 0; }
+.hv-facts-src { margin-left: auto; font-family: var(--mono); font-size: 10.5px; font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-facts .hv-detail-grid { gap: 2px 16px; }
+.hv-facts .form-problem { margin: 0; }
+
+@media (max-width: 900px) {
+  .hv-form-row { grid-template-columns: 1fr; }
+  .hv-row { grid-template-columns: 24px minmax(110px,1.5fr) minmax(78px,1fr) 72px minmax(84px,0.9fr) 128px 110px; }
+  .hv-row > :nth-child(5), .hv-row > :nth-child(8) { display: none; }
+  .hv-ds-row { grid-template-columns: minmax(0,1.2fr) 66px minmax(56px,1fr) auto 76px; }
+}
+
+@media (max-width: 640px) {
+  .hv-head-actions { width: 100%; justify-content: space-between; }
+  .hv-form-row { gap: 12px; }
+  .hv-creds { grid-template-columns: 1fr; }
+  .hv-host-input .input:not(.hv-port) { font-size: 13px; }
+  .hv-status { gap: 8px 10px; padding: 10px; }
+  .hv-status .btn { padding: 6px 10px; }
+  .hv-host-meters { grid-template-columns: 1fr; }
+  .hv-ds-row { grid-template-columns: minmax(0,1fr) minmax(48px,1fr) auto; gap: 8px; }
+  .hv-ds-type, .hv-ds-flag { display: none; }
+  .hv-vm-head { flex-direction: column; align-items: stretch; }
+  .hv-vm-tools { width: 100%; }
+  .hv-search { flex: 1; min-width: 0; }
+  .hv-monitor-bar { gap: 8px; }
+  .hv-monitor-bar .btn { flex: 1; justify-content: center; }
+  .hv-hint { display: none; }
+  /* a phone keeps the three cells that decide anything: which VM, is it running, is it watched */
+  .hv-row { grid-template-columns: 20px minmax(0,1fr) 46px 74px; gap: 5px; padding: 7px 8px; }
+  .hv-row > :nth-child(3), .hv-row > :nth-child(5), .hv-row > :nth-child(6),
+  .hv-row > :nth-child(7), .hv-row > :nth-child(8) { display: none; }
+  .hv-add-label { display: none; }
+  .hv-add.btn.small { padding: 6px 7px; }
+  .hv-body .hv-act { justify-content: center; }
+  .hv-mon { padding: 5px 6px; max-width: 100%; }
 }

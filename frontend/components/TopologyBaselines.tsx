@@ -1,10 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 import {
-  compareTopologyBaseline, fetchTopologyBaselines, saveTopologyBaseline,
-  type TopologyBaseline, type TopologyChange, type TopologyComparison,
+  compareTopologyBaseline, deleteTopologyBaseline, fetchTopologyBaselines,
+  restoreTopologyBaselines, saveTopologyBaseline,
+  type DeletedTopologyBaseline, type TopologyBaseline, type TopologyChange, type TopologyComparison,
 } from "@/lib/api";
 import { download } from "@/lib/topology";
 
@@ -29,6 +31,7 @@ export default function TopologyBaselines({ canSave, dirty, busy, notify }: {
   const [report, setReport] = useState<TopologyComparison | null>(null);
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState(false);
+  const [armed, setArmed] = useState(false);
   const [error, setError] = useState("");
   const saveDisabled = loading || !canSave || dirty || busy || pending || !name.trim();
 
@@ -77,6 +80,46 @@ export default function TopologyBaselines({ canSave, dirty, busy, notify }: {
     }
   }
 
+  // The server re-inserts the snapshot under a fresh id, so the list is re-read after
+  // an undo instead of trusting the id the deleted row used to have.
+  async function restore(snapshot: DeletedTopologyBaseline) {
+    setError("");
+    try {
+      if (!(await restoreTopologyBaselines([snapshot])).restored) {
+        throw new Error(`Baseline ${snapshot.name} already exists again.`);
+      }
+      const rows = await fetchTopologyBaselines();
+      setBaselines(rows);
+      const back = rows.find((row) => row.name === snapshot.name && row.created_at === snapshot.created_at);
+      setSelected(String(back?.id ?? ""));
+      notify(`Restored baseline ${snapshot.name}`, "success");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not restore baseline.");
+    }
+  }
+
+  async function remove() {
+    if (!selected) return;
+    setPending(true);
+    setError("");
+    try {
+      const snapshot = await deleteTopologyBaseline(Number(selected));
+      const rest = baselines.filter((row) => row.id !== snapshot.id);
+      setBaselines(rest);
+      setSelected(String(rest[0]?.id ?? ""));
+      setReport(null);
+      setArmed(false);
+      notify(`Deleted baseline ${snapshot.name}`, "info", {
+        label: "Undo",
+        onClick: () => { void restore(snapshot); },
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not delete baseline.");
+    } finally {
+      setPending(false);
+    }
+  }
+
   return (
     <section className="ts-sec topo-baselines" aria-label="Topology baselines">
       <h3 className="ts-head">Baselines</h3>
@@ -92,15 +135,31 @@ export default function TopologyBaselines({ canSave, dirty, busy, notify }: {
       <div className="field">
         <label htmlFor="topology-baseline">Compare with saved map</label>
         <select id="topology-baseline" className="input" value={selected} disabled={pending || !baselines.length}
-          onChange={(event) => { setSelected(event.target.value); setReport(null); }}>
+          onChange={(event) => { setSelected(event.target.value); setReport(null); setArmed(false); }}>
           <option value="" disabled>No baseline selected</option>
           {baselines.map((row) => <option key={row.id} value={row.id}>
             {row.name} · {new Date(row.created_at * 1000).toLocaleString()}
           </option>)}
         </select>
-        <button className="btn small ghost" disabled={!selected || dirty || busy || pending} onClick={compare}>
-          Compare
-        </button>
+        <div className="ts-btn-row">
+          <button className="btn small ghost" disabled={!selected || dirty || busy || pending} onClick={compare}>
+            Compare
+          </button>
+          {selected && (armed ? (
+            <>
+              <button className="btn small danger" disabled={pending} onClick={remove}>
+                <Icon name="trash" size={14} />Confirm delete
+              </button>
+              <button className="btn small ghost" disabled={pending} onClick={() => setArmed(false)}>
+                <Icon name="x" size={14} />Cancel
+              </button>
+            </>
+          ) : (
+            <button className="btn small ghost" disabled={pending || busy} onClick={() => setArmed(true)}>
+              <Icon name="trash" size={14} />Delete baseline
+            </button>
+          ))}
+        </div>
       </div>
       {error && <p role="alert">{error}</p>}
       {report && (

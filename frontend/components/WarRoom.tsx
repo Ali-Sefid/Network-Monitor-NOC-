@@ -15,7 +15,7 @@ function statusOf(t: Target): "up" | "down" | "unknown" {
 function bigMetric(t: Target): { value: string; unit: string } {
   const s = t.latest;
   if (!s) return { value: "—", unit: "" };
-  if (t.type === "host" || t.type === "snmp") return { value: s.cpu?.toFixed(0) ?? "—", unit: "% CPU" };
+  if (t.type === "host" || t.type === "snmp" || t.type === "vmware") return { value: s.cpu?.toFixed(0) ?? "—", unit: "% CPU" };
   if (t.type === "http") return { value: s.status_code?.toString() ?? "—", unit: s.latency_ms != null ? `${s.latency_ms.toFixed(0)} ms` : "HTTP" };
   return { value: s.latency_ms?.toFixed(1) ?? "—", unit: "ms" };
 }
@@ -23,7 +23,7 @@ function bigMetric(t: Target): { value: string; unit: string } {
 function tileMetric(t: Target): string {
   const s = t.latest;
   if (!s) return "—";
-  if (t.type === "host" || t.type === "snmp") return s.cpu != null ? `${s.cpu.toFixed(0)}%` : "—";
+  if (t.type === "host" || t.type === "snmp" || t.type === "vmware") return s.cpu != null ? `${s.cpu.toFixed(0)}%` : "—";
   if (t.type === "http") return s.status_code?.toString() ?? "—";
   return s.latency_ms != null ? `${s.latency_ms.toFixed(0)}ms` : "—";
 }
@@ -74,7 +74,7 @@ export default function WarRoom({
   const spot = targets.find((t) => t.name === spotName) ?? targets[0] ?? null;
   const upCount = targets.filter((t) => t.latest?.up === 1).length;
   const downCount = targets.filter((t) => t.latest && t.latest.up === 0).length;
-  const isGauge = spot?.type === "host" || spot?.type === "snmp";
+  const isGauge = spot?.type === "host" || spot?.type === "snmp" || spot?.type === "vmware";
 
   // live clock (hydration-safe)
   useEffect(() => {

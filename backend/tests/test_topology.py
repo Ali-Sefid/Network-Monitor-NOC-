@@ -91,16 +91,20 @@ def test_baseline_api_compares_saved_documentation(temp_db):
 def test_auto_graph_builds_from_targets(temp_db):
     db.upsert_target({"name": "r1", "type": "ping", "address": "1.1.1.1"})
     db.upsert_target({"name": "sw", "type": "snmp", "address": "10.0.0.2", "transport": "mock"})
+    db.upsert_target({"name": "vm1", "type": "vmware", "address": "10.0.0.5",
+                      "kind": "vm", "moid": "vm-101"})
     g = topology.auto_graph()
     ids = {n["id"] for n in g["nodes"]}
     assert "core" in ids and "cloud" in ids
     labeled = {n["label"] for n in g["nodes"]}
-    assert {"r1", "sw"} <= labeled
+    assert {"r1", "sw", "vm1"} <= labeled
     # cloud->core plus core->each target
-    assert len(g["links"]) == 3
+    assert len(g["links"]) == 4
     sw = next(n for n in g["nodes"] if n["label"] == "sw")
     assert sw["type"] == "switch"
     assert sw["target"] == "sw"
+    # a promoted virtual machine is a compute node, not an unknown blob
+    assert next(n for n in g["nodes"] if n["label"] == "vm1")["type"] == "server"
 
 
 def test_auto_graph_merges_live_status(temp_db):
@@ -178,3 +182,48 @@ def test_auto_graph_include_discovered(temp_db):
     db.upsert_discovered_host("192.168.1.50", "printer.lan", 3.0, 1)
     g = topology.auto_graph(include_discovered=True)
     assert any(n["address"] == "192.168.1.50" for n in g["nodes"])
+
+
+def test_baseline_api_deletes_and_restores(temp_db):
+    client = TestClient(app)
+    base_url = "/api/topology/baselines"
+    node = {"id": "r", "label": "Router", "target": "Router", "type": "router"}
+    topology.save_graph({"nodes": [node], "links": []})
+    baseline = client.post(base_url, json={"name": "Handover"}).json()
+
+    deleted = client.delete(f"{base_url}/{baseline['id']}")
+    assert deleted.status_code == 200
+    assert [node["label"] for node in deleted.json()["graph"]["nodes"]] == ["Router"]
+    assert client.get(base_url).json() == []
+    assert client.delete(f"{base_url}/{baseline['id']}").status_code == 404
+    assert client.get(f"{base_url}/{baseline['id']}/compare").status_code == 404
+
+    assert client.post(f"{base_url}/restore", json={"baselines": [deleted.json()]}).json() == {"restored": 1}
+    rows = client.get(base_url).json()
+    assert [(row["name"], row["created_at"]) for row in rows] == [(baseline["name"], baseline["created_at"])]
+    # Undoing twice cannot invent a second row for the same baseline.
+    assert client.post(f"{base_url}/restore", json={"baselines": [deleted.json()]}).json() == {"restored": 0}
+    assert len(client.get(base_url).json()) == 1
+    assert client.post(f"{base_url}/restore", json={}).status_code == 422
+
+
+def test_baseline_undo_survives_a_reused_id(temp_db):
+    client = TestClient(app)
+    base_url = "/api/topology/baselines"
+    topology.save_graph({"nodes": [{"id": "r", "label": "Router"}], "links": []})
+    first = client.post(base_url, json={"name": "First"}).json()
+    snapshot = client.delete(f"{base_url}/{first['id']}").json()
+
+    topology.save_graph({"nodes": [{"id": "s", "label": "Switch"}], "links": []})
+    second = client.post(base_url, json={"name": "Second"}).json()
+    # Deleting the only row frees its id, so the next save takes it and the undo must not.
+    assert second["id"] == first["id"]
+    assert client.post(f"{base_url}/restore", json={"baselines": [snapshot]}).json() == {"restored": 1}
+
+    rows = client.get(base_url).json()
+    assert [(row["name"], row["created_at"]) for row in rows] == [
+        (second["name"], second["created_at"]), (first["name"], first["created_at"])]
+    restored_id = next(row["id"] for row in rows if row["name"] == "First")
+    # The restored row keeps its own map, so comparing it still reports the switch as new.
+    report = client.get(f"{base_url}/{restored_id}/compare").json()
+    assert sorted(change["action"] for change in report["changes"]) == ["added", "removed"]

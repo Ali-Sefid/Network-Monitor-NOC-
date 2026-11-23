@@ -5,4 +5,7 @@ psutil>=6.1.1
 pydantic>=2.12.0
 pydantic-settings>=2.7.1
 pysnmp>=7.0.0
+# vSphere SOAP client for ESXi/vCenter inventory (app/vmware.py — read-only calls).
+# Pure-stdlib, so it adds no transitive dependencies to the image.
+pyvmomi>=9.1.1.0
 pytest>=8.3.4

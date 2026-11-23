@@ -16,6 +16,7 @@ from . import discovery
 from . import lldp
 from . import nmap_scan
 from . import notifications
+from . import vmware
 from .api import router
 from .config import settings
 from .scheduler import collection_loop
@@ -40,6 +41,7 @@ async def lifespan(app: FastAPI):
         await nmap_scan.shutdown()
         await cdp.shutdown()
         await lldp.shutdown()
+        await vmware.shutdown()
         notifications.shutdown()
 
 

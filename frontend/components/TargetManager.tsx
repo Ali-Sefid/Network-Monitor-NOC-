@@ -99,6 +99,8 @@ export default function TargetManager({
   const customOn = Boolean(form.custom_oids);
   // A stored OID stays editable while the toggle is off, so it can be fixed or cleared.
   const oidFields = customOn || Boolean(form.cpu_oid?.trim() || form.mem_oid?.trim());
+  // A hypervisor target is inventory-derived: its vSphere identity is not typed by hand.
+  const isHv = form.type === "vmware";
 
   const startEdit = (t: Target) => {
     setEditing(t.name);
@@ -110,6 +112,8 @@ export default function TargetManager({
       v3_auth_key: t.v3_auth_key, v3_priv_protocol: t.v3_priv_protocol ?? "none",
       v3_priv_key: t.v3_priv_key,
       custom_oids: t.custom_oids ?? false, cpu_oid: t.cpu_oid ?? "", mem_oid: t.mem_oid ?? "",
+      kind: t.kind, moid: t.moid, instance_uuid: t.instance_uuid,
+      hypervisor: t.hypervisor, vm_name: t.vm_name,
     });
     setError(null);
   };
@@ -225,16 +229,35 @@ export default function TargetManager({
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="tm-type">Type</label>
-                  <select id="tm-type" className="select" value={form.type} onChange={(e) => set({ type: e.target.value as TargetType })}>
+                  <select id="tm-type" className="select" value={form.type} disabled={isHv}
+                    onChange={(e) => set({ type: e.target.value as TargetType })}>
                     {TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
+                    {isHv && <option value="vmware">vmware (hypervisor)</option>}
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="tm-addr">{form.type === "host" ? "Address (ignored for host)" : form.type === "service" ? "Host / IP" : "Address / IP / URL"}</label>
-                  <input id="tm-addr" className="input" value={form.address} onChange={(e) => set({ address: e.target.value })}
+                  <label htmlFor="tm-addr">{form.type === "host" ? "Address (ignored for host)" : form.type === "service" ? "Host / IP" : form.type === "vmware" ? "Hypervisor endpoint (read-only)" : "Address / IP / URL"}</label>
+                  <input id="tm-addr" className="input" value={form.address} disabled={isHv}
+                    onChange={(e) => set({ address: e.target.value })}
                     placeholder={form.type === "http" ? "https://…" : "192.168.1.1"} />
                 </div>
               </div>
+              {isHv && (
+                <div className="tm-hv">
+                  <div className="tm-hv-grid">
+                    <div><span>Object</span><b>{form.kind === "host" ? "ESXi host" : "Virtual machine"}</b></div>
+                    <div><span>Managed object</span><b className="mono">{form.moid || "—"}</b></div>
+                    {form.vm_name && <div><span>vSphere name</span><b>{form.vm_name}</b></div>}
+                    {form.hypervisor && <div><span>Runs on</span><b>{form.hypervisor}</b></div>}
+                    {form.instance_uuid && <div><span>Instance UUID</span><b className="mono">{form.instance_uuid}</b></div>}
+                  </div>
+                  <p className="hint-text">
+                    <Icon name="info" size={14} />
+                    This target was promoted from the hypervisor inventory, so only its display name is edited here —
+                    the vSphere identity and endpoint are re-read from Discover › Hypervisor.
+                  </p>
+                </div>
+              )}
               {form.type === "service" && (
                 <div className="field">
                   <label htmlFor="tm-svc-port">Port</label>

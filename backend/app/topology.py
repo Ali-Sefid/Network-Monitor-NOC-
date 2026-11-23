@@ -25,7 +25,8 @@ INVENTORY_FIELDS = {"site": 120, "vlan": 80, "role": 120, "owner": 120,
                     "serial_number": 120, "notes": 2000}
 
 # Map a monitored target type to a device shape on the map.
-_TARGET_DEVICE = {"ping": "generic", "http": "cloud", "host": "server", "snmp": "switch", "service": "service"}
+_TARGET_DEVICE = {"ping": "generic", "http": "cloud", "host": "server", "snmp": "switch",
+                  "service": "service", "vmware": "server"}
 
 # CDP and LLDP both report a capability list; the first match wins, so a device
 # that is both a Bridge and a Router is drawn as a router.

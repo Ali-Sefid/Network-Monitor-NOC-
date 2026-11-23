@@ -19,6 +19,7 @@ from . import ranges
 from . import runtime
 from . import snmp
 from . import topology
+from . import vmware
 from .targets import validate_target
 
 router = APIRouter(prefix="/api")
@@ -45,6 +46,9 @@ def health():
 SNMP_SECRETS = ("community", "v3_auth_key", "v3_priv_key")
 SNMP_CONFIG = ("transport", "protocol", "port", "v3_user", "v3_auth_protocol",
                "v3_priv_protocol", *SNMP_SECRETS)
+# A hypervisor target points at a vSphere managed object; renaming it must not
+# orphan it from that object.
+VMWARE_CONFIG = ("kind", "moid", "instance_uuid", "hypervisor", "vm_name")
 
 DELETED_TARGET_KEEP = 20
 _deleted_targets: dict[str, dict] = {}
@@ -144,6 +148,10 @@ def update_target(name: str, payload: dict):
     # credentials: anything the caller left out keeps its stored value.
     if (body.get("type") or existing.get("type")) == "snmp":
         for field in SNMP_CONFIG:
+            if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
+                body[field] = existing[field]
+    if (body.get("type") or existing.get("type")) == "vmware":
+        for field in VMWARE_CONFIG:
             if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
                 body[field] = existing[field]
     try:
@@ -533,6 +541,91 @@ def restore_lldp(payload: dict):
     return {"restored": db.restore_lldp_neighbors([n for n in rows if isinstance(n, dict)])}
 
 
+# --- Hypervisor monitoring (ESXi / vCenter, read-only over the vSphere API) ---
+
+class VMwareConnectPayload(BaseModel):
+    host: str
+    port: int | None = None
+    user: str = ""
+    password: str = ""
+    approve: str | None = None
+    mock: bool = False
+    monitor_hosts: bool = False
+
+
+class VMwareMonitorPayload(BaseModel):
+    moids: list[str]
+
+
+class VMwareRefreshPayload(BaseModel):
+    mock: bool | None = None
+
+
+@router.post("/vmware/connect")
+async def vmware_connect(payload: VMwareConnectPayload):
+    """Add or re-check one ESXi / vCenter management endpoint.
+
+    A first contact never logs in: it returns the SHA-256 fingerprint and waits for
+    `approve` to carry the operator's decision, because vSphere certificates are
+    self-signed and a saved credential must not go to an unverified peer.
+    """
+    try:
+        return await vmware.connect(
+            payload.host, payload.port, payload.user, payload.password,
+            approve=payload.approve, mock=payload.mock,
+            monitor_hosts=payload.monitor_hosts)
+    except vmware.VMwareError as exc:
+        # 200 + a diagnosis, like the OID explorer: the reason is the useful part.
+        return {"status": "failed", **exc.as_dict()}
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.get("/vmware")
+def get_vmware():
+    """Endpoint state, the last inventory read, and any refresh in progress."""
+    return vmware.get_inventory()
+
+
+@router.post("/vmware/refresh")
+async def start_vmware_refresh(payload: VMwareRefreshPayload | None = None):
+    try:
+        return await vmware.start_refresh(mock=payload.mock if payload else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.post("/vmware/refresh/cancel")
+async def cancel_vmware_refresh():
+    # async so the cancel lands on the event loop that owns the read task.
+    return await vmware.cancel()
+
+
+@router.post("/vmware/vms/monitor")
+def monitor_vmware_vms(payload: VMwareMonitorPayload):
+    """Promote picked VMs to targets, so alerts/uptime/history/topology cover them."""
+    try:
+        return vmware.monitor_vms(payload.moids)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.delete("/vmware")
+def delete_vmware(remove_targets: bool = True):
+    """Forget the endpoint. `remove_targets` also drops the hypervisor targets it owns —
+    without a login they can only ever read as down."""
+    return vmware.disconnect(remove_targets=remove_targets)
+
+
+@router.post("/vmware/restore")
+def restore_vmware():
+    """Undo a disconnect from the server-side tombstone. There is no body on purpose:
+    the forgotten row holds the vSphere password, which must never cross the wire."""
+    return vmware.restore()
+
+
 # --- Topology / rack map ---
 
 @router.get("/topology")
@@ -582,6 +675,23 @@ def compare_topology_baseline(baseline_id: int):
     if report is None:
         raise HTTPException(status_code=404, detail="Unknown topology baseline")
     return report
+
+
+@router.delete("/topology/baselines/{baseline_id}")
+def delete_topology_baseline(baseline_id: int):
+    """Delete a baseline, returning the row so the UI can offer a one-click undo."""
+    snapshot = db.delete_topology_baseline(baseline_id)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Unknown topology baseline")
+    return snapshot
+
+
+@router.post("/topology/baselines/restore")
+def restore_topology_baselines(payload: dict):
+    rows = payload.get("baselines")
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=422, detail="Expected {'baselines': [...]} from a deleted baseline.")
+    return {"restored": db.restore_topology_baselines([b for b in rows if isinstance(b, dict)])}
 
 
 class NeighborImportPayload(BaseModel):

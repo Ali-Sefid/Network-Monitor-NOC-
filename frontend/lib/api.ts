@@ -1,6 +1,6 @@
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
-export type TargetType = "ping" | "http" | "host" | "snmp" | "service";
+export type TargetType = "ping" | "http" | "host" | "snmp" | "service" | "vmware";
 
 export interface SnmpInterface {
   index: number;
@@ -35,6 +35,48 @@ export interface ServiceExtra {
   port: number;
 }
 
+/** What a hypervisor poll adds to a sample: the vSphere object it read, plus its state. */
+export interface VmwareExtra {
+  kind: "vm" | "host";
+  mode?: string;
+  moid: string;
+  hypervisor?: string;
+  vm_name?: string;
+  host?: string;
+  connection_state?: string;
+  maintenance?: boolean;
+  power_state?: string;
+  guest_state?: string;
+  guest_hostname?: string;
+  guest_os?: string;
+  tools_status?: string;
+  tools_running?: string;
+  ip?: string;
+  ips?: string[];
+  cpu_pct?: number | null;
+  cpu_cores?: number | null;
+  cpu_mhz?: number | null;
+  cpu_usage_ghz?: number | null;
+  cpu_usage_mhz?: number | null;
+  cpu_capacity_ghz?: number | null;
+  mem_pct?: number | null;
+  mem_mb?: number | null;
+  mem_usage_mb?: number | null;
+  mem_total_mb?: number | null;
+  ballooned_mb?: number | null;
+  swapped_mb?: number | null;
+  vm_count?: number | null;
+  uptime_seconds?: number | null;
+  version?: string;
+  build?: string;
+  model?: string;
+  datastore?: string;
+  tools_warning?: string;
+  error?: string;
+  error_kind?: string;
+  hint?: string;
+}
+
 export interface Sample {
   ts: number;
   up: number;
@@ -42,7 +84,7 @@ export interface Sample {
   status_code: number | null;
   cpu: number | null;
   mem: number | null;
-  extra?: SnmpExtra | ServiceExtra | null;
+  extra?: SnmpExtra | ServiceExtra | VmwareExtra | null;
 }
 
 export interface SnmpConfig {
@@ -61,7 +103,16 @@ export interface SnmpConfig {
   mem_oid?: string;
 }
 
-export interface Target extends SnmpConfig {
+export interface VmwareConfig {
+  /** The object is read through the endpoint's session, so address is the ESXi/vCenter host. */
+  kind?: "vm" | "host";
+  moid?: string;
+  instance_uuid?: string;
+  hypervisor?: string;
+  vm_name?: string;
+}
+
+export interface Target extends SnmpConfig, VmwareConfig {
   name: string;
   type: TargetType;
   address: string;
@@ -71,7 +122,7 @@ export interface Target extends SnmpConfig {
   latest: Sample | null;
 }
 
-export interface TargetInput extends SnmpConfig {
+export interface TargetInput extends SnmpConfig, VmwareConfig {
   name: string;
   type: TargetType;
   address: string;
@@ -447,6 +498,206 @@ export const clearLLDP = () => send<{ neighbors: LLDPNeighbor[] }>("DELETE", "/a
 export const restoreLLDP = (neighbors: LLDPNeighbor[]) =>
   send<{ restored: number }>("POST", "/api/discovery/lldp/neighbors/restore", { neighbors });
 
+// --- Hypervisor monitoring (ESXi / vCenter, read-only over the vSphere API) ---
+
+export interface HypervisorHost {
+  moid: string;
+  name: string;
+  connection_state: string;
+  maintenance: boolean;
+  product: string;
+  api_type: string;
+  version: string;
+  build: string;
+  model: string;
+  vendor: string;
+  cpu_packages: number | null;
+  cpu_cores: number | null;
+  cpu_threads: number | null;
+  cpu_mhz: number | null;
+  cpu_capacity_ghz: number | null;
+  cpu_usage_mhz: number | null;
+  cpu_usage_ghz: number | null;
+  cpu_pct: number | null;
+  mem_total_mb: number | null;
+  mem_usage_mb: number | null;
+  mem_pct: number | null;
+  ballooned_mb: number | null;
+  swapped_mb: number | null;
+  compressed_mb: number | null;
+  uptime_seconds: number | null;
+  vm_moids: string[];
+  vm_count: number;
+}
+
+export interface HypervisorVm {
+  moid: string;
+  instance_uuid: string;
+  name: string;
+  host: string;
+  host_moid: string;
+  power_state: string;
+  connection_state: string;
+  template: boolean;
+  guest_os: string;
+  guest_state: string;
+  guest_hostname: string;
+  ips: string[];
+  networks: string[];
+  tools_status: string;
+  tools_running: string;
+  cpu_cores: number | null;
+  cpu_usage_mhz: number | null;
+  cpu_pct: number | null;
+  mem_mb: number | null;
+  mem_usage_mb: number | null;
+  mem_pct: number | null;
+  ballooned_mb: number | null;
+  swapped_mb: number | null;
+  uptime_seconds: number | null;
+  committed_gb: number | null;
+  datastores: string[];
+  datastore: string;
+}
+
+export interface HypervisorDatastore {
+  moid: string;
+  name: string;
+  type: string;
+  capacity_gb: number | null;
+  free_gb: number | null;
+  used_gb: number | null;
+  used_pct: number | null;
+  accessible: boolean;
+}
+
+export interface HypervisorAbout {
+  api_type?: string;
+  name?: string;
+  full_name?: string;
+  vendor?: string;
+  version?: string;
+  build?: string;
+  instance_uuid?: string;
+}
+
+export interface HypervisorInventory {
+  collected_at: number;
+  api_type: string;
+  about: HypervisorAbout;
+  hosts: HypervisorHost[];
+  vms: HypervisorVm[];
+  datastores: HypervisorDatastore[];
+  stats: {
+    hosts: number;
+    vms: number;
+    powered_on: number;
+    powered_off: number;
+    templates: number;
+    datastores: number;
+    storage_used_gb: number;
+    cpu_cores: number;
+    cpu_threads: number;
+    mem_total_mb: number;
+    mem_usage_mb: number;
+  };
+  monitored?: Record<string, string>;
+}
+
+/** The stored endpoint. `password` is always blank; `password_set` says whether one is held. */
+export interface HypervisorConnection {
+  host: string;
+  port: number;
+  user: string;
+  password?: string;
+  password_set?: boolean;
+  pin?: string;
+  pin_approved_at?: number;
+  mode: "live" | "mock";
+  monitor_hosts?: boolean;
+  api_type?: string;
+  product?: string;
+  version?: string;
+  build?: string;
+  connected_at?: number;
+}
+
+export interface HypervisorRefresh {
+  id: number;
+  host: string;
+  status: ScanStatus;
+  phase: string;
+  mode: "live" | "mock";
+  hosts: number;
+  vms: number;
+  api_type: string;
+  started_at: number;
+  finished_at: number | null;
+  error: string | null;
+  error_kind?: string;
+  hint?: string;
+}
+
+export interface HypervisorState {
+  configured: boolean;
+  connected: boolean;
+  detected: string;
+  mode: string;
+  connection: HypervisorConnection | null;
+  refresh: HypervisorRefresh | null;
+  inventory: HypervisorInventory | null;
+  monitored: Record<string, string>;
+}
+
+/** One of three shapes: connected, waiting for a fingerprint approval, or a diagnosis. */
+export interface HypervisorConnectResult {
+  status: "connected" | "needs_approval" | "failed";
+  detected?: string;
+  connection?: HypervisorConnection;
+  about?: HypervisorAbout;
+  inventory?: HypervisorInventory;
+  host?: string;
+  port?: number;
+  fingerprint?: string;
+  sha256?: string;
+  algorithm?: string;
+  tls_version?: string;
+  certificate_pem?: string;
+  error?: string;
+  error_kind?: string;
+  hint?: string;
+}
+
+export interface HypervisorMonitorResult {
+  created: string[];
+  updated: string[];
+  refused: string[];
+  targets: string[];
+}
+
+export interface HypervisorDisconnectResult {
+  connection: HypervisorConnection | null;
+  targets: { name: string; type: string; address: string; kind?: string; moid?: string }[];
+  remove_targets: boolean;
+}
+
+export const fetchHypervisor = () => get<HypervisorState>("/api/vmware");
+export const connectHypervisor = (opts: {
+  host: string; port?: number | null; user?: string; password?: string;
+  approve?: string | null; mock?: boolean; monitor_hosts?: boolean;
+}) => send<HypervisorConnectResult>("POST", "/api/vmware/connect", opts);
+export const refreshHypervisor = (mock?: boolean) =>
+  send<HypervisorRefresh>("POST", "/api/vmware/refresh", { mock });
+export const cancelHypervisorRefresh = () =>
+  send<HypervisorRefresh | null>("POST", "/api/vmware/refresh/cancel");
+export const monitorHypervisorVms = (moids: string[]) =>
+  send<HypervisorMonitorResult>("POST", "/api/vmware/vms/monitor", { moids });
+export const disconnectHypervisor = (removeTargets = true) =>
+  send<HypervisorDisconnectResult>("DELETE", `/api/vmware?remove_targets=${removeTargets}`);
+/** Undo a disconnect server-side — the tombstone holds the vSphere password, so it never travels. */
+export const restoreHypervisor = () =>
+  send<{ restored: number; targets: number }>("POST", "/api/vmware/restore");
+
 // --- Topology / rack map ---
 
 export type TopoNodeType =
@@ -500,6 +751,12 @@ export const saveTopologyBaseline = (name: string) =>
   send<TopologyBaseline>("POST", "/api/topology/baselines", { name });
 export const compareTopologyBaseline = (id: number) =>
   get<TopologyComparison>(`/api/topology/baselines/${id}/compare`);
+/** A deleted baseline comes back whole so the undo can put the exact map back. */
+export type DeletedTopologyBaseline = TopologyBaseline & { graph: TopoGraph };
+export const deleteTopologyBaseline = (id: number) =>
+  send<DeletedTopologyBaseline>("DELETE", `/api/topology/baselines/${id}`);
+export const restoreTopologyBaselines = (rows: DeletedTopologyBaseline[]) =>
+  send<{ restored: number }>("POST", "/api/topology/baselines/restore", { baselines: rows });
 
 export const fetchTopology = () => get<TopoGraph>("/api/topology");
 export const saveTopology = (g: TopoGraph) => send<TopoGraph>("PUT", "/api/topology", g);

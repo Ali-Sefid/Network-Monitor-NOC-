@@ -1,10 +1,10 @@
-import type { ServiceExtra, SnmpExtra, Target } from "@/lib/api";
+import type { ServiceExtra, SnmpExtra, Target, VmwareExtra } from "@/lib/api";
 import Icon, { TYPE_ICON } from "@/components/Icon";
 
 function primaryMetric(t: Target): { value: string; unit: string } {
   const s = t.latest;
   if (!s) return { value: "—", unit: "" };
-  if (t.type === "host" || t.type === "snmp") return { value: s.cpu?.toFixed(0) ?? "—", unit: "% CPU" };
+  if (t.type === "host" || t.type === "snmp" || t.type === "vmware") return { value: s.cpu?.toFixed(0) ?? "—", unit: "% CPU" };
   if (t.type === "http") return { value: s.status_code?.toString() ?? "—", unit: s.latency_ms ? `${s.latency_ms.toFixed(0)}ms` : "" };
   return { value: s.latency_ms?.toFixed(1) ?? "—", unit: "ms" };
 }
@@ -27,10 +27,22 @@ function snmpDetail(t: Target): string | null {
   return [uptime, `${up}/${ports.length} ports up`].filter(Boolean).join(" · ");
 }
 
-function snmpFailure(t: Target): SnmpExtra | null {
-  if (t.type !== "snmp") return null;
-  const extra = t.latest?.extra as SnmpExtra | null | undefined;
+/** A failed poll always says why — the same rule SNMP and hypervisor targets follow. */
+function pollFailure(t: Target): SnmpExtra | VmwareExtra | null {
+  const extra = t.latest?.extra as (SnmpExtra | VmwareExtra | null | undefined);
   return extra?.error ? extra : null;
+}
+
+function hypervisorDetail(t: Target): string | null {
+  if (t.type !== "vmware") return null;
+  const extra = t.latest?.extra as VmwareExtra | null | undefined;
+  if (!extra || extra.error) return null;
+  if (extra.kind === "host") {
+    const vms = extra.vm_count != null ? `${extra.vm_count} VMs` : "";
+    return [extra.hypervisor || t.address, vms, extra.maintenance ? "maintenance" : ""].filter(Boolean).join(" · ");
+  }
+  const off = extra.power_state && extra.power_state !== "poweredOn" ? extra.power_state : "";
+  return [extra.host, extra.ip || off].filter(Boolean).join(" · ") || null;
 }
 
 function serviceDetail(t: Target): string | null {
@@ -75,9 +87,9 @@ export default function TargetCard({
   const s = target.latest;
   const status = !s ? "unknown" : s.up ? "up" : "down";
   const metric = primaryMetric(target);
-  const failure = snmpFailure(target);
-  const detail = snmpDetail(target) ?? serviceDetail(target);
-  const isGauge = target.type === "host" || target.type === "snmp";
+  const failure = pollFailure(target);
+  const detail = hypervisorDetail(target) ?? snmpDetail(target) ?? serviceDetail(target);
+  const isGauge = target.type === "host" || target.type === "snmp" || target.type === "vmware";
 
   return (
     <div

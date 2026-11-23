@@ -96,4 +96,5 @@ export const TYPE_ICON: Record<string, IconName> = {
   host: "server",
   snmp: "network",
   service: "zap",
+  vmware: "box",
 };

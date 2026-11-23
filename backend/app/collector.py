@@ -6,6 +6,7 @@ Check types, all runnable without special hardware or admin rights:
   * host  -> local machine CPU / memory via psutil
   * snmp  -> device health (name/uptime/CPU/interfaces) via SNMP; mock-first (see snmp.py)
   * service -> TCP port reachability + connect latency (SSH/HTTPS/DB/... any open port)
+  * vmware -> an ESXi host or a virtual machine, read over the vSphere API (see vmware.py)
 """
 import platform
 import re
@@ -17,6 +18,7 @@ import httpx
 import psutil
 
 from .snmp import poll_snmp
+from .vmware import poll_target as poll_vmware
 
 _SYSTEM = platform.system()
 # Matches "time=12.3 ms", "time<1ms", "time=12ms" across Windows/Linux/macOS.
@@ -94,6 +96,8 @@ def collect_target(target: dict) -> dict:
         sample.update(up=True, cpu=cpu, mem=mem)
     elif kind == "snmp":
         sample.update(poll_snmp(target))
+    elif kind == "vmware":
+        sample.update(poll_vmware(target))
     elif kind == "service":
         port = int(target.get("port", 443))
         up, latency = tcp_check(address, port)

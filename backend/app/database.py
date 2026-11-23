@@ -286,6 +286,34 @@ def set_notification_config(config: dict) -> None:
         )
 
 
+# --- Single-key JSON blobs (the VMware connection + last inventory live here) ---
+
+def read_json_key(key: str):
+    """Decoded value of one `settings` row, or None when unset or unreadable."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value"])
+    except json.JSONDecodeError:
+        return None
+
+
+def write_json_key(key: str, value) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, json.dumps(value)),
+        )
+
+
+def drop_json_key(key: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM settings WHERE key=?", (key,))
+
+
 # --- Notification delivery log ---
 
 def log_notification(channel: str, target: str, kind: str, message: str, ok: bool, detail: str = "") -> None:
@@ -931,9 +959,11 @@ def insert_topology_baseline(name: str, graph: dict) -> dict:
 
 
 def list_topology_baselines() -> list[dict]:
+    # Ordered by save time, not id: a restored or id-reused row is not necessarily the
+    # newest, and the UI labels each row with its timestamp.
     with get_conn() as conn:
         return [dict(row) for row in conn.execute(
-            "SELECT id, name, created_at FROM topology_baselines ORDER BY id DESC"
+            "SELECT id, name, created_at FROM topology_baselines ORDER BY created_at DESC, id DESC"
         )]
 
 
@@ -945,3 +975,44 @@ def get_topology_baseline(baseline_id: int) -> dict | None:
     if row is None:
         return None
     return {**dict(row), "graph": json.loads(row["graph"])}
+
+
+def delete_topology_baseline(baseline_id: int) -> dict | None:
+    """Drop one baseline, handing the whole row back so the UI can undo the delete."""
+    snapshot = get_topology_baseline(baseline_id)
+    if snapshot is None:
+        return None
+    with get_conn() as conn:
+        conn.execute("DELETE FROM topology_baselines WHERE id=?", (baseline_id,))
+    return snapshot
+
+
+def restore_topology_baselines(baselines: list[dict]) -> int:
+    """Put deleted baselines back, keeping their original names and timestamps.
+
+    The row is inserted without an id on purpose: SQLite reuses the id of a deleted
+    baseline, so a newer save may already own it. Identity is the saved content, which
+    also stops a second undo from duplicating the same baseline.
+    """
+    restored = 0
+    with get_conn() as conn:
+        for b in baselines:
+            name = str(b.get("name") or "").strip()
+            graph = b.get("graph")
+            if not name or not isinstance(graph, dict):
+                continue
+            created_at = b.get("created_at")
+            if not isinstance(created_at, (int, float)) or created_at <= 0:
+                created_at = time.time()
+            payload = json.dumps(graph)
+            if conn.execute(
+                "SELECT 1 FROM topology_baselines WHERE name=? AND created_at=? AND graph=? LIMIT 1",
+                (name, created_at, payload),
+            ).fetchone():
+                continue
+            conn.execute(
+                "INSERT INTO topology_baselines(name, created_at, graph) VALUES(?, ?, ?)",
+                (name, created_at, payload),
+            )
+            restored += 1
+    return restored

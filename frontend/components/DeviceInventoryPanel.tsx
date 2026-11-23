@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Icon from "@/components/Icon";
 import type { DeviceInventory, InventoryField, TopoGraph, TopoNode } from "@/lib/api";
 
 const fields: ReadonlyArray<{ key: InventoryField; label: string; maxLength: number }> = [
@@ -27,24 +28,28 @@ export default function DeviceInventoryPanel({ graph, selected, busy, onSelect, 
       .join(" ").toLowerCase();
     return words.every((word) => text.includes(word));
   });
+  // Keep the edited device in the list even when a filter hides it, otherwise the
+  // select falls back to "nothing selected" while the fields below still write to it.
+  const listed = selected && !matches.some((node) => node.id === selected.id)
+    ? [selected, ...matches] : matches;
 
   return (
     <section className="ts-sec topo-inventory" aria-labelledby="device-inventory-heading">
       <h3 className="ts-head" id="device-inventory-heading">Device inventory</h3>
       {graph.nodes.length === 0 ? <p>Add a device to the map to document it.</p> : (
         <>
-          <div className="field">
-            <label htmlFor="inventory-search">Find a device</label>
-            <input className="input" id="inventory-search" value={search} type="search"
-              onChange={(event) => setSearch(event.target.value)} />
-          </div>
+          <label className="search inv-search">
+            <Icon name="search" size={15} />
+            <input id="inventory-search" value={search} placeholder="Search name, address, VLAN, owner…"
+              aria-label="Find a device" onChange={(event) => setSearch(event.target.value)} />
+          </label>
           <div className="field">
             <label htmlFor="inventory-device">Inventory device ({matches.length})</label>
             <select className="select" id="inventory-device"
-              value={matches.some((node) => node.id === selected?.id) ? selected?.id : ""}
+              value={listed.some((node) => node.id === selected?.id) ? selected?.id : ""}
               onChange={(event) => onSelect(event.target.value)}>
-              <option value="" disabled>{matches.length ? "Select a device" : "No matching devices"}</option>
-              {matches.map((node) => (
+              <option value="" disabled>{listed.length ? "Select a device" : "No matching devices"}</option>
+              {listed.map((node) => (
                 <option key={node.id} value={node.id}>
                   {node.label}{node.address && node.address !== node.label ? ` · ${node.address}` : ""}
                 </option>

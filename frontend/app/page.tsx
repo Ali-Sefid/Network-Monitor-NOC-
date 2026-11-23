@@ -5,6 +5,7 @@ import AlertsPanel from "@/components/AlertsPanel";
 import BandwidthChart from "@/components/BandwidthChart";
 import Discovery from "@/components/Discovery";
 import HistoryChart from "@/components/HistoryChart";
+import HypervisorFacts from "@/components/HypervisorFacts";
 import Notifications from "@/components/Notifications";
 import SnmpExplorer from "@/components/SnmpExplorer";
 import TargetCard from "@/components/TargetCard";
@@ -21,7 +22,7 @@ import {
 } from "@/lib/api";
 
 const POLL_MS = 5000;
-const FILTERS: ("all" | TargetType)[] = ["all", "ping", "http", "host", "snmp", "service"];
+const FILTERS: ("all" | TargetType)[] = ["all", "ping", "http", "host", "snmp", "service", "vmware"];
 const WINDOWS = [15, 60, 360] as const;
 type SortKey = "name" | "status" | "latency";
 
@@ -118,7 +119,7 @@ export default function Dashboard() {
   const downCount = targets.filter((t) => t.latest && t.latest.up === 0).length;
   const typeCount = new Set(targets.map((t) => t.type)).size;
   const selectedTarget = targets.find((t) => t.name === selected);
-  const isHostChart = selectedTarget?.type === "host" || selectedTarget?.type === "snmp";
+  const isHostChart = selectedTarget?.type === "host" || selectedTarget?.type === "snmp" || selectedTarget?.type === "vmware";
 
   const latencyStats = useMemo(() => {
     const vals = history.map((s) => s.latency_ms).filter((v): v is number => v != null);
@@ -283,6 +284,7 @@ export default function Dashboard() {
             </>
           )}
           <HistoryChart samples={history} type={selectedTarget?.type ?? "ping"} />
+          {selectedTarget?.type === "vmware" && <HypervisorFacts target={selectedTarget} />}
           {!isHostChart && latencyStats && (
             <div className="lat-stats">
               <span><em>min</em>{latencyStats.min.toFixed(1)} ms</span>

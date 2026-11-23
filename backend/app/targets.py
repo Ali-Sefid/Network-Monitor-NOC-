@@ -4,6 +4,7 @@ The database is the source of truth at runtime (edited via the API/UI). The TOML
 file is only used to seed an empty database on first launch.
 """
 import logging
+import re
 import tomllib
 from pathlib import Path
 
@@ -12,8 +13,12 @@ from .snmp import AUTH_PROTOCOLS, PRIV_PROTOCOLS, SNMP_PROTOCOLS, normalize_oid
 
 log = logging.getLogger("targets")
 
-ALLOWED_TYPES = ("ping", "http", "host", "snmp", "service")
+ALLOWED_TYPES = ("ping", "http", "host", "snmp", "service", "vmware")
 ALLOWED_SNMP_TRANSPORTS = ("mock", "pysnmp")
+ALLOWED_VMWARE_KINDS = ("vm", "host")
+
+# vSphere managed-object ids are short and typed: vm-1234, host-9, datastore-1.
+_MOID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:-[\w.:@+]+)+$")
 
 DEFAULT_TARGETS = [
     {"name": "Cloudflare DNS", "type": "ping", "address": "1.1.1.1"},
@@ -100,6 +105,25 @@ def validate_target(raw: dict) -> dict:
         if not 1 <= port <= 65535:
             raise ValueError("Service port must be between 1 and 65535.")
         cleaned["port"] = port
+    if kind == "vmware":
+        # A hypervisor object has no address the poller can reach on its own: `address`
+        # is the ESXi/vCenter endpoint that owns it, and the object is read through that
+        # endpoint's session by its vSphere managed-object id.
+        subtype = raw.get("kind")
+        if subtype not in ALLOWED_VMWARE_KINDS:
+            raise ValueError("Hypervisor target kind must be one of: "
+                             + ", ".join(ALLOWED_VMWARE_KINDS) + ".")
+        moid = str(raw.get("moid") or "").strip()
+        if not _MOID_RE.match(moid):
+            raise ValueError("Hypervisor targets need the vSphere managed-object id "
+                             "shown in the inventory (for example vm-1234 or host-9).")
+        cleaned["kind"] = subtype
+        cleaned["moid"] = moid
+        # instance_uuid is copied from the inventory, never typed, and vSphere writes
+        # it in several shapes — so it is length-bounded rather than pattern-checked.
+        cleaned["instance_uuid"] = str(raw.get("instance_uuid") or "").strip()[:80]
+        for field in ("hypervisor", "vm_name"):
+            cleaned[field] = str(raw.get(field) or "").strip()[:200]
     return cleaned
 
 

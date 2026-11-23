@@ -1,0 +1,1384 @@
+"""Tests for ESXi / vCenter monitoring: a fake vSphere object graph, no network.
+
+pyVmomi is used for its type model only. SmartConnect, the TLS handshake and every
+SOAP call are replaced, so nothing here opens a socket to a management interface
+(AGENTS.md §7). The fake content returns property pages in the shape a real
+hypervisor sends, which is what lets the live read path be tested at all.
+"""
+import asyncio
+import hashlib
+import json
+import socket
+import ssl
+import time
+
+import pytest
+from pyVmomi import vim
+
+from app import database as db
+from app import vmware
+from app.collector import collect_target
+from app.config import settings
+from app.targets import validate_target
+
+SECRET = "sup3r-s3cret-pw"
+
+
+@pytest.fixture(autouse=True)
+def temp_db(tmp_path, monkeypatch):
+    """Every test here touches the connection row, so none may see the real database."""
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "vmware.db"))
+    db.init_db()
+    _reset()
+    yield
+    _reset()
+
+
+def _reset():
+    """Module globals are per-process: a leaked session or task would poison the next test."""
+    vmware._session.update(si=None, stamp="")
+    vmware._state = None
+    vmware._task = None
+    vmware._cancel = None
+    vmware._forgotten = None
+
+
+# --- fake vSphere -------------------------------------------------------------------
+
+class _Bag:
+    """Object with arbitrary attributes — stands in for any vSphere data object."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class FakeStub:
+    """ServiceInstance stub: ManagedObject constructors only store it."""
+
+
+class FakeRef:
+    """Managed-object reference: the vSphere read path only ever reads _moId off it."""
+
+    def __init__(self, moid):
+        self._moId = moid
+
+    def __str__(self):
+        return self._moId
+
+
+def live_rows():
+    """Property pages in exactly the shape the mock host/VM/datastore rows already use."""
+    return {
+        "HostSystem": [dict(vmware._MOCK_HOST_ROW)],
+        "VirtualMachine": [vmware._mock_vm_row(spec) for spec in vmware._MOCK_VM_SPECS],
+        "Datastore": [dict(row) for row in vmware._MOCK_DATASTORE_ROWS],
+    }
+
+
+class FakePropertyCollector:
+    """Answers a FilterSpec the way vSphere does: rows of the type, requested paths only."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    def RetrieveContents(self, specs):
+        pages = []
+        for spec in specs:
+            obj = spec.objectSet[0].obj
+            prop = spec.propSet[0]
+            label = vmware._type_name(prop.type)
+            paths = list(prop.pathSet or [])
+            # A container view asks for every object of the type; a spec rooted at one
+            # managed object (the poll path) asks for that object alone.
+            moid = None if isinstance(obj, vim.view.ContainerView) else getattr(obj, "_moId", None)
+            self.calls.append({"type": label, "paths": paths, "moid": moid})
+            for row in self.rows.get(label, []):
+                if moid is not None and row["_moid"] != moid:
+                    continue
+                pages.append(_Bag(obj=FakeRef(row["_moid"]),
+                                  propSet=[_Bag(name=name, value=row.get(name))
+                                           for name in paths]))
+        return pages
+
+
+class FakeContainerView(vim.view.ContainerView):
+    """CreateContainerView's answer. pyVmomi type-checks ObjectSpec.obj, so the view
+    has to be a real ManagedObject; only the tracked `destroyed` flag is ours."""
+
+    def __init__(self, moid, objs):
+        vim.view.ContainerView.__init__(self, moid, FakeStub())
+        object.__setattr__(self, "_objs", objs)
+        object.__setattr__(self, "destroyed", False)
+
+    def Destroy(self):
+        object.__setattr__(self, "destroyed", True)
+
+
+class FakeViewManager:
+    def __init__(self, rows):
+        self.rows = rows
+        self.views = []
+
+    def CreateContainerView(self, root, types, recursive):
+        label = vmware._type_name(types[0])
+        view = FakeContainerView(f"view-{len(self.views) + 1}",
+                                 [FakeRef(row["_moid"]) for row in self.rows.get(label, [])])
+        self.views.append((label, view))
+        return view
+
+
+def fake_about(api_type="HostAgent"):
+    return _Bag(apiType=api_type, name="VMware ESXi", fullName="VMware ESXi 8.0.3",
+                vendor="VMware, Inc.", version="8.0.3", build="24022510",
+                instanceUuid="500-fake-instance")
+
+
+class FakeServiceInstance:
+    def __init__(self, rows=None, about=None):
+        self._stub = FakeStub()
+        rows = rows or live_rows()
+        self._content = _Bag(
+            rootFolder=FakeRef("domain-c1"), about=about or fake_about(),
+            propertyCollector=FakePropertyCollector(rows), viewManager=FakeViewManager(rows))
+
+    def RetrieveContent(self):
+        return self._content
+
+
+class FakeSDK:
+    """Replaces SmartConnect/Disconnect so a login is recorded instead of attempted."""
+
+    def __init__(self, si=None):
+        self.si = si or FakeServiceInstance()
+        self.logins = []
+        self.disconnects = []
+
+    def SmartConnect(self, **kwargs):
+        self.logins.append(kwargs)
+        return self.si
+
+    def Disconnect(self, si):
+        self.disconnects.append(si)
+
+    def sdk(self):
+        from pyVmomi import vim, vmodl
+        return vim, vmodl, self.SmartConnect, self.Disconnect
+
+
+def cert_for(seed: str) -> dict:
+    info = vmware.fingerprint_der(seed.encode())
+    info["tls_version"] = "TLSv1.2"
+    return info
+
+
+def live_env(monkeypatch, *, api_type="HostAgent", seed="esx-fake-cert", rows=None):
+    """Patch out the handshake and the SDK; returns (certificate, fake sdk)."""
+    cert = cert_for(seed)
+    monkeypatch.setattr(vmware, "probe_certificate",
+                        lambda host, port=vmware.DEFAULT_PORT, timeout=None: dict(cert))
+    fake = FakeSDK(FakeServiceInstance(rows=rows, about=fake_about(api_type)))
+    monkeypatch.setattr(vmware, "_sdk", fake.sdk)
+    return cert, fake
+
+
+def connect_live(monkeypatch, host="10.0.0.5", *, api_type="HostAgent", seed="esx-fake-cert",
+                 rows=None, **kwargs):
+    """The full approval dance against fakes, so a test starts from a live connection."""
+    cert, fake = live_env(monkeypatch, api_type=api_type, seed=seed, rows=rows)
+    result = asyncio.run(vmware.connect(host, user="readonly@vsphere.local", password=SECRET,
+                                        approve=cert["sha256"], **kwargs))
+    assert result["status"] == "connected"
+    return result, fake, cert
+
+
+def configured(mode="mock", pin="ab" * 32):
+    vmware.save_connection({"host": "10.0.0.5", "user": "r", "password": SECRET,
+                            "pin": pin, "mock": mode == "mock"})
+
+
+# --- address + fingerprint parsing ---------------------------------------------------
+
+@pytest.mark.parametrize("raw,expected", [
+    ("10.0.0.5", ("10.0.0.5", None)),
+    ("  10.0.0.5  ", ("10.0.0.5", None)),
+    ("https://10.0.0.5/ui/", ("10.0.0.5", None)),
+    ("ESX-Corp.Local", ("esx-corp.local", None)),
+    ("esx.corp.local:8443", ("esx.corp.local", 8443)),
+    ("http://vc.corp.local:443/folder/mob", ("vc.corp.local", 443)),
+    ("[fe80::1]:443", ("fe80::1", 443)),
+])
+def test_normalize_host_accepts_what_an_operator_pastes(raw, expected):
+    assert vmware.normalize_host(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "https://", "not a host!", "10.0.0.5:0",
+                                 "10.0.0.5:70000", "10.0.0.5:abc", "-esx.corp.local"])
+def test_normalize_host_rejects_ambiguity(raw):
+    with pytest.raises(ValueError):
+        vmware.normalize_host(raw)
+
+
+def test_clean_pin_accepts_colons_and_case():
+    assert vmware.clean_pin("AB:CD:" + "ef" * 30) == "abcd" + "ef" * 30
+
+
+def test_clean_pin_bounds_and_empty():
+    assert vmware.clean_pin("") == ""
+    assert vmware.clean_pin(None) == ""
+    with pytest.raises(ValueError):
+        vmware.clean_pin("aabb")            # not a SHA-256
+    with pytest.raises(ValueError):
+        vmware.clean_pin("ab" * 64)         # a SHA-512 is not what this feature pins
+
+
+def test_fingerprint_der_math():
+    der = b"fake-der-certificate-bytes"
+    info = vmware.fingerprint_der(der)
+    assert info["sha256"] == hashlib.sha256(der).hexdigest()
+    assert info["display"].count(":") == 31
+    assert info["algorithm"] == "SHA-256" and info["bytes"] == len(der)
+    assert info["pem"].startswith("-----BEGIN CERTIFICATE-----")
+
+
+def test_client_context_does_not_chain_verify():
+    ctx = vmware.client_context()
+    assert ctx.verify_mode == ssl.CERT_NONE and ctx.check_hostname is False
+
+
+# --- the handshake, mocked at the socket ---------------------------------------------
+
+class _FakeSocket:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeTLS:
+    def __init__(self, der):
+        self._der = der
+        self.version = "TLSv1.2"
+
+    def getpeercert(self, binary_form=False):
+        return self._der
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _patch_handshake(monkeypatch, *, der=None, error=None):
+    if error is not None:
+        def connect(*args, **kwargs):
+            raise error
+        monkeypatch.setattr(vmware.socket, "create_connection", connect)
+        return
+
+    def connect(*args, **kwargs):
+        return _FakeSocket()
+
+    monkeypatch.setattr(vmware.socket, "create_connection", connect)
+    monkeypatch.setattr(vmware, "client_context",
+                        lambda: _Bag(wrap_socket=lambda sock, server_hostname=None: _FakeTLS(der)))
+
+
+def test_probe_certificate_pins_without_touching_the_sdk(monkeypatch):
+    der = b"real-ish-der"
+    _patch_handshake(monkeypatch, der=der)
+    info = vmware.probe_certificate("10.0.0.5")
+    assert info["sha256"] == hashlib.sha256(der).hexdigest()
+    assert info["tls_version"] == "TLSv1.2"
+
+
+def test_probe_certificate_without_a_certificate_is_not_vsphere(monkeypatch):
+    _patch_handshake(monkeypatch, der=b"")
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.probe_certificate("10.0.0.5")
+    assert excinfo.value.kind == "not-vsphere"
+
+
+def test_probe_certificate_tls_failure_kind(monkeypatch):
+    _patch_handshake(monkeypatch, error=ssl.SSLError("no appropriate protocol"))
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.probe_certificate("10.0.0.5", 443)
+    assert excinfo.value.kind == "tls" and "TLS" in excinfo.value.message
+
+
+def test_probe_certificate_refused_is_unreachable(monkeypatch):
+    _patch_handshake(monkeypatch, error=OSError(111, "Connection refused"))
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.probe_certificate("10.0.0.5", 8443)
+    assert excinfo.value.kind == "unreachable"
+    assert "8443" in excinfo.value.message and "refused" in excinfo.value.message.lower()
+
+
+# --- fault diagnosis -----------------------------------------------------------------
+
+def test_classify_falls_back_to_client():
+    err = vmware.classify(RuntimeError("something the SDK never documented"))
+    assert err.kind == "client" and err.hint
+
+
+def test_classify_uses_the_vsphere_fault_name():
+    for name, kind in [("InvalidLogin", "auth"), ("UnknownCredentialType", "auth"),
+                       ("NoPermission", "permission"), ("NotAuthenticated", "session"),
+                       ("InvalidSession", "session")]:
+        fault = type(name, (Exception,), {})
+        err = vmware.classify(fault())
+        assert err.kind == kind, name
+        assert err.hint and "vSphere endpoint" in err.message
+
+
+def test_classify_thumbprint_mismatch_is_a_cert_change():
+    fault = type("ThumbprintMismatchException", (Exception,), {})
+    err = vmware.classify(fault("Thumbprint for the certificate does not match"))
+    assert err.kind == "cert-changed"
+    assert "man-in-the-middle" in err.hint
+
+
+def test_classify_timeouts_and_socket_errors_are_unreachable():
+    assert vmware.classify(socket.timeout("timed out")).kind == "unreachable"
+    assert vmware.classify(TimeoutError("nothing")).kind == "unreachable"
+    assert vmware.classify(OSError("no route")).kind == "unreachable"
+    assert vmware.classify(ssl.SSLError("handshake")).kind == "tls"
+
+
+def test_classify_recognises_a_non_vsphere_endpoint():
+    assert vmware.classify(RuntimeError("HTTP Error 404")).kind == "not-vsphere"
+    assert vmware.classify(RuntimeError("vmodl.fault.MethodNotFound")).kind == "not-vsphere"
+    assert vmware.classify(RuntimeError("InvalidRequest")).kind == "not-vsphere"
+
+
+def test_classify_names_the_endpoint_in_the_message():
+    err = vmware.classify(RuntimeError("boom"), "10.0.0.5:443")
+    assert "10.0.0.5:443" in err.message
+    assert set(err.as_dict()) == {"error", "error_kind", "hint"}
+
+
+# --- pure row math -------------------------------------------------------------------
+
+@pytest.mark.parametrize("value,expected", [
+    (12, 12.0), ("3456", 3456.0), (0, 0.0), (None, None), (True, None),
+    (-1, None), ("abc", None),
+])
+def test_num_coerces_without_inventing_zero(value, expected):
+    assert vmware._num(value) == expected
+
+
+def test_num_scale():
+    assert vmware._num(1024 ** 3, 1 / vmware._GB) == 1.0
+
+
+@pytest.mark.parametrize("part,whole,expected", [
+    (50, 200, 25.0), (0, 100, 0.0), (10, 0, None), (None, 10, None),
+    ("abc", 10, None), (5000, 1, 1000.0), (-10, 100, 0.0),
+])
+def test_pct_clamps_and_refuses_to_divide_by_zero(part, whole, expected):
+    assert vmware._pct(part, whole) == expected
+
+
+def test_guest_ips_handles_every_net_shape():
+    assert vmware._guest_ips(None, None) == []
+    assert vmware._guest_ips(None, "10.0.0.1") == ["10.0.0.1"]
+    nets = [_Bag(ipConfig=_Bag(ipAddress=["10.0.0.2"])),
+            _Bag(ipAddress=["10.0.0.3"]),
+            _Bag(ipAddress="10.0.0.4"),
+            _Bag(ipAddress=[FakeRef("host-11")]),      # a managed ref is not an address
+            _Bag(network="VM Network")]
+    assert vmware._guest_ips(nets, "10.0.0.9") == ["10.0.0.9", "10.0.0.2", "10.0.0.3", "10.0.0.4"]
+
+
+def test_guest_ips_primary_is_not_duplicated():
+    assert vmware._guest_ips([_Bag(ipAddress=["10.0.0.1"])], "10.0.0.1") == ["10.0.0.1"]
+
+
+def test_network_names_sorted_and_clean():
+    nets = [_Bag(network="VM Network"), _Bag(network="vlan20"), _Bag(network=""), None]
+    assert vmware._network_names(nets) == ["VM Network", "vlan20"]
+
+
+def test_host_row_matches_the_esxi_console():
+    host = vmware.host_row(vmware._MOCK_HOST_ROW)
+    assert host["moid"] == "host-11" and host["name"] == "esx01.corp.local"
+    assert host["api_type"] == "HostAgent" and host["version"] == "8.0.3"
+    assert host["cpu_packages"] == 2 and host["cpu_cores"] == 16 and host["cpu_threads"] == 32
+    assert host["cpu_capacity_ghz"] == 38.4          # 16 cores x 2400 MHz
+    assert host["cpu_pct"] == 13.6                   # 5210 MHz in use
+    assert host["mem_total_mb"] == 393216.0 and host["mem_pct"] == 42.0
+    assert host["compressed_mb"] == 4096 and host["vm_count"] == 4
+    assert host["model"] == "PowerEdge R650" and host["uptime_seconds"] == 1209600
+
+
+def test_host_row_survives_an_empty_page():
+    host = vmware.host_row({})
+    assert host["cpu_pct"] is None and host["mem_pct"] is None
+    assert host["cpu_capacity_ghz"] is None
+    assert host["moid"] == "" and host["vm_count"] == 0 and host["maintenance"] is False
+
+
+def test_vm_row_normalizes_cpu_against_the_host_core_speed():
+    rows = {spec[0]: vmware._mock_vm_row(spec) for spec in vmware._MOCK_VM_SPECS}
+    hosts = {"host-11": {"name": "esx01.corp.local", "cpu_mhz": 2400}}
+    names = {"ds-21": "datastore-ssd", "ds-22": "datastore-hdd"}
+    dc = vmware.vm_row(rows["vm-101"], hosts, names)
+    assert dc["cpu_pct"] == 6.4                     # 610 MHz / (4 vCPU x 2400 MHz)
+    assert dc["mem_pct"] == 62.5 and dc["mem_mb"] == 8192.0
+    assert dc["host"] == "esx01.corp.local" and dc["host_moid"] == "host-11"
+    assert dc["ips"] == ["10.0.0.11"] and dc["guest_hostname"] == "dc-01.corp.local"
+    assert dc["committed_gb"] == 120.4 and dc["datastore"] == "datastore-ssd"
+    assert dc["networks"] == ["VM Network"]
+    off = vmware.vm_row(rows["vm-104"], hosts, names)
+    assert off["template"] is True and off["power_state"] == "poweredOff"
+    assert off["ips"] == [] and off["guest_state"] == "notRunning"
+
+
+def test_vm_row_without_host_speed_leaves_cpu_unknown():
+    row = vmware._mock_vm_row(vmware._MOCK_VM_SPECS[0])
+    vm = vmware.vm_row(row, {}, None)
+    assert vm["cpu_pct"] is None and vm["host"] == ""
+    assert vm["datastore"] == "ds-21"               # unresolved moid, not a wrong name
+
+
+def test_datastore_row():
+    ds = vmware.datastore_row(vmware._MOCK_DATASTORE_ROWS[0])
+    assert ds["name"] == "datastore-ssd" and ds["capacity_gb"] == 3600.0
+    assert ds["free_gb"] == 1180.0 and ds["used_gb"] == 2420.0 and ds["used_pct"] == 67.2
+    empty = vmware.datastore_row({"_moid": "ds-1"})
+    assert empty["used_gb"] is None and empty["used_pct"] is None and empty["accessible"] is False
+
+
+# --- inventory assembly --------------------------------------------------------------
+
+def test_build_inventory_sorts_and_counts():
+    rows = [dict(vmware._MOCK_HOST_ROW)]
+    rows += [vmware._mock_vm_row(spec) for spec in reversed(vmware._MOCK_VM_SPECS)]
+    rows += [dict(row) for row in vmware._MOCK_DATASTORE_ROWS]
+    inv = vmware.build_inventory(rows, about={"api_type": "HostAgent"}, collected_at=1.0)
+    assert inv["collected_at"] == 1.0
+    assert [v["name"] for v in inv["vms"]] == ["DC-01", "FILE-01", "MONITOR-01", "TEMPLATE-win2022"]
+    assert [h["moid"] for h in inv["hosts"]] == ["host-11"]
+    assert [d["name"] for d in inv["datastores"]] == ["datastore-hdd", "datastore-ssd"]
+    stats = inv["stats"]
+    assert stats["hosts"] == 1 and stats["vms"] == 4 and stats["powered_on"] == 3
+    assert stats["templates"] == 1 and stats["powered_off"] == 0 and stats["datastores"] == 2
+    assert stats["storage_used_gb"] == 460.4
+    assert stats["cpu_cores"] == 16 and stats["cpu_threads"] == 32
+    assert stats["mem_total_mb"] == 393216.0 and stats["mem_usage_mb"] == 165000.0
+
+
+def test_build_inventory_falls_back_to_the_host_product_api_type():
+    inv = vmware.build_inventory([dict(vmware._MOCK_HOST_ROW)], about={})
+    assert inv["api_type"] == "HostAgent"
+
+
+def test_build_inventory_refuses_an_oversized_read():
+    rows = [dict(vmware._MOCK_HOST_ROW)]
+    for i in range(vmware.MAX_VMS + 1):
+        row = vmware._mock_vm_row(vmware._MOCK_VM_SPECS[i % 4])
+        row["_moid"] = f"vm-{i}"
+        rows.append(row)
+    with pytest.raises(ValueError, match=str(vmware.MAX_VMS)):
+        vmware.build_inventory(rows)
+
+
+def test_build_inventory_refuses_too_many_hosts():
+    rows = []
+    for i in range(vmware.MAX_HOSTS + 1):
+        row = dict(vmware._MOCK_HOST_ROW)
+        row["_moid"], row["name"] = f"host-{i}", f"esx{i:02}.corp.local"
+        rows.append(row)
+    with pytest.raises(ValueError, match=str(vmware.MAX_HOSTS)):
+        vmware.build_inventory(rows)
+
+
+# --- the live read path, against the fake object graph -------------------------------
+
+def test_read_inventory_uses_one_round_trip_per_type_and_cleans_up():
+    si = FakeServiceInstance()
+    inv = vmware.read_inventory(si)
+    content = si.RetrieveContent()
+    collector = content.propertyCollector
+    assert [call["type"] for call in collector.calls] == ["HostSystem", "VirtualMachine", "Datastore"]
+    assert collector.calls[0]["moid"] is None                  # container-rooted, not one object
+    assert "vm" in collector.calls[0]["paths"]                 # the inventory read wants the VM list
+    assert "summary.storage.committed" in collector.calls[1]["paths"]
+    assert len(content.viewManager.views) == 3
+    assert all(view.destroyed for _, view in content.viewManager.views)
+    assert inv["hosts"] == vmware.mock_inventory()["hosts"]
+    assert inv["stats"]["vms"] == 4 and inv["stats"]["datastores"] == 2
+
+
+def test_read_inventory_matches_the_mock_math_for_vms():
+    inv = vmware.read_inventory(FakeServiceInstance())
+    mock = vmware.mock_inventory()
+    fields = ("moid", "name", "power_state", "cpu_pct", "mem_pct", "ips", "host", "committed_gb")
+    assert [{k: v[k] for k in fields} for v in inv["vms"]] == \
+           [{k: v[k] for k in fields} for v in mock["vms"]]
+    assert [d["used_pct"] for d in inv["datastores"]] == [12.5, 67.2]
+
+
+def test_read_inventory_detects_a_vcenter():
+    si = FakeServiceInstance(about=fake_about("VirtualCenter"))
+    assert vmware.read_inventory(si)["api_type"] == "VirtualCenter"
+    assert vmware.is_vcenter(vmware.about_of(si)["api_type"])
+    assert not vmware.is_vcenter("HostAgent")
+
+
+def test_read_inventory_fault_becomes_a_diagnosis(monkeypatch):
+    si = FakeServiceInstance()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("Cannot send on connection")
+    monkeypatch.setattr(si, "RetrieveContent", boom)
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.read_inventory(si, "10.0.0.5:443")
+    assert excinfo.value.kind in ("client", "unreachable")
+    assert "10.0.0.5" in excinfo.value.message
+
+
+def test_read_one_returns_only_the_requested_paths():
+    si = FakeServiceInstance()
+    row = vmware.read_one(si, "vm-102", "vm", "10.0.0.5:443")
+    assert row["_moid"] == "vm-102" and row["_type"] == "VirtualMachine"
+    assert row["name"] == "FILE-01" and row["runtime.powerState"] == "poweredOn"
+    assert "summary.config.guestFullName" not in row       # the poll path stays small
+    host = vmware.read_one(si, "host-11", "host")
+    assert host["_type"] == "HostSystem" and "vm" not in host
+
+
+def test_read_one_of_a_deleted_object_is_gone():
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.read_one(FakeServiceInstance(), "vm-9999", "vm")
+    assert excinfo.value.kind == "gone"
+    assert "no longer in the vSphere inventory" in excinfo.value.message
+
+
+# --- stored connection + write-only secret -------------------------------------------
+
+def test_save_connection_requires_credentials():
+    with pytest.raises(ValueError, match="username"):
+        vmware.save_connection({"host": "10.0.0.5", "password": "x"})
+    with pytest.raises(ValueError, match="password"):
+        vmware.save_connection({"host": "10.0.0.5", "user": "r"})
+
+
+def test_blank_password_keeps_the_stored_one():
+    vmware.save_connection({"host": "10.0.0.5", "user": "r", "password": SECRET})
+    conn = vmware.save_connection({"host": "10.0.0.5", "user": "r", "password": ""})
+    assert conn["password"] == SECRET
+    assert vmware.get_connection()["password"] == ""
+    assert vmware.get_connection()["password_set"] is True
+    assert SECRET not in json.dumps(vmware.get_connection())
+
+
+def test_clearing_the_pin_clears_the_approval():
+    vmware.save_connection({"host": "10.0.0.5", "user": "r", "password": SECRET,
+                            "pin": "ab" * 32})
+    assert vmware.get_connection(redact=False)["pin_approved_at"]
+    conn = vmware.save_connection({"host": "10.0.0.5", "pin": ""})
+    assert "pin" not in conn and "pin_approved_at" not in conn
+    assert conn["password"] == SECRET
+
+
+def test_mock_mode_stores_the_same_row_shape():
+    asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET, mock=True))
+    conn = vmware.get_connection(redact=False)
+    assert conn["mode"] == "mock" and conn["pin"] == vmware.MOCK_PIN
+    assert conn["port"] == 443 and conn["host"] == "10.0.0.5"
+
+
+def test_restore_connection_refuses_to_overwrite_a_new_one():
+    vmware.save_connection({"host": "10.0.0.9", "user": "r", "password": SECRET})
+    assert vmware.restore_connection({"host": "10.0.0.5", "user": "r",
+                                      "password": SECRET}) == 0
+    assert vmware.get_connection(redact=False)["host"] == "10.0.0.9"
+    assert vmware.restore_connection({"host": ""}) == 0
+    assert vmware.clear_connection()["host"] == "10.0.0.9"
+    assert vmware.clear_connection() is None
+
+
+# --- trust-on-first-use --------------------------------------------------------------
+
+def test_no_login_without_an_approved_pin(monkeypatch):
+    _, fake = live_env(monkeypatch)
+    conn = {"host": "10.0.0.5", "port": 443, "user": "r", "password": SECRET, "pin": ""}
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.open_session(conn)
+    assert excinfo.value.kind == "unapproved"
+    assert fake.logins == []                       # not one credential left this box
+
+
+def test_a_changed_certificate_refuses_the_login(monkeypatch):
+    cert, fake = live_env(monkeypatch, seed="cert-v2")
+    conn = {"host": "10.0.0.5", "port": 443, "user": "r", "password": SECRET, "pin": "ab" * 32}
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.open_session(conn)
+    err = excinfo.value
+    assert err.kind == "cert-changed"
+    assert "no longer matches" in err.message
+    assert "abababab" in err.hint and cert["sha256"][:8] in err.hint
+    assert fake.logins == []
+
+
+def test_open_session_hands_the_pin_to_the_sdk(monkeypatch):
+    cert, fake = live_env(monkeypatch)
+    conn = {"host": "10.0.0.5", "port": 443, "user": "r", "password": SECRET,
+            "pin": cert["sha256"]}
+    si = vmware.open_session(conn)
+    assert si is fake.si
+    assert len(fake.logins) == 1
+    login = fake.logins[0]
+    assert login["host"] == "10.0.0.5" and login["port"] == 443
+    assert login["user"] == "r" and login["pwd"] == SECRET
+    assert login["thumbprint"] == cert["sha256"]
+    assert login["disableSslCertValidation"] is True   # the pin, not a CA bundle
+    assert login["httpConnectionTimeout"] == vmware.SOAP_TIMEOUT
+    assert isinstance(login["sslContext"], ssl.SSLContext)
+    assert vmware._session["stamp"] == vmware._stamp(conn)
+
+
+def test_open_session_maps_a_refused_login(monkeypatch):
+    cert, fake = live_env(monkeypatch)
+    fault = type("InvalidLogin", (Exception,), {})
+
+    def refused(**kwargs):
+        raise fault()
+    fake.SmartConnect = refused
+    conn = {"host": "10.0.0.5", "port": 443, "user": "r", "password": SECRET,
+            "pin": cert["sha256"]}
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        vmware.open_session(conn)
+    assert excinfo.value.kind == "auth" and "10.0.0.5:443" in excinfo.value.message
+
+
+def test_session_is_reused_until_the_login_changes(monkeypatch):
+    cert, fake = live_env(monkeypatch)
+    conn = {"host": "10.0.0.5", "port": 443, "user": "r", "password": SECRET,
+            "pin": cert["sha256"], "mode": "live"}
+    first = vmware.session_for(conn)
+    assert len(fake.logins) == 1
+    assert vmware.session_for(conn) is first and len(fake.logins) == 1
+    vmware.session_for({**conn, "product": "VMware ESXi"})          # cosmetic change
+    assert len(fake.logins) == 1
+    vmware.session_for({**conn, "password": "rotated"})
+    assert len(fake.logins) == 2
+    assert vmware._stamp(conn) != vmware._stamp({**conn, "pin": "cd" * 32})
+
+
+def test_drop_session_only_calls_logout_when_the_session_is_alive(monkeypatch):
+    si = FakeServiceInstance()
+    fake = FakeSDK(si)
+    monkeypatch.setattr(vmware, "_sdk", fake.sdk)
+    vmware._session.update(si=si, stamp="x")
+    vmware.drop_session(logout=False)
+    assert fake.disconnects == [] and vmware._session["si"] is None
+    vmware._session.update(si=si, stamp="x")
+    vmware.drop_session()
+    assert fake.disconnects == [si]
+    vmware.drop_session()                                        # nothing cached: no call
+
+
+# --- connect: the approval dance -----------------------------------------------------
+
+def test_first_contact_asks_for_approval_without_logging_in(monkeypatch):
+    cert, fake = live_env(monkeypatch)
+    result = asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET))
+    assert result["status"] == "needs_approval"
+    assert result["sha256"] == cert["sha256"] and result["algorithm"] == "SHA-256"
+    assert result["fingerprint"] == cert["display"]
+    assert result["certificate_pem"].startswith("-----BEGIN")
+    assert vmware.get_connection() is None and fake.logins == []
+
+
+def test_approving_the_exact_pin_connects_and_reads(monkeypatch):
+    result, fake, cert = connect_live(monkeypatch)
+    assert result["detected"] == "ESXi host"
+    assert result["connection"]["password"] == "" and result["connection"]["password_set"]
+    assert result["connection"]["pin"] == cert["sha256"]
+    assert result["about"]["version"] == "8.0.3"
+    assert result["inventory"]["stats"]["vms"] == 4
+    assert len(fake.logins) == 1
+    assert SECRET not in json.dumps(result, default=str)
+
+
+def test_reapproving_a_different_fingerprint_is_refused(monkeypatch):
+    cert, fake = live_env(monkeypatch)
+    with pytest.raises(vmware.VMwareError) as excinfo:
+        asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET, approve="ff" * 32))
+    assert excinfo.value.kind == "cert-changed"
+    assert fake.logins == [] and vmware.get_connection() is None
+
+
+def test_a_second_connect_to_the_same_host_reuses_the_pin(monkeypatch):
+    cert, fake = live_env(monkeypatch)
+    asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET, approve=cert["sha256"]))
+    again = asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET))
+    assert again["status"] == "connected"                    # no second approval prompt
+    assert len(fake.logins) == 2                             # one login per connect
+
+
+def test_connect_detects_a_vcenter_and_stores_it(monkeypatch):
+    result, _, _ = connect_live(monkeypatch, api_type="VirtualCenter")
+    assert result["detected"] == "vCenter"
+    state = vmware.get_inventory()
+    assert state["detected"] == "vCenter" and state["connected"] is True
+    assert state["mode"] == "live" and state["configured"] is True
+    assert state["connection"]["password"] == ""
+    assert SECRET not in json.dumps(state, default=str)
+
+
+def test_connect_can_register_the_hosts_it_manages(monkeypatch):
+    connect_live(monkeypatch, monitor_hosts=True)
+    target = db.get_target("ESXi esx01.corp.local")
+    assert target["type"] == "vmware" and target["kind"] == "host"
+    assert target["moid"] == "host-11" and target["address"] == "10.0.0.5"
+    assert vmware.hypervisor_targets()
+
+
+def test_connect_honours_a_typed_and_an_explicit_port(monkeypatch):
+    cert, _ = live_env(monkeypatch)
+    asyncio.run(vmware.connect("esx.corp.local:8443", user="r", password=SECRET,
+                               approve=cert["sha256"]))
+    assert vmware.get_connection(redact=False)["port"] == 8443
+    asyncio.run(vmware.connect("10.0.0.6", 9443, user="r", password=SECRET,
+                               approve=cert["sha256"]))
+    assert vmware.get_connection(redact=False)["port"] == 9443
+    with pytest.raises(ValueError):
+        asyncio.run(vmware.connect("10.0.0.6", 70000, user="r", password=SECRET))
+
+
+def test_connect_mock_mode_needs_no_handshake(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("mock mode must not probe a certificate")
+    monkeypatch.setattr(vmware, "probe_certificate", boom)
+    result = asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET, mock=True))
+    assert result["status"] == "connected" and "simulated" in result["detected"]
+    assert result["inventory"]["stats"] == vmware.mock_inventory()["stats"]
+    assert vmware.stored_inventory() is not None
+
+
+def test_connect_rejects_a_nonsense_address():
+    with pytest.raises(ValueError):
+        asyncio.run(vmware.connect("http://", user="r", password=SECRET))
+
+
+# --- promoting VMs to targets --------------------------------------------------------
+
+def test_validate_target_hypervisor_rules():
+    t = validate_target({"name": "DC-01", "type": "vmware", "address": "10.0.0.5",
+                         "kind": "vm", "moid": "vm-101", "instance_uuid": "564d" * 20,
+                         "vm_name": "DC-01"})
+    assert t["kind"] == "vm" and t["moid"] == "vm-101"
+    assert len(t["instance_uuid"]) == 80                    # copied from vSphere, bounded
+    assert validate_target({"name": "h", "type": "vmware", "address": "10.0.0.5",
+                            "kind": "host", "moid": "host-9"})["moid"] == "host-9"
+    with pytest.raises(ValueError, match="kind"):
+        validate_target({"name": "x", "type": "vmware", "address": "10.0.0.5",
+                         "kind": "datastore", "moid": "ds-1"})
+    for bad_moid in ("", "1234", "vm", "vm 101", "vm-101 x"):
+        with pytest.raises(ValueError, match="managed-object"):
+            validate_target({"name": "x", "type": "vmware", "address": "10.0.0.5",
+                             "kind": "vm", "moid": bad_moid})
+
+
+def test_monitor_vms_creates_targets_once_and_reruns_cleanly(monkeypatch):
+    connect_live(monkeypatch)
+    out = vmware.monitor_vms(["vm-101", "vm-103"])
+    assert out["created"] == ["DC-01", "MONITOR-01"] and out["updated"] == []
+    assert out["refused"] == [] and sorted(out["targets"]) == ["DC-01", "MONITOR-01"]
+    dc = db.get_target("DC-01")
+    assert dc["type"] == "vmware" and dc["moid"] == "vm-101" and dc["address"] == "10.0.0.5"
+    assert dc["hypervisor"] == "esx01.corp.local" and dc["vm_name"] == "DC-01"
+    assert dc["instance_uuid"].startswith("564d")
+    again = vmware.monitor_vms(["vm-101", "vm-103"])
+    assert again["created"] == [] and again["updated"] == ["DC-01", "MONITOR-01"]
+    assert len(vmware.hypervisor_targets()) == 2
+    assert vmware.monitored_map() == {"vm-101": "DC-01", "vm-103": "MONITOR-01"}
+
+
+def test_monitor_vms_refuses_templates_and_unknown_objects(monkeypatch):
+    connect_live(monkeypatch)
+    out = vmware.monitor_vms(["vm-104", "vm-9999"])
+    assert out["created"] == []
+    assert any("template" in r for r in out["refused"])
+    assert any("not in the current inventory" in r for r in out["refused"])
+
+
+def test_monitor_vms_will_not_hijack_an_existing_target_name(monkeypatch):
+    db.upsert_target({"name": "DC-01", "type": "ping", "address": "10.0.0.11"})
+    connect_live(monkeypatch)
+    out = vmware.monitor_vms(["vm-101"])
+    assert out["created"] == []
+    assert any("already covers something else" in r for r in out["refused"])
+    assert db.get_target("DC-01")["type"] == "ping"
+
+
+def test_monitor_vms_input_guards(monkeypatch):
+    connect_live(monkeypatch)
+    with pytest.raises(ValueError, match="at least one"):
+        vmware.monitor_vms([])
+    with pytest.raises(ValueError, match="at least one"):
+        vmware.monitor_vms(["  ", ""])
+    with pytest.raises(ValueError, match="capped"):
+        vmware.monitor_vms([f"vm-{i}" for i in range(vmware.MAX_VMS + 1)])
+
+
+def test_monitor_vms_needs_a_configured_endpoint():
+    with pytest.raises(ValueError, match="hypervisor is configured"):
+        vmware.monitor_vms(["vm-101"])
+
+
+def test_monitor_vms_needs_an_inventory_first(monkeypatch):
+    vmware.save_connection({"host": "10.0.0.5", "user": "r", "password": SECRET})
+    with pytest.raises(ValueError, match="Read the hypervisor inventory"):
+        vmware.monitor_vms(["vm-101"])
+
+
+def test_register_hosts_skips_a_name_that_belongs_to_something_else():
+    inventory = vmware.mock_inventory()
+    conn = {"host": "10.0.0.5"}
+    db.upsert_target({"name": "ESXi esx01.corp.local", "type": "snmp", "address": "10.0.0.5"})
+    assert vmware.register_hosts(inventory, conn) == {"created": []}
+    db.delete_target("ESXi esx01.corp.local")
+    assert vmware.register_hosts(inventory, conn) == {"created": ["ESXi esx01.corp.local"]}
+    assert vmware.register_hosts(inventory, conn) == {"created": []}
+
+
+# --- polling ---------------------------------------------------------------------------
+
+def test_collect_target_dispatches_a_vm_in_mock_mode():
+    asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET, mock=True))
+    db.upsert_target(validate_target({"name": "DC-01", "type": "vmware", "address": "10.0.0.5",
+                                      "kind": "vm", "moid": "vm-101", "vm_name": "DC-01"}))
+    sample = collect_target(db.get_target("DC-01"))
+    assert sample["up"] is True
+    assert sample["cpu"] == 6.4 and sample["mem"] == 62.5
+    extra = sample["extra"]
+    assert extra["kind"] == "vm" and extra["mode"] == "mock" and extra["vm_name"] == "DC-01"
+    assert extra["ip"] == "10.0.0.11" and extra["datastore"] == "datastore-ssd"
+    assert extra["cpu_cores"] == 4 and extra["mem_mb"] == 8192.0
+
+
+def test_mock_poll_of_a_powered_off_vm_is_down():
+    asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET, mock=True))
+    sample = vmware.poll_target({"type": "vmware", "name": "T", "kind": "vm", "moid": "vm-104"})
+    assert sample["up"] is False and sample["extra"]["power_state"] == "poweredOff"
+    assert sample["cpu"] == 0.0
+
+
+def test_mock_poll_of_the_host_reports_capacity():
+    asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET, mock=True))
+    sample = vmware.poll_target({"type": "vmware", "name": "h", "kind": "host", "moid": "host-11"})
+    assert sample["up"] is True
+    assert sample["cpu"] == 13.6 and sample["mem"] == 42.0
+    extra = sample["extra"]
+    assert extra["hypervisor"] == "esx01.corp.local" and extra["vm_count"] == 4
+    assert extra["cpu_capacity_ghz"] == 38.4 and extra["mem_total_mb"] == 393216.0
+    # the mock row must carry every key a live host poll carries, or the panel
+    # looks healthy in simulation and loses fields against real vSphere
+    assert extra["build"] == "24022510"
+    assert {"ballooned_mb", "swapped_mb"} <= set(extra)
+
+
+def test_hypervisor_target_without_a_connection_explains_itself():
+    sample = vmware.poll_target({"type": "vmware", "name": "x", "kind": "vm", "moid": "vm-1"})
+    assert sample["up"] is False
+    assert sample["extra"]["error_kind"] == "no-connection"
+    assert "delete the targets" in sample["extra"]["hint"]
+
+
+def test_live_poll_reads_the_fake_hypervisor(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch)
+    vmware.monitor_vms(["vm-101"])
+    sample = vmware.poll_target(db.get_target("DC-01"))
+    assert sample["up"] is True and sample["cpu"] == 6.4 and sample["mem"] == 62.5
+    assert sample["extra"]["host"] == "esx01.corp.local"
+    assert sample["extra"]["tools_running"] == "guestStarted"
+    assert "tools_warning" not in sample["extra"]
+    assert sample["latency_ms"] is not None
+    assert len(fake.logins) == 1                       # the stored session is reused
+    call = fake.si.RetrieveContent().propertyCollector.calls[-1]
+    assert call["type"] == "VirtualMachine" and call["moid"] == "vm-101"
+
+
+def test_live_poll_rates_cpu_from_the_cached_host_speed(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch)
+    vmware.monitor_vms(["vm-101"])
+    collector = fake.si.RetrieveContent().propertyCollector
+    before = len(collector.calls)
+    sample = vmware.poll_target(db.get_target("DC-01"))
+    assert sample["cpu"] == 6.4                      # 610 MHz against the host's 2400 MHz
+    assert len(collector.calls) == before + 1        # one read: the speed came from the cache
+
+
+def test_live_host_poll_reports_capacity_and_state(monkeypatch):
+    connect_live(monkeypatch, monitor_hosts=True)
+    sample = vmware.poll_target(db.get_target("ESXi esx01.corp.local"))
+    assert sample["up"] is True and sample["cpu"] == 13.6 and sample["mem"] == 42.0
+    assert sample["extra"]["vm_count"] is None          # lean poll path: unknown, not a false zero
+    assert sample["extra"]["cpu_mhz"] == 2400.0
+
+
+def test_live_poll_of_a_powered_off_vm_carries_the_reason(monkeypatch):
+    rows = live_rows()
+    row = vmware._mock_vm_row(vmware._MOCK_VM_SPECS[1])
+    row["runtime.powerState"] = "poweredOff"
+    row["summary.guest.toolsRunningStatus"] = "notRunning"
+    rows["VirtualMachine"][1] = row
+    connect_live(monkeypatch, rows=rows)
+    sample = vmware.poll_target({"type": "vmware", "name": "FILE-01", "kind": "vm",
+                                 "moid": "vm-102"})
+    assert sample["up"] is False
+    assert sample["extra"]["error_kind"] == "powered-off"
+    assert "power it on" in sample["extra"]["hint"]
+
+
+def test_live_poll_of_an_isolated_host(monkeypatch):
+    rows = live_rows()
+    host = dict(vmware._MOCK_HOST_ROW)
+    host["summary.runtime.connectionState"] = "notResponding"
+    host["summary.runtime.inMaintenanceMode"] = True
+    rows["HostSystem"] = [host]
+    connect_live(monkeypatch, rows=rows)
+    sample = vmware.poll_target({"type": "vmware", "name": "h", "kind": "host",
+                                 "moid": "host-11"})
+    assert sample["up"] is False
+    assert sample["extra"]["error_kind"] == "not-responsive"
+    assert sample["extra"]["maintenance"] is True
+
+
+def test_live_poll_warns_about_stale_tools(monkeypatch):
+    rows = live_rows()
+    vm = vmware._mock_vm_row(vmware._MOCK_VM_SPECS[0])
+    vm["summary.guest.toolsRunningStatus"] = "guestNotRunning"
+    rows["VirtualMachine"][0] = vm
+    connect_live(monkeypatch, rows=rows)
+    sample = vmware.poll_target({"type": "vmware", "name": "DC-01", "kind": "vm",
+                                 "moid": "vm-101"})
+    assert sample["up"] is True
+    assert "stale" in sample["extra"]["tools_warning"]
+
+
+def test_a_gone_object_is_recorded_as_down_without_killing_the_session(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch)
+    vmware.drop_session(logout=False)                   # the next poll logs in again
+    sample = vmware.poll_target({"type": "vmware", "name": "x", "kind": "vm", "moid": "vm-404"})
+    assert sample["up"] is False
+    assert sample["extra"]["error_kind"] == "gone"
+    assert fake.disconnects == []                     # in-flight polls share the session
+
+
+def test_host_speeds_falls_back_to_reading_the_host(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch)
+    db.drop_json_key(vmware.INVENTORY_KEY)            # no cached core speed
+    speeds = vmware.host_speeds(fake.si, ["host-11", "host-missing"], "10.0.0.5:443")
+    assert speeds["host-11"] == {"name": "esx01.corp.local", "cpu_mhz": 2400.0}
+    assert "host-missing" not in speeds
+
+
+def test_host_speeds_prefers_the_cached_inventory(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch)
+    collector = fake.si.RetrieveContent().propertyCollector
+    before = len(collector.calls)
+    assert vmware.host_speeds(fake.si, ["host-11"])["host-11"]["cpu_mhz"] == 2400.0
+    assert len(collector.calls) == before
+
+
+# --- background refresh -----------------------------------------------------------------
+
+def test_refresh_needs_a_configured_endpoint():
+    with pytest.raises(ValueError, match="No hypervisor"):
+        asyncio.run(vmware.start_refresh())
+
+
+def test_mock_refresh_writes_the_inventory_and_finishes():
+    configured()
+
+    async def go():
+        snap = await vmware.start_refresh()
+        assert snap["status"] == "running" and snap["mode"] == "mock"
+        assert snap["phase"] in ("connecting", "reading inventory")
+        with pytest.raises(RuntimeError, match="already running"):
+            await vmware.start_refresh()
+        await vmware._task
+        return vmware.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "done" and snap["phase"] == "done"
+    assert snap["hosts"] == 1 and snap["vms"] == 4 and snap["api_type"] == "HostAgent"
+    assert snap["finished_at"] is not None and snap["error"] is None
+    assert set(snap) == set(vmware._REFRESH_KEYS)
+    assert vmware.stored_inventory()["stats"] == vmware.mock_inventory()["stats"]
+    assert "monitored" in vmware.stored_inventory()
+    assert "password" not in json.dumps(snap)
+
+
+def test_live_refresh_reuses_the_session_and_detects_vcenter(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch, api_type="VirtualCenter")
+    logins_before = len(fake.logins)
+
+    async def go():
+        await vmware.start_refresh()
+        await vmware._task
+        return vmware.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "done" and snap["api_type"] == "VirtualCenter"
+    assert len(fake.logins) == logins_before          # one login, reused by the refresh
+    state = vmware.get_inventory()
+    assert state["detected"] == "vCenter" and state["inventory"]["stats"]["vms"] == 4
+    assert state["refresh"]["status"] == "done"
+
+
+def test_live_refresh_registers_hosts_when_asked(monkeypatch):
+    connect_live(monkeypatch)
+    vmware.save_connection({"host": "10.0.0.5", "monitor_hosts": True})
+
+    async def go():
+        await vmware.start_refresh()
+        await vmware._task
+
+    asyncio.run(go())
+    assert db.get_target("ESXi esx01.corp.local")["moid"] == "host-11"
+
+
+def test_refresh_reports_an_auth_failure_and_forgets_the_session(monkeypatch):
+    configured(mode="live")
+
+    def boom(conn):
+        raise vmware.VMwareError("auth", "refused", "check the password")
+    monkeypatch.setattr(vmware, "session_for", boom)
+
+    async def go():
+        await vmware.start_refresh(mock=False)
+        await vmware._task
+        return vmware.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "error" and snap["phase"] == "failed"
+    assert snap["error_kind"] == "auth" and snap["hint"] == "check the password"
+    assert vmware._session["si"] is None
+
+
+def test_refresh_reports_an_out_of_scope_read(monkeypatch):
+    configured()
+
+    def boom(*args, **kwargs):
+        raise ValueError("too many virtual machines")
+    monkeypatch.setattr(vmware, "mock_inventory", boom)
+
+    async def go():
+        await vmware.start_refresh()
+        await vmware._task
+        return vmware.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "error" and snap["error_kind"] == "inventory"
+    assert "narrow it down" in snap["hint"]
+
+
+def test_refresh_reports_an_unexpected_crash(monkeypatch):
+    configured()
+
+    def boom(*args, **kwargs):
+        raise IndexError("sdk bug")
+    monkeypatch.setattr(vmware, "mock_inventory", boom)
+
+    async def go():
+        await vmware.start_refresh()
+        await vmware._task
+        return vmware.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "error" and snap["error_kind"] == "client"
+    assert "IndexError" in snap["error"]
+
+
+def test_cancel_stops_a_refresh_before_it_stores_anything():
+    configured()
+
+    async def go():
+        await vmware.start_refresh()
+        await asyncio.sleep(0.05)
+        snap = await vmware.cancel()
+        assert snap["status"] == "cancelled"          # final state, not on the next poll
+        try:
+            await vmware._task
+        except asyncio.CancelledError:
+            pass
+        return vmware.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "cancelled" and snap["finished_at"] is not None
+    assert vmware.stored_inventory() is None          # a cancelled read stores nothing
+
+
+def test_a_disconnect_during_a_read_is_not_overwritten():
+    configured()
+
+    async def go():
+        await vmware.start_refresh()
+        await asyncio.sleep(0.05)
+        vmware.disconnect()
+        await vmware._task
+        return vmware.status()
+
+    snap = asyncio.run(go())
+    assert snap["status"] == "cancelled"
+    assert vmware.get_connection() is None and vmware.stored_inventory() is None
+
+
+def test_cancel_when_nothing_is_running_is_harmless():
+    assert asyncio.run(vmware.cancel()) is None
+
+
+def test_shutdown_drops_the_session_and_the_task():
+    configured()
+
+    async def go():
+        await vmware.start_refresh()
+        await vmware.shutdown()
+        assert vmware._task is None and vmware._session["si"] is None
+        started = await vmware.start_refresh()        # a fresh read is allowed again
+        await vmware.shutdown()
+        return started
+
+    assert asyncio.run(go())["status"] == "running"
+
+
+def test_cancel_immediately_after_start_does_not_stick_at_running():
+    """The task can be cancelled before its coroutine ever runs. Nothing inside it
+    would then set the state, and every later refresh would be refused forever."""
+    configured()
+
+    async def go():
+        await vmware.start_refresh()
+        snap = await vmware.cancel()               # no sleep first: the read never started
+        started = await vmware.start_refresh()     # so a new read must be accepted
+        await vmware.shutdown()
+        return snap, started
+
+    snap, started = asyncio.run(go())
+    assert snap["status"] == "cancelled" and snap["phase"] == "cancelled"
+    assert snap["finished_at"] is not None
+    assert started["status"] == "running"
+
+
+def test_status_is_idle_before_the_first_refresh():
+    assert vmware.status() is None and vmware.get_inventory()["refresh"] is None
+
+
+# --- disconnect and undo -----------------------------------------------------------------
+
+def test_disconnect_removes_targets_and_keeps_a_server_side_tombstone(monkeypatch):
+    connect_live(monkeypatch)
+    vmware.monitor_vms(["vm-101", "vm-103"])
+    result = vmware.disconnect()
+    assert result["remove_targets"] is True
+    assert {t["name"] for t in result["targets"]} == {"DC-01", "MONITOR-01"}
+    assert result["connection"]["password"] == "" and result["connection"]["password_set"]
+    assert SECRET not in json.dumps(result, default=str)
+    assert vmware.get_connection() is None and db.get_target("DC-01") is None
+    assert vmware.stored_inventory() is None
+    assert vmware.get_inventory()["configured"] is False
+
+
+def test_restore_puts_back_the_connection_and_its_targets(monkeypatch):
+    connect_live(monkeypatch)
+    vmware.monitor_vms(["vm-101"])
+    vmware.disconnect()
+    assert vmware.restore() == {"restored": 1, "targets": 1}
+    conn = vmware.get_connection(redact=False)
+    assert conn["password"] == SECRET and conn["pin"]
+    target = db.get_target("DC-01")
+    assert target["moid"] == "vm-101" and target["type"] == "vmware"
+    assert vmware.restore() == {"restored": 0, "targets": 0}   # the tombstone is used once
+
+
+def test_disconnect_can_leave_the_targets_alone(monkeypatch):
+    connect_live(monkeypatch)
+    vmware.monitor_vms(["vm-101"])
+    result = vmware.disconnect(remove_targets=False)
+    assert result["targets"] == [] and db.get_target("DC-01") is not None
+    sample = vmware.poll_target(db.get_target("DC-01"))
+    assert sample["up"] is False and sample["extra"]["error_kind"] == "no-connection"
+    assert vmware.restore() == {"restored": 1, "targets": 0}
+    assert vmware.poll_target(db.get_target("DC-01"))["up"] is True
+
+
+def test_disconnect_without_a_connection_is_empty():
+    assert vmware.disconnect() == {"connection": None, "targets": [], "remove_targets": True}
+    assert vmware.restore() == {"restored": 0, "targets": 0}
+
+
+# --- API surface ---------------------------------------------------------------------------
+
+def make_client():
+    from fastapi.testclient import TestClient
+    from app.main import app
+    return TestClient(app)          # no context manager: keep the collector stopped
+
+
+def wait_for_refresh(client, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        refresh = client.get("/api/vmware").json().get("refresh") or {}
+        if refresh.get("status") != "running":
+            return refresh
+        time.sleep(0.05)
+    raise AssertionError("hypervisor refresh never finished")
+
+
+def test_get_vmware_when_nothing_is_configured():
+    body = make_client().get("/api/vmware").json()
+    assert body["configured"] is False and body["connected"] is False
+    assert body["connection"] is None and body["inventory"] is None
+    assert body["mode"] == "" and body["detected"] == ""
+
+
+def test_api_connect_mock_and_monitor_flow():
+    c = make_client()
+    first = c.post("/api/vmware/connect", json={"host": "10.0.0.5", "user": "r",
+                                                "password": SECRET, "mock": True}).json()
+    assert first["status"] == "connected" and first["inventory"]["stats"]["vms"] == 4
+    assert SECRET not in c.get("/api/vmware").text
+
+    picked = c.post("/api/vmware/vms/monitor", json={"moids": ["vm-101", "vm-104"]}).json()
+    assert picked["created"] == ["DC-01"]
+    assert any("template" in r for r in picked["refused"])
+    assert c.get("/api/vmware").json()["monitored"] == {"vm-101": "DC-01"}
+    rows = {t["name"]: t for t in c.get("/api/targets").json()}
+    assert rows["DC-01"]["type"] == "vmware" and rows["DC-01"]["moid"] == "vm-101"
+
+    assert c.delete("/api/vmware").json()["targets"]
+    assert c.post("/api/vmware/restore").json()["restored"] == 1
+    assert c.get("/api/targets").json()
+
+
+def test_api_connect_needs_approval_then_approves(monkeypatch):
+    cert, fake = live_env(monkeypatch)
+    c = make_client()
+    body = {"host": "10.0.0.5", "user": "r", "password": SECRET}
+    asking = c.post("/api/vmware/connect", json=body).json()
+    assert asking["status"] == "needs_approval"
+    assert asking["fingerprint"] == cert["display"] and "certificate_pem" in asking
+    assert fake.logins == []
+    ok = c.post("/api/vmware/connect", json={**body, "approve": cert["sha256"]}).json()
+    assert ok["status"] == "connected" and ok["detected"] == "ESXi host"
+    assert SECRET not in json.dumps(ok, default=str)
+
+
+def test_api_connect_returns_a_diagnosis_not_a_500(monkeypatch):
+    cert, fake = live_env(monkeypatch)                 # the handshake is never attempted
+    body = make_client().post("/api/vmware/connect",
+                              json={"host": "10.0.0.5", "user": "r", "password": SECRET,
+                                    "approve": "ff" * 32}).json()
+    assert body["status"] == "failed" and body["error_kind"] == "cert-changed"
+    assert body["hint"] and fake.logins == []
+
+
+def test_api_connect_validates_the_address():
+    r = make_client().post("/api/vmware/connect",
+                           json={"host": "not a host!", "user": "r", "password": SECRET})
+    assert r.status_code == 422 and "neither an IP" in r.json()["detail"]
+
+
+def test_api_refresh_without_a_connection_is_422():
+    assert make_client().post("/api/vmware/refresh", json={"mock": True}).status_code == 422
+
+
+def test_api_refresh_maps_busy_and_missing_to_the_right_status(monkeypatch):
+    """A TestClient request owns its own event loop, so a background read never
+    survives to the next one: the route's status mapping is what is testable here.
+    The guard itself is covered by test_mock_refresh_writes_the_inventory_and_finishes."""
+    assert make_client().post("/api/vmware/refresh", json={"mock": True}).status_code == 422
+
+    async def busy(*, mock=None):
+        raise RuntimeError("A hypervisor read is already running — cancel it first.")
+    monkeypatch.setattr(vmware, "start_refresh", busy)
+    r = make_client().post("/api/vmware/refresh", json={"mock": True})
+    assert r.status_code == 409 and "already running" in r.json()["detail"]
+
+    async def empty(*, mock=None):
+        raise ValueError("No hypervisor is configured yet.")
+    monkeypatch.setattr(vmware, "start_refresh", empty)
+    r = make_client().post("/api/vmware/refresh", json={"mock": True})
+    assert r.status_code == 422 and "No hypervisor" in r.json()["detail"]
+
+
+def test_api_cancel_reports_the_state_of_the_last_read():
+    c = make_client()
+    assert c.post("/api/vmware/refresh/cancel").json() is None   # nothing ever read yet
+    c.post("/api/vmware/connect", json={"host": "10.0.0.5", "user": "r",
+                                       "password": SECRET, "mock": True})
+    c.post("/api/vmware/refresh", json={"mock": True})
+    snap = c.post("/api/vmware/refresh/cancel").json()
+    assert snap["status"] in ("cancelled", "done")
+    assert snap["finished_at"] is not None
+    assert c.post("/api/vmware/refresh/cancel").json()["status"] == snap["status"]
+
+
+def test_api_monitor_validation_and_disconnect_restore():
+    c = make_client()
+    assert c.post("/api/vmware/vms/monitor", json={"moids": ["vm-1"]}).status_code == 422
+    c.post("/api/vmware/connect", json={"host": "10.0.0.5", "user": "r",
+                                       "password": SECRET, "mock": True})
+    assert c.post("/api/vmware/vms/monitor", json={"moids": ["vm-404"]}).json()["refused"]
+    assert c.delete("/api/vmware").status_code == 200
+    assert c.get("/api/vmware").json()["configured"] is False
+    assert c.post("/api/vmware/restore").json()["restored"] == 1
+    assert SECRET not in c.get("/api/vmware").text
+
+
+def test_api_never_echoes_the_password():
+    c = make_client()
+    c.post("/api/vmware/connect", json={"host": "10.0.0.5", "user": "r",
+                                       "password": SECRET, "mock": True})
+    c.post("/api/vmware/refresh", json={"mock": True})
+    wait_for_refresh(c)
+    c.post("/api/vmware/vms/monitor", json={"moids": ["vm-101"]})
+    bodies = [
+        c.get("/api/vmware").text,
+        json.dumps(c.get("/api/targets").json()),
+        json.dumps(c.delete("/api/vmware").json()),
+        json.dumps(c.post("/api/vmware/restore").json()),
+    ]
+    assert all(SECRET not in body for body in bodies)
+
+
+def test_renaming_a_hypervisor_target_keeps_its_vsphere_identity():
+    """The generic edit endpoint must not orphan a promoted VM from the object it polls."""
+    c = make_client()
+    c.post("/api/vmware/connect", json={"host": "10.0.0.5", "user": "r",
+                                       "password": SECRET, "mock": True})
+    c.post("/api/vmware/refresh", json={"mock": True})
+    wait_for_refresh(c)
+    name = c.post("/api/vmware/vms/monitor", json={"moids": ["vm-101"]}).json()["created"][0]
+    before = db.get_target(name)
+
+    renamed = f"{name} core"
+    res = c.put(f"/api/targets/{name}", json={"name": renamed, "type": "vmware",
+                                             "address": "10.0.0.5"})
+    assert res.status_code == 200
+    after = db.get_target(renamed)
+    assert after["moid"] == before["moid"] == "vm-101"
+    assert after["kind"] == before["kind"]
+    assert after["vm_name"] == before["vm_name"]
+    assert after["hypervisor"] == before["hypervisor"]
+
+
+def test_a_hypervisor_target_cannot_be_forged_without_an_object_id():
+    """The object id is mandatory, and a poll only ever reads the pinned endpoint."""
+    c = make_client()
+    res = c.post("/api/targets", json={"name": "Handmade", "type": "vmware",
+                                      "address": "10.0.0.5", "kind": "vm"})
+    assert res.status_code == 422
+    assert "managed-object id" in res.json()["detail"]
+    res = c.post("/api/targets", json={"name": "Handmade", "type": "vmware",
+                                      "address": "10.0.0.5", "kind": "vm", "moid": "nope"})
+    assert res.status_code == 422
+    assert "managed-object id" in res.json()["detail"]

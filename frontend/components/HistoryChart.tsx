@@ -48,7 +48,7 @@ export default function HistoryChart({ samples, type }: { samples: Sample[]; typ
     mem: s.mem ?? undefined,
   }));
 
-  const isHost = type === "host" || type === "snmp";
+  const isHost = type === "host" || type === "snmp" || type === "vmware";
   const unit = isHost ? "%" : "ms";
 
   return (

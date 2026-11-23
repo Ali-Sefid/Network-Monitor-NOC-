@@ -351,12 +351,28 @@ export default function Topology({
     finally { setBusy(false); }
   };
   const doClear = async () => {
+    const snapshot = stripLive(graphRef.current);
     setBusy(true);
     try {
       const g = await clearTopology();
       setGraph(g); setDirty(false); setSel(null); setConfirmClear(false);
-      notify("Cleared the topology map", "info");
+      notify("Cleared the topology map", "info", {
+        label: "Undo",
+        onClick: () => { void undoClear(snapshot); },
+      });
     } catch (e) { notify(e instanceof Error ? e.message : "Clear failed", "error"); }
+    finally { setBusy(false); }
+  };
+  // The whole map is one stored row, so undo means writing that snapshot back. It is
+  // refused once anything new is on the canvas, otherwise the undo would erase it.
+  const undoClear = async (snapshot: TopoGraph) => {
+    if (graphRef.current.nodes.length) { notify("The map changed after the clear, so nothing was restored", "error"); return; }
+    setBusy(true);
+    try {
+      const g = await saveTopology(snapshot);
+      setGraph(g); setDirty(false); fit(g); setSel(null);
+      notify("Restored the cleared map", "success");
+    } catch (e) { notify(e instanceof Error ? e.message : "Restore failed", "error"); }
     finally { setBusy(false); }
   };
 
