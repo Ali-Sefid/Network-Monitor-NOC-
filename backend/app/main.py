@@ -23,6 +23,7 @@ from .scheduler import collection_loop
 from .targets import load_targets
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+log = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -36,13 +37,20 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop.set()
-        await task
-        await discovery.shutdown()
-        await nmap_scan.shutdown()
-        await cdp.shutdown()
-        await lldp.shutdown()
-        await vmware.shutdown()
-        notifications.shutdown()
+        # Every step gets its own guard: one failure here used to skip the rest, leaving a
+        # sweep that never reached its finally block — an archive row stuck at 'running'
+        # and a Discover panel no Cancel can unlock.
+        for step in (lambda: task, discovery.shutdown, nmap_scan.shutdown, cdp.shutdown,
+                     lldp.shutdown, vmware.shutdown):
+            try:
+                await step()
+            except Exception:
+                log.exception("Background shutdown step failed")
+        try:
+            # Off the loop, because draining the queue waits on up to 8s of HTTP per send.
+            await asyncio.to_thread(notifications.shutdown)
+        except Exception:
+            log.exception("Notification queue drain failed")
 
 
 app = FastAPI(title="Network Monitor", version="0.1.0", lifespan=lifespan)

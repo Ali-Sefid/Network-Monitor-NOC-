@@ -264,7 +264,13 @@ export default function Discovery({
   };
 
   const cancel = async () => {
-    try { await cancelDiscovery(); await load(); notify("Sweep cancelled", "info"); }
+    try {
+      // A sweep that finished (or was cancelled elsewhere) in the meantime answers
+      // null — claiming "cancelled" then would report something that did not happen.
+      const s = await cancelDiscovery();
+      await load();
+      notify(s ? "Sweep cancelled" : "No sweep was running to cancel", "info");
+    }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 

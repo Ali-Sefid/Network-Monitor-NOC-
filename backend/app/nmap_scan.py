@@ -389,7 +389,18 @@ async def _run(network: str, nmap: str | None, mock: bool, options: dict,
                timeout: int, targets: list[str]) -> None:
     global _state
     deadline = time.monotonic() + timeout
+    # -Pn tells nmap to skip its own reachability probe and port-scan anyway, so it is
+    # only honest for addresses somebody already proved exist (AGENTS.md §10): one the
+    # sweep saw, or one the operator monitors. A hand-typed list the sweep never saw keeps
+    # nmap's discovery, which is the gentler and more truthful option.
     skip_discovery = _state["scope"] == "hosts"
+    proven: set[str] = set()
+    if skip_discovery and not mock:
+        def evidence() -> set[str]:
+            seen = {h["ip"] for h in db.list_discovered_hosts()}
+            seen |= {t["address"] for t in db.list_targets()}
+            return seen
+        proven = await asyncio.to_thread(evidence)
 
     def persist(results: list[dict]) -> None:
         for r in results:
@@ -398,7 +409,8 @@ async def _run(network: str, nmap: str | None, mock: bool, options: dict,
 
     try:
         if mock:
-            persist(await asyncio.to_thread(mock_results_for, targets))
+            results = await asyncio.to_thread(mock_results_for, targets)
+            await asyncio.to_thread(persist, results)
             _state["scanned"] = len(targets)
         else:
             for start in range(0, len(targets), HOSTS_PER_BATCH):
@@ -409,11 +421,12 @@ async def _run(network: str, nmap: str | None, mock: bool, options: dict,
                     raise TimeoutError(f"deep scan budget of {timeout}s exhausted")
                 batch = targets[start:start + HOSTS_PER_BATCH]
                 xml_text = await asyncio.to_thread(
-                    _run_batch, nmap, network, options, batch, skip_discovery,
+                    _run_batch, nmap, network, options, batch,
+                    skip_discovery and all(ip in proven for ip in batch),
                     max(1, int(remaining)), _cancel.is_set)
                 # Save each batch before starting the next: nmap buffers <host>
                 # blocks, so this is the only point its results are recoverable.
-                persist(parse_nmap_xml(xml_text))
+                await asyncio.to_thread(persist, parse_nmap_xml(xml_text))
                 _state["scanned"] += len(batch)
         _state["status"] = "cancelled" if _cancel.is_set() else "done"
     except asyncio.CancelledError:

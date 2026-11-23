@@ -214,6 +214,23 @@ SENDERS = {
 }
 
 
+def _scrub(detail: str, channel: str, c: dict) -> str:
+    """Keep credentials out of the delivery log.
+
+    httpx quotes the offending URL in its own error text, and for Telegram the token is
+    inside that URL while the Slack and webhook URLs *are* the credential. A mistyped
+    value would otherwise be written to notification_log, the app log and
+    GET /notifications — the one place this module's write-only rule is easy to break by
+    accident.
+    """
+    out = str(detail)
+    for field in sorted(SECRETS.get(channel, ())):
+        value = str(c.get(field) or "")
+        if len(value) >= 6:
+            out = out.replace(value, "***")
+    return out
+
+
 # --- dispatch ---------------------------------------------------------------
 
 def deliver(message: str, kind: str = "info", target: str = "") -> list[dict]:
@@ -233,6 +250,7 @@ def deliver(message: str, kind: str = "info", target: str = "") -> list[dict]:
                 ok, detail = SENDERS[channel](c, message, kind, target)
             except Exception as exc:  # never let one channel crash the rest
                 ok, detail = False, f"{type(exc).__name__}: {exc}"
+        detail = _scrub(detail, channel, c)
         db.log_notification(channel, target, kind, message, ok, detail)
         results.append({"channel": channel, "ok": ok, "detail": detail})
         if not ok:
@@ -274,9 +292,12 @@ def send_test(channel: str) -> dict:
             ok, detail = SENDERS[channel](c, message, "test", "test")
         except Exception as exc:
             ok, detail = False, f"{type(exc).__name__}: {exc}"
+    detail = _scrub(detail, channel, c)
     db.log_notification(channel, "test", "test", message, ok, detail)
     return {"channel": channel, "ok": ok, "detail": detail}
 
 
 def shutdown() -> None:
-    _executor.shutdown(wait=False)
+    # Wait for the queue: an alert raised seconds before a restart should still reach
+    # Telegram. Dropping it silently is the one failure mode an operator never sees.
+    _executor.shutdown(wait=True)

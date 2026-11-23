@@ -1474,8 +1474,8 @@ button { font-family: inherit; }
 }
 .card .detail .dtext.err svg { color: var(--rose); flex-shrink: 0; }
 .card .detail .dtext.err .err-kind { margin-right: 0; flex-shrink: 0; }
-.gauge.empty .gtxt { color: var(--faint); }
-.gauge.empty .track { stroke: rgba(255,255,255,0.06); }
+.gauge.empty .gtxt, .wr-gauge.empty .gtxt { color: var(--faint); }
+.gauge.empty .track, .wr-gauge.empty .track { stroke: rgba(255,255,255,0.06); }
 
 .sx { --sx: var(--magenta); margin-top: 18px; border-top: 1px solid var(--stroke-2); padding-top: 14px; }
 .sx-toggle {
@@ -1758,7 +1758,11 @@ button { font-family: inherit; }
 .hv-table { margin-top: 12px; border: 1px solid var(--stroke-2); border-radius: 12px; overflow: hidden; background: rgba(255,255,255,0.02); }
 /* head inside the scrolling body: a head outside the gutter drifts column by column */
 .hv-body { max-height: 330px; overflow-y: auto; }
-.hv-row { display: grid; grid-template-columns: 24px minmax(118px,1.4fr) minmax(82px,0.9fr) 76px minmax(94px,1fr) minmax(88px,0.9fr) 132px minmax(76px,0.8fr) 116px; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--stroke-2); }
+/* Nine columns never fit the 920px-wide discovery modal without a sideways
+   scrollbar, so the desktop grid drops Guest OS and Datastore — both already
+   live in the VM detail facts. Breakpoints follow the modal, not the viewport. */
+.hv-row { display: grid; grid-template-columns: 24px minmax(110px,1.5fr) minmax(78px,1fr) 72px minmax(84px,0.9fr) 128px 110px; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--stroke-2); }
+.hv-row > :nth-child(5), .hv-row > :nth-child(8) { display: none; }
 .hv-row:last-child { border-bottom: none; }
 .hv-head { position: sticky; top: 0; z-index: 2; height: 34px; box-sizing: border-box; background: rgb(25, 30, 47); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); }
 .hv-cell { font-size: 12.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
@@ -1801,15 +1805,22 @@ button { font-family: inherit; }
 .hv-facts-src { margin-left: auto; font-family: var(--mono); font-size: 10.5px; font-weight: 400; letter-spacing: 0; text-transform: none; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hv-facts .hv-detail-grid { gap: 2px 16px; }
 .hv-facts .form-problem { margin: 0; }
+/* the outage banner sits above the facts, not instead of them */
+.hv-facts .form-problem.hv-facts-err { margin-bottom: 11px; }
 
-@media (max-width: 900px) {
+@container dis (max-width: 879px) {
   .hv-form-row { grid-template-columns: 1fr; }
-  .hv-row { grid-template-columns: 24px minmax(110px,1.5fr) minmax(78px,1fr) 72px minmax(84px,0.9fr) 128px 110px; }
-  .hv-row > :nth-child(5), .hv-row > :nth-child(8) { display: none; }
   .hv-ds-row { grid-template-columns: minmax(0,1.2fr) 66px minmax(56px,1fr) auto 76px; }
 }
 
-@media (max-width: 640px) {
+/* a narrow window fits name, power and the whole address, nothing else — Host and
+   Load are one click away in the VM facts */
+@container dis (max-width: 699px) {
+  .hv-row { grid-template-columns: 18px minmax(0,1fr) 74px 112px 96px; gap: 6px; padding: 7px 9px; }
+  .hv-row > :nth-child(3), .hv-row > :nth-child(7) { display: none; }
+}
+
+@container dis (max-width: 543px) {
   .hv-head-actions { width: 100%; justify-content: space-between; }
   .hv-form-row { gap: 12px; }
   .hv-creds { grid-template-columns: 1fr; }

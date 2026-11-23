@@ -25,9 +25,19 @@ def _rollup_row(target, bucket):
         return conn.execute("SELECT * FROM uptime_rollup WHERE target=? AND bucket=?", (target, bucket)).fetchone()
 
 
+def _hour(ts: float) -> int:
+    return int(ts // 3600) * 3600
+
+
+def _one(rows, **kw):
+    """Aggregate `rows` (all inside one hour) the way the rollup pass does."""
+    out = db._rollup_stream(rows, **kw)
+    return out[0] if out else db._new_bucket(0)
+
+
 def test_aggregate_counts_downtime_and_outages():
     rows = [{"ts": 0, "up": 1}, {"ts": 10, "up": 0}, {"ts": 20, "up": 0}, {"ts": 30, "up": 1}]
-    a = db._aggregate(rows)
+    a = _one(rows)
     assert a["samples"] == 4
     assert a["up_samples"] == 2
     assert a["down_seconds"] == 20      # gaps after the two failed checks
@@ -36,14 +46,35 @@ def test_aggregate_counts_downtime_and_outages():
 
 
 def test_aggregate_window_opens_down():
-    a = db._aggregate([{"ts": 0, "up": 0}, {"ts": 10, "up": 1}])
+    a = _one([{"ts": 0, "up": 0}, {"ts": 10, "up": 1}])
     assert a["outages"] == 1
     assert a["down_seconds"] == 10
 
 
 def test_aggregate_empty():
-    a = db._aggregate([])
+    a = _one([])
     assert a["samples"] == 0 and a["up_samples"] == 0 and a["outages"] == 0
+
+
+def test_rollup_stream_splits_hours_and_carries_the_run():
+    """One six-hour outage must stay one outage of six hours.
+
+    Aggregating each hour on its own counted it once per bucket and capped the longest
+    outage at 3600s, which made Reports show an outage a server had never had.
+    """
+    base = _hour(time.time()) - 6 * 3600
+    rows = []
+    for h in range(6):                    # down for the whole of six hours
+        for i in range(4):
+            rows.append({"ts": base + h * 3600 + i * 60, "up": 0})
+    rows.append({"ts": base + 6 * 3600 + 60, "up": 1})   # recovery, next hour
+    buckets = db._rollup_stream(rows)
+    assert len(buckets) == 7              # the recovery sample lands in its own hour
+    assert sum(b["outages"] for b in buckets) == 1
+    assert sum(b["down_seconds"] for b in buckets) == 6 * 3600 + 60
+    assert max(b["longest_outage_s"] for b in buckets) > 5 * 3600
+    assert buckets[-1]["ends_down"] == 0 and buckets[-2]["ends_down"] == 1
+
 
 
 def test_rollup_completed_hour_is_idempotent(temp_db):
@@ -67,6 +98,21 @@ def test_rollup_leaves_current_hour_alone(temp_db):
     db.rollup_completed_hours()
     with db.get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM uptime_rollup").fetchone()[0] == 0
+
+
+def test_three_hour_outage_is_one_outage_in_the_report(temp_db):
+    """What the operator reads: a long outage must not look like an hourly flapping one."""
+    db.upsert_target({"name": "r1", "type": "ping", "address": "1.1.1.1"})
+    now_bucket = int(time.time() // 3600) * 3600
+    for h in (3, 2, 1):
+        for i in range(4):
+            _insert("r1", now_bucket - h * 3600 + i * 60, False)
+    _insert("r1", now_bucket + 30, True)
+    db.rollup_completed_hours()
+    t = db.uptime_report(24, 99.9)["targets"][0]
+    assert t["outages"] == 1
+    assert 7300 < t["longest_outage_seconds"] < 11000   # one run, not three hourly ones
+    assert t["downtime_seconds"] > 7000                 # measured while it was still down
 
 
 def test_report_combines_rollup_and_live_hour(temp_db):

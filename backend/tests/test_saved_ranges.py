@@ -99,6 +99,31 @@ def test_delete_every_range_is_allowed_and_stays_empty(temp_db):
     assert ranges.get_ranges() == []
 
 
+def test_the_seed_never_overwrites_a_saved_list(temp_db):
+    assert db.seed_saved_ranges([{"cidr": "10.0.0.0/24"}]) is True
+    assert db.seed_saved_ranges([{"cidr": "10.9.9.0/24"}]) is False
+    assert [r["cidr"] for r in db.get_saved_ranges()] == ["10.0.0.0/24"]
+
+
+def test_a_seed_cannot_overwrite_a_concurrent_first_save(temp_db, monkeypatch):
+    """Two sessions opening Discover on a fresh install both see "nothing saved"; the
+    defaults must not be written over the list the other one has just typed."""
+    real_get = db.get_saved_ranges
+    other = [{"id": "x", "label": "HQ", "cidr": "192.168.200.0/24", "hosts": 254, "private": True}]
+
+    def racy():
+        value = real_get()
+        if value is None and not racy.fired:
+            racy.fired = True
+            db.set_saved_ranges(other)   # lands after this reader looked, before it seeds
+            return None                  # the stale answer the reader already has
+        return value
+
+    racy.fired = False
+    monkeypatch.setattr(db, "get_saved_ranges", racy)
+    assert [r["cidr"] for r in ranges.get_ranges()] == ["192.168.200.0/24"]
+
+
 def test_duplicate_cidr_is_rejected_even_in_another_form(temp_db):
     with pytest.raises(ValueError, match="already saved"):
         ranges.save_ranges([{"cidr": "10.0.0.0/24"}, {"cidr": "10.0.0.77/24"}])

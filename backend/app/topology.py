@@ -196,7 +196,11 @@ def compare_baseline(baseline_id: int) -> dict | None:
 
 
 def auto_graph(include_discovered: bool = False) -> dict:
-    """Build a starter topology from monitored targets (and optionally discovered hosts)."""
+    """Build a starter topology from monitored targets (and optionally discovered hosts).
+
+    Nodes the operator placed by hand, and the links between them, are carried into the
+    rebuilt map instead of being replaced by it.
+    """
     targets = db.list_targets()
     previous = _normalize(db.get_topology_graph() or _empty())
     nodes: list[dict] = [
@@ -249,6 +253,23 @@ def auto_graph(include_discovered: bool = False) -> dict:
             match["inventory"] = old["inventory"]
         else:
             nodes.append(old)
+
+    # A hand-drawn node is documentation someone placed on purpose, so a rebuild has to
+    # leave it and its links where they were. "cloud"/"core" and the target/discovery
+    # nodes are rebuilt above: carrying those over would double them up.
+    built = {n["id"] for n in nodes}
+    for old in previous["nodes"]:
+        if old["id"] in built or old["target"] or old["meta"].get("discovered"):
+            continue
+        nodes.append(old)
+    placed = {(l["source"], l["target"]) for l in links}
+    ids = {n["id"] for n in nodes}
+    for old in previous["links"]:
+        if (old["source"], old["target"]) in placed:
+            continue
+        if old["source"] not in ids or old["target"] not in ids:
+            continue
+        links.append(old)
     db.set_topology_graph(_normalize({"nodes": nodes, "links": links}))
     return get_graph()
 

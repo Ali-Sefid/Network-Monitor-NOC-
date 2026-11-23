@@ -64,6 +64,8 @@ CREATE TABLE IF NOT EXISTS uptime_rollup (
     down_seconds      REAL NOT NULL DEFAULT 0,
     outages           INTEGER NOT NULL DEFAULT 0,
     longest_outage_s  REAL NOT NULL DEFAULT 0,
+    ends_down         INTEGER NOT NULL DEFAULT 0,  -- last sample of the hour was down
+    open_run_s        REAL NOT NULL DEFAULT 0,     -- that outage's length so far
     PRIMARY KEY (target, bucket)
 );
 
@@ -143,6 +145,9 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(settings.db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
+    # The collector, a sweep and a deep scan all write here. Without a wait, the second
+    # writer gets an instant "database is locked" instead of its turn.
+    conn.execute("PRAGMA busy_timeout=5000;")
     return conn
 
 
@@ -175,6 +180,19 @@ def init_db() -> None:
                           ("error", "TEXT"), ("hosts_json", "TEXT")):
             if col not in scan_cols:
                 conn.execute(f"ALTER TABLE scans ADD COLUMN {col} {decl}")
+        rollup_cols = [row[1] for row in conn.execute("PRAGMA table_info(uptime_rollup)")]
+        for col, decl in (("ends_down", "INTEGER NOT NULL DEFAULT 0"), ("open_run_s", "REAL NOT NULL DEFAULT 0")):
+            if col not in rollup_cols:
+                conn.execute(f"ALTER TABLE uptime_rollup ADD COLUMN {col} {decl}")
+        # A sweep killed by a crash, a reboot or a stopped container never reached
+        # finish_scan, so its archive row still says 'running'. Nothing can cancel a task
+        # that does not exist: Discover would show a frozen progress bar on every reload,
+        # keep the CIDR box disabled and refuse to clear the archive.
+        conn.execute(
+            "UPDATE scans SET status='error', error='interrupted by a backend restart', "
+            "finished_at=COALESCE(finished_at, ?) WHERE status='running'",
+            (time.time(),),
+        )
 
 
 # --- Target CRUD (the database is the source of truth; TOML is only a first-run seed) ---
@@ -420,65 +438,94 @@ def resolve_alerts(target: str, kind: str) -> None:
 # rollup row that is kept for `uptime_retention_days`. This is the classic
 # time-series downsampling pattern: keep raw points briefly, keep summaries forever.
 
-def _aggregate(rows: list[dict]) -> dict:
-    """Summarise time-ordered samples (dicts with `ts` and `up`).
+def _new_bucket(bucket: int) -> dict:
+    return {"bucket": bucket, "samples": 0, "up_samples": 0, "down_seconds": 0.0,
+            "outages": 0, "longest_outage_s": 0.0, "ends_down": 0, "open_run_s": 0.0}
 
-    A sample's state is assumed to hold until the next sample, so the gap after a
-    failed check counts as downtime. An outage is an up->down transition (plus one
-    if the window opens already down).
+
+def _rollup_stream(rows: list[dict], *, carried_run: float = 0.0,
+                   was_down: bool = False) -> list[dict]:
+    """Summarise a time-ordered sample stream (dicts with `ts` and `up`) per hour bucket.
+
+    A sample's state is assumed to hold until the next sample, so the gap after a failed
+    check counts as downtime. Two rules keep the hour boundaries honest, and they are the
+    reason this walks the whole stream instead of one hour at a time:
+
+      * the interval between two samples belongs to the bucket holding the *earlier* one,
+        so the few seconds an hour ends with are not dropped by the next hour;
+      * an outage starts on an actual up->down transition, so a six-hour outage is one
+        outage of six hours — not seven outages of at most one hour each.
+
+    `carried_run` / `was_down` continue the state from an earlier window. With nothing to
+    carry from, a stream that opens down counts as one outage (the state before the first
+    sample is unknown, so it is treated as up).
     """
-    samples = len(rows)
-    up = sum(1 for r in rows if r["up"])
-    down_seconds = 0.0
-    outages = 0
-    longest = 0.0
-    run = 0.0
-    prev = None
+    out: list[dict] = []
+    cur: dict | None = None
+    prev: dict | None = None
+    owner: dict | None = None  # the bucket `prev` belonged to, which owns the gap after it
+    run = carried_run if was_down else 0.0
+    prior_down = was_down
+
+    def close(b: dict) -> None:
+        b["ends_down"] = 1 if prev is not None and not prev["up"] else 0
+        b["open_run_s"] = run if b["ends_down"] else 0.0
+        # An outage still running at the hour mark is at least this long already, and
+        # the report reads `longest` as a max over buckets.
+        if b["ends_down"]:
+            b["longest_outage_s"] = max(b["longest_outage_s"], run)
+
     for r in rows:
-        if prev is not None:
+        bucket = int(r["ts"] // 3600) * 3600
+        if cur is None or cur["bucket"] != bucket:
+            if cur is not None:
+                close(cur)
+                out.append(cur)
+            cur = _new_bucket(bucket)
+        cur["samples"] += 1
+        cur["up_samples"] += 1 if r["up"] else 0
+        down = not r["up"]
+        if prev is not None and not prev["up"]:
             gap = max(0.0, r["ts"] - prev["ts"])
-            if prev["up"]:
+            owner["down_seconds"] += gap
+            run += gap
+            cur["longest_outage_s"] = max(cur["longest_outage_s"], run)
+            if not down:
                 run = 0.0
-                if not r["up"]:
-                    outages += 1
-            else:
-                down_seconds += gap
-                run += gap
-                longest = max(longest, run)
-        prev = r
-    if rows and not rows[0]["up"]:
-        outages += 1
-    return {"samples": samples, "up_samples": up, "down_seconds": down_seconds,
-            "outages": outages, "longest_outage_s": longest}
+        if down and not prior_down:
+            cur["outages"] += 1
+        prior_down = down
+        owner, prev = cur, r
+    if cur is not None:
+        close(cur)
+        out.append(cur)
+    return out
 
 
 def rollup_completed_hours() -> None:
     """Fold every finished hour still present in `samples` into `uptime_rollup`.
 
-    Idempotent and incremental: hours already rolled up are skipped, and once an
-    hour's raw samples are pruned its summary row simply stays behind.
+    Every finished hour is rewritten from one continuous pass, which both keeps the
+    carry-over state correct and repairs rows written by the older per-hour maths. Once
+    an hour's raw samples are pruned its summary row simply stays behind.
     """
     now_bucket = int(time.time() // 3600) * 3600
     with get_conn() as conn:
         names = [r[0] for r in conn.execute("SELECT name FROM targets")]
         for name in names:
-            done = {r[0] for r in conn.execute("SELECT bucket FROM uptime_rollup WHERE target=?", (name,))}
             rows = conn.execute(
                 "SELECT ts, up FROM samples WHERE target=? AND ts<? ORDER BY ts ASC", (name, now_bucket)
             ).fetchall()
-            buckets: dict[int, list[dict]] = {}
-            for r in rows:
-                buckets.setdefault(int(r["ts"] // 3600) * 3600, []).append({"ts": r["ts"], "up": r["up"]})
-            for bucket, rs in buckets.items():
-                if bucket in done:
-                    continue
-                a = _aggregate(rs)
+            for a in _rollup_stream([{"ts": r["ts"], "up": r["up"]} for r in rows]):
                 conn.execute(
-                    "INSERT INTO uptime_rollup(target,bucket,samples,up_samples,down_seconds,outages,longest_outage_s) "
-                    "VALUES(?,?,?,?,?,?,?) ON CONFLICT(target,bucket) DO UPDATE SET "
+                    "INSERT INTO uptime_rollup(target,bucket,samples,up_samples,down_seconds,outages,"
+                    "longest_outage_s,ends_down,open_run_s) VALUES(?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(target,bucket) DO UPDATE SET "
                     "samples=excluded.samples, up_samples=excluded.up_samples, down_seconds=excluded.down_seconds, "
-                    "outages=excluded.outages, longest_outage_s=excluded.longest_outage_s",
-                    (name, bucket, a["samples"], a["up_samples"], a["down_seconds"], a["outages"], a["longest_outage_s"]),
+                    "outages=excluded.outages, longest_outage_s=excluded.longest_outage_s, "
+                    "ends_down=excluded.ends_down, open_run_s=excluded.open_run_s",
+                    (name, a["bucket"], a["samples"], a["up_samples"], a["down_seconds"], a["outages"],
+                     a["longest_outage_s"], a["ends_down"], a["open_run_s"]),
                 )
 
 
@@ -501,14 +548,24 @@ def uptime_report(hours: int, sla_target_pct: float) -> dict:
         for t in targets:
             name = t["name"]
             roll = conn.execute(
-                "SELECT bucket, samples, up_samples, down_seconds, outages, longest_outage_s "
+                "SELECT bucket, samples, up_samples, down_seconds, outages, longest_outage_s, "
+                "ends_down, open_run_s "
                 "FROM uptime_rollup WHERE target=? AND bucket>=? AND bucket<? ORDER BY bucket",
                 (name, start_bucket, now_bucket),
             ).fetchall()
             cur = conn.execute(
                 "SELECT ts, up FROM samples WHERE target=? AND ts>=? ORDER BY ts ASC", (name, now_bucket)
             ).fetchall()
-            ca = _aggregate([{"ts": r["ts"], "up": r["up"]} for r in cur])
+            # A run still open at the end of the last rolled hour continues into this
+            # partial hour, so seed the carry from it: otherwise a multi-hour outage
+            # crossing into the current hour is counted a second time.
+            prev_hour = roll[-1] if roll and roll[-1]["bucket"] == now_bucket - 3600 else None
+            live = _rollup_stream(
+                [{"ts": r["ts"], "up": r["up"]} for r in cur],
+                carried_run=prev_hour["open_run_s"] if prev_hour else 0.0,
+                was_down=bool(prev_hour["ends_down"]) if prev_hour else False,
+            )
+            ca = live[0] if live else _new_bucket(now_bucket)
             samples = sum(r["samples"] for r in roll) + ca["samples"]
             up = sum(r["up_samples"] for r in roll) + ca["up_samples"]
             down = sum(r["down_seconds"] for r in roll) + ca["down_seconds"]
@@ -619,8 +676,13 @@ def delete_scan(scan_id: int) -> dict | None:
 
 
 def clear_scans() -> list[dict]:
-    """Archive wipe. An in-flight sweep is not history yet, so it stays."""
+    """Archive wipe. An in-flight sweep is not history yet, so it stays.
+
+    Snapshot and delete share one transaction: a sweep that closes its row between the
+    two would be deleted after the snapshot, leaving an archive with no Undo.
+    """
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute("SELECT * FROM scans WHERE status != 'running' ORDER BY id DESC").fetchall()
         conn.execute("DELETE FROM scans WHERE status != 'running'")
     return [_row_to_scan(r, with_hosts=True) for r in rows]
@@ -653,19 +715,25 @@ def restore_scans(scans: list[dict]) -> int:
 
 
 def upsert_discovered_host(ip: str, hostname: str | None, latency_ms: float | None, scan_id: int) -> None:
+    """Record a live address from the ping sweep.
+
+    A sweep rarely resolves anything: printers, phones and appliances do not answer
+    reverse DNS, and a busy resolver times out for whole subnets. COALESCE keeps the name
+    another path already found, exactly as upsert_deep_scan does, so the Name column is
+    not blanked by a sweep that simply had nothing to say.
+    """
     now = time.time()
     with get_conn() as conn:
         conn.execute(
             "INSERT INTO discovered_hosts(ip, hostname, latency_ms, scan_id, first_seen, last_seen) "
-            "VALUES(?,?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET hostname=excluded.hostname, "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(ip) DO UPDATE SET "
+            "hostname=COALESCE(excluded.hostname, discovered_hosts.hostname), "
             "latency_ms=excluded.latency_ms, scan_id=excluded.scan_id, last_seen=excluded.last_seen",
             (ip, hostname, latency_ms, scan_id, now, now),
         )
 
 
-def list_discovered_hosts() -> list[dict]:
-    with get_conn() as conn:
-        rows = conn.execute("SELECT * FROM discovered_hosts ORDER BY last_seen DESC").fetchall()
+def _host_rows(rows) -> list[dict]:
     out = []
     for r in rows:
         d = dict(r)
@@ -675,6 +743,12 @@ def list_discovered_hosts() -> list[dict]:
             d["open_ports"] = []
         out.append(d)
     return out
+
+
+def list_discovered_hosts() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM discovered_hosts ORDER BY last_seen DESC").fetchall()
+    return _host_rows(rows)
 
 
 def upsert_deep_scan(ip: str, hostname: str | None, ports: list[dict], os_guess: str | None) -> None:
@@ -698,20 +772,29 @@ def upsert_deep_scan(ip: str, hostname: str | None, ports: list[dict], os_guess:
 
 def delete_discovered_host(ip: str) -> dict | None:
     """Drop one host, handing it back so the UI can undo a single-row delete too."""
-    snapshot = next((h for h in list_discovered_hosts() if h["ip"] == ip), None)
-    if snapshot is None:
-        return None
     with get_conn() as conn:
+        # IMMEDIATE holds the write lock across the read, so a sweep cannot rewrite this
+        # row between the snapshot and the delete and have the change vanish.
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT * FROM discovered_hosts WHERE ip=? ORDER BY last_seen DESC", (ip,)).fetchall()
         conn.execute("DELETE FROM discovered_hosts WHERE ip=?", (ip,))
-    return snapshot
+    return (_host_rows(rows) or [None])[0]
 
 
 def clear_discovered_hosts() -> list[dict]:
-    """Empty the results table, handing back the rows so the UI can undo."""
-    snapshot = list_discovered_hosts()
+    """Empty the results table, handing back the rows so the UI can undo.
+
+    Snapshot and delete share one transaction on purpose: a sweep still running writes
+    hosts between two separate statements, and those rows would be deleted after the
+    snapshot was taken — gone with no Undo. IMMEDIATE takes the write lock first, so the
+    rows an operator restores are exactly the rows that were removed.
+    """
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute("SELECT * FROM discovered_hosts ORDER BY last_seen DESC").fetchall()
         conn.execute("DELETE FROM discovered_hosts")
-    return snapshot
+    return _host_rows(rows)
 
 
 def restore_discovered_hosts(hosts: list[dict]) -> int:
@@ -756,15 +839,7 @@ def replace_cdp_neighbors(device: str, neighbors: list[dict]) -> None:
             )
 
 
-def list_cdp_neighbors(device: str | None = None) -> list[dict]:
-    with get_conn() as conn:
-        if device:
-            rows = conn.execute(
-                "SELECT * FROM cdp_neighbors WHERE device=? ORDER BY local_port, neighbor_device",
-                (device,)).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM cdp_neighbors ORDER BY device, local_port, neighbor_device").fetchall()
+def _neighbor_rows(rows) -> list[dict]:
     out = []
     for r in rows:
         d = dict(r)
@@ -776,11 +851,27 @@ def list_cdp_neighbors(device: str | None = None) -> list[dict]:
     return out
 
 
-def clear_cdp_neighbors() -> list[dict]:
-    snapshot = list_cdp_neighbors()
+def list_cdp_neighbors(device: str | None = None) -> list[dict]:
     with get_conn() as conn:
+        if device:
+            rows = conn.execute(
+                "SELECT * FROM cdp_neighbors WHERE device=? ORDER BY local_port, neighbor_device",
+                (device,)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM cdp_neighbors ORDER BY device, local_port, neighbor_device").fetchall()
+    return _neighbor_rows(rows)
+
+
+def clear_cdp_neighbors() -> list[dict]:
+    """Empty the CDP cache and hand the rows back for Undo, in one transaction: a query
+    still finishing would otherwise add neighbors that get deleted but never returned."""
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT * FROM cdp_neighbors ORDER BY device, local_port, neighbor_device").fetchall()
         conn.execute("DELETE FROM cdp_neighbors")
-    return snapshot
+    return _neighbor_rows(rows)
 
 
 def restore_cdp_neighbors(neighbors: list[dict]) -> int:
@@ -830,22 +921,17 @@ def list_lldp_neighbors(device: str | None = None) -> list[dict]:
         else:
             rows = conn.execute(
                 "SELECT * FROM lldp_neighbors ORDER BY device, local_port, neighbor_device").fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        try:
-            d["capabilities"] = json.loads(d["capabilities"])
-        except json.JSONDecodeError:
-            d["capabilities"] = []
-        out.append(d)
-    return out
+    return _neighbor_rows(rows)
 
 
 def clear_lldp_neighbors() -> list[dict]:
-    snapshot = list_lldp_neighbors()
+    """Empty the LLDP cache and hand the rows back for Undo, in one transaction."""
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT * FROM lldp_neighbors ORDER BY device, local_port, neighbor_device").fetchall()
         conn.execute("DELETE FROM lldp_neighbors")
-    return snapshot
+    return _neighbor_rows(rows)
 
 
 def restore_lldp_neighbors(neighbors: list[dict]) -> int:
@@ -924,6 +1010,37 @@ def replace_saved_ranges(ranges: list, base_rev: int | None = None) -> bool:
 
 def set_saved_ranges(ranges: list) -> None:
     replace_saved_ranges(ranges)
+
+
+def seed_saved_ranges(ranges: list) -> bool:
+    """Store the first-run defaults, unless a readable list is already saved.
+
+    The unconditional write this replaced could land after another session's first
+    save, and the ranges the operator had just typed were gone with no error anywhere.
+    A stored blob that cannot be read is a different case: replacing it is the only
+    way the Discover panel works again.
+    """
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM settings WHERE key='discovery_ranges'").fetchone()
+        if row:
+            try:
+                if isinstance(json.loads(row["value"]), list):
+                    return False
+            except json.JSONDecodeError:
+                pass
+        rev_row = conn.execute("SELECT value FROM settings WHERE key='discovery_ranges_rev'").fetchone()
+        try:
+            rev = int(rev_row["value"]) if rev_row else 0
+        except (TypeError, ValueError):
+            rev = 0
+        for key, value in (("discovery_ranges", json.dumps(ranges)), ("discovery_ranges_rev", str(rev + 1))):
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+    return True
 
 
 # --- Topology graph (stored as one JSON blob in `settings`, like notification config) ---

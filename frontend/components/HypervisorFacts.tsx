@@ -91,23 +91,24 @@ export default function HypervisorFacts({ target }: { target: Target }) {
   const x = target.latest?.extra as VmwareExtra | undefined;
   if (!x) return null;
 
-  if (x.error) {
-    return (
-      <div className="hv-facts">
-        <p className="form-problem">
-          <Icon name="alert-triangle" size={15} />
-          <span>
-            <span className="err-kind">{x.error_kind ?? "error"}</span>
-            {x.error}
-            {x.hint ? <><br />{x.hint}</> : null}
-          </span>
-        </p>
-      </div>
-    );
-  }
-
   const rows = rowsFor(x);
-  if (rows.length === 0) return null;
+  const problem = x.error ? (
+    <p className={`form-problem${rows.length ? " hv-facts-err" : ""}`}>
+      <Icon name="alert-triangle" size={15} />
+      <span>
+        <span className="err-kind">{x.error_kind ?? "error"}</span>
+        {x.error}
+        {x.hint ? <><br />{x.hint}</> : null}
+      </span>
+    </p>
+  ) : null;
+
+  // A powered-off VM still knows what it is: the banner explains the outage, the facts
+  // explain the machine. Only a read that produced nothing shows the banner alone.
+  if (rows.length === 0) {
+    if (!problem) return null;
+    return <div className="hv-facts">{problem}</div>;
+  }
 
   return (
     <div className="hv-facts">
@@ -116,6 +117,7 @@ export default function HypervisorFacts({ target }: { target: Target }) {
         {x.kind === "host" ? "Hypervisor" : "Virtual machine"}
         <span className="hv-facts-src">{x.mode === "mock" ? "simulated inventory" : target.address}</span>
       </div>
+      {problem}
       <div className="hv-detail-grid">
         {rows.map((r) => (
           <span key={r.label}>

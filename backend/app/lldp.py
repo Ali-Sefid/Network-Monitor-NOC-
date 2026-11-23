@@ -188,25 +188,43 @@ def _man_addr_map(man_walk: dict) -> dict:
     return out
 
 
+def _neighbor_rows(walks: dict, man_walk: dict) -> list[str]:
+    """Every `timeMark.localPortNum.remIndex` seen in any lldpRemTable column.
+
+    Keying the join on lldpRemSysName alone lost the neighbors that answer without a
+    system name — some APs, phones and older firmware — so they never appeared on the
+    map even though the rest of their row did.
+    """
+    keys: dict[str, None] = {}
+    columns = dict(walks)
+    columns[OID_REM_MAN_ADDR] = man_walk
+    for column, entries in columns.items():
+        for oid in entries:
+            parts = oid[len(column) + 1:].split(".")
+            # the management-address index continues past the row with subtype, length
+            # and the address octets; the first three parts still name the neighbor row
+            if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
+                continue
+            keys.setdefault(".".join(parts[:3]))
+    return list(keys)
+
+
 def parse_lldp_walk(walks: dict, loc_port_desc: dict, man_walk: dict) -> list[dict]:
     """Join per-column SNMP walks into neighbor rows. Pure function."""
     man = _man_addr_map(man_walk)
     out: list[dict] = []
-    for oid, name in walks.get(OID_REM_SYS_NAME, {}).items():
-        suffix = oid[len(OID_REM_SYS_NAME) + 1:]
+    for suffix in _neighbor_rows(walks, man_walk):
         parts = suffix.split(".")
-        if len(parts) != 3:
-            continue
-        try:
-            local_num, rem_index = int(parts[1]), int(parts[2])
-        except ValueError:
-            continue
+        local_num, rem_index = int(parts[1]), int(parts[2])
 
         def col(c):
             return walks.get(c, {}).get(f"{c}.{suffix}")
 
         chassis = decode_lldp_id(col(OID_REM_CHASSIS_ID), col(OID_REM_CHASSIS_SUBTYPE), "chassis")
-        neighbor = _text(name) or chassis
+        neighbor = _text(col(OID_REM_SYS_NAME)) or chassis
+        if not neighbor:
+            # no name and no chassis id: the management address is all there is to label it
+            neighbor = man.get((local_num, rem_index))
         if not neighbor:
             continue
         local_port = _text(loc_port_desc.get(f"{OID_LOC_PORT_DESC}.{local_num}")) or f"Port {local_num}"

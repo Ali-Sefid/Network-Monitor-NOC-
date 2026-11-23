@@ -12,8 +12,16 @@ OIDs (Object Identifiers). The common ones used here come from two standard MIBs
     ifTable    1.3.6.1.2.1.2.2     one row per network interface:
         ifDescr       .2.2.1.2     interface name (e.g. GigabitEthernet0/1)
         ifOperStatus  .2.2.1.8     1=up, 2=down
-        ifInOctets    .2.2.1.10    total bytes received (a counter)
-        ifOutOctets   .2.2.1.16    total bytes sent (a counter)
+        ifInOctets    .2.2.1.10    total bytes received (a 32-bit counter)
+        ifOutOctets   .2.2.1.16    total bytes sent (a 32-bit counter)
+
+  ifXTable (1.3.6.1.2.1.31.1.1.*) — the high-capacity counters of the same rows
+    ifHCInOctets   .31.1.1.1.6    bytes received in a 64-bit counter
+    ifHCOutOctets  .31.1.1.1.10   bytes sent in a 64-bit counter
+                  Read when the agent has them, because a 32-bit counter rolls over
+                  every 4.29 GB — about 34 seconds of a gigabit link, so one normal
+                  polling interval can hide several rollovers and report a fraction
+                  of the real bandwidth.
 
   HOST-RESOURCES-MIB (1.3.6.1.2.1.25.*)
     hrProcessorLoad  .25.3.3.1.2   per-core CPU load (%)
@@ -52,6 +60,8 @@ OID_IF_DESCR = "1.3.6.1.2.1.2.2.1.2"
 OID_IF_OPER_STATUS = "1.3.6.1.2.1.2.2.1.8"
 OID_IF_IN_OCTETS = "1.3.6.1.2.1.2.2.1.10"
 OID_IF_OUT_OCTETS = "1.3.6.1.2.1.2.2.1.16"
+OID_IF_HC_IN_OCTETS = "1.3.6.1.2.1.31.1.1.1.6"
+OID_IF_HC_OUT_OCTETS = "1.3.6.1.2.1.31.1.1.1.10"
 OID_HR_CPU_LOAD = "1.3.6.1.2.1.25.3.3.1.2"
 OID_HR_STORAGE = "1.3.6.1.2.1.25.2.3.1"
 OID_HR_STORAGE_RAM = "1.3.6.1.2.1.25.2.1.2"
@@ -321,6 +331,9 @@ class MockSNMPClient(SNMPClient):
             if iface["oper_status"] == "up":
                 iface["in_octets"] += int(random.uniform(50_000, 500_000) * elapsed)
                 iface["out_octets"] += int(random.uniform(20_000, 200_000) * elapsed)
+            # A v2c agent reports the same traffic in the 64-bit ifXTable counters too.
+            iface["in_octets_64"] = iface["in_octets"]
+            iface["out_octets_64"] = iface["out_octets"]
         return {
             "sys_name": self.name,
             "sys_descr": "Simulated Cisco IOS switch (mock SNMP agent)",
@@ -403,6 +416,10 @@ class PysnmpClient(SNMPClient):
             status = await walk(OID_IF_OPER_STATUS)
             in_oct = await walk(OID_IF_IN_OCTETS)
             out_oct = await walk(OID_IF_OUT_OCTETS)
+            # ifXTable is optional: an agent without it answers nothing and the 32-bit
+            # counters above are used, exactly as before.
+            hc_in = await walk(OID_IF_HC_IN_OCTETS)
+            hc_out = await walk(OID_IF_HC_OUT_OCTETS)
             cpu_percent, mem_percent, oid_error = await self._health(get, walk)
         finally:
             engine.close_dispatcher()
@@ -410,13 +427,20 @@ class PysnmpClient(SNMPClient):
         interfaces = []
         for oid, if_name in descr.items():
             idx = oid.rsplit(".", 1)[-1]
-            interfaces.append({
+            row = {
                 "index": int(idx),
                 "name": str(if_name),
                 "oper_status": "up" if _int(status.get(f"{OID_IF_OPER_STATUS}.{idx}")) == 1 else "down",
                 "in_octets": _int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}")),
                 "out_octets": _int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}")),
-            })
+            }
+            in64 = _int(hc_in.get(f"{OID_IF_HC_IN_OCTETS}.{idx}"))
+            out64 = _int(hc_out.get(f"{OID_IF_HC_OUT_OCTETS}.{idx}"))
+            if in64 is not None:
+                row["in_octets_64"] = in64
+            if out64 is not None:
+                row["out_octets_64"] = out64
+            interfaces.append(row)
         return {
             "sys_name": sys_name,
             "sys_descr": sys_descr,

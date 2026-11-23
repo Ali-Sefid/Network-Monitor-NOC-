@@ -45,6 +45,13 @@ function buildCells(hours: UptimeHour[]): Cell[] {
   return cells;
 }
 
+/** Hours each heatmap cell covers: `buildCells` groups the 7d/30d windows, so a cell
+ *  is not one hour there and the legend has to say what it actually is. */
+function cellSpan(hours: number): string {
+  const size = Math.max(1, Math.ceil(hours / MAX_CELLS));
+  return size === 1 ? "one hour" : `${size} hours`;
+}
+
 function cellClass(pct: number | null, sla: number): string {
   if (pct == null) return "empty";
   if (pct >= sla) return "met";
@@ -225,7 +232,7 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
                 <span className="li"><span className="sw warn" />Within 5% of SLA</span>
                 <span className="li"><span className="sw bad" />Breached</span>
                 <span className="li"><span className="sw empty" />No data yet</span>
-                <span className="li up-legend-note"><Icon name="info" size={13} />Each cell ≈ one hour; history accrues as the monitor runs.</span>
+                <span className="li up-legend-note"><Icon name="info" size={13} />Each cell ≈ {cellSpan(report.hours)}; history accrues as the monitor runs.</span>
               </div>
 
               <div className="up-list">

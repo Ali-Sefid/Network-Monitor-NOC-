@@ -115,6 +115,20 @@ def test_parse_walk_empty_name_falls_back_to_chassis():
     assert rows[0]["neighbor_device"] == "anon-box"
 
 
+def test_parse_walk_keeps_neighbors_that_send_no_sys_name():
+    """A row without lldpRemSysName is still a neighbor: some APs and phones answer the
+    remote table with only a chassis id, or only a management address."""
+    w = _walks()
+    w[lldp.OID_REM_CHASSIS_ID][f"{lldp.OID_REM_CHASSIS_ID}.0.3.1"] = b"ap-07"
+    w[lldp.OID_REM_CHASSIS_SUBTYPE][f"{lldp.OID_REM_CHASSIS_SUBTYPE}.0.3.1"] = 6
+    man = {f"{lldp.OID_REM_MAN_ADDR}.0.4.1.1.4.10.0.0.9": b"\x0a\x00\x00\x09"}
+    rows = lldp.parse_lldp_walk(w, {}, man)
+    names = [r["neighbor_device"] for r in rows]
+    assert "ap-07" in names
+    assert "10.0.0.9" in names
+    assert [r["neighbor_device"] for r in lldp.parse_lldp_walk(_walks(), {}, {})] == ["core-sw-01", "server-01"]
+
+
 # --- mock mode ---
 
 def test_mock_results_deterministic_and_shaped():

@@ -721,6 +721,25 @@ def test_a_second_connect_to_the_same_host_reuses_the_pin(monkeypatch):
     assert len(fake.logins) == 2                             # one login per connect
 
 
+def test_a_renewed_certificate_has_to_be_approved_again(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch)
+    rotated = cert_for("esx-rebuilt-overnight")
+    monkeypatch.setattr(vmware, "probe_certificate",
+                        lambda host, port=vmware.DEFAULT_PORT, timeout=None: dict(rotated))
+    logins = len(fake.logins)
+    again = asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET))
+    # The stored pin no longer matches what the host presents. Silently reusing it would
+    # send the credential to a certificate nobody approved; dead-ending on the open_session
+    # mismatch would leave the operator no way to re-approve.
+    assert again["status"] == "needs_approval" and again["rotated"] is True
+    assert again["fingerprint"] == rotated["display"]
+    assert len(fake.logins) == logins and vmware.get_connection(redact=False)["pin"] != rotated["sha256"]
+    ok = asyncio.run(vmware.connect("10.0.0.5", user="r", password=SECRET,
+                                    approve=rotated["sha256"]))
+    assert ok["status"] == "connected"
+    assert vmware.get_connection(redact=False)["pin"] == rotated["sha256"]
+
+
 def test_connect_detects_a_vcenter_and_stores_it(monkeypatch):
     result, _, _ = connect_live(monkeypatch, api_type="VirtualCenter")
     assert result["detected"] == "vCenter"
@@ -972,6 +991,34 @@ def test_a_gone_object_is_recorded_as_down_without_killing_the_session(monkeypat
     assert fake.disconnects == []                     # in-flight polls share the session
 
 
+def test_a_deleted_vm_does_not_cost_a_new_login_every_poll(monkeypatch):
+    _, fake, _ = connect_live(monkeypatch)
+    poll = {"type": "vmware", "name": "DC-01", "kind": "vm", "moid": "vm-101"}
+    gone = {"type": "vmware", "name": "GONE", "kind": "vm", "moid": "vm-404"}
+    vmware.poll_target(poll)                          # establishes the shared session
+    logins = len(fake.logins)
+    for _ in range(3):
+        assert vmware.poll_target(gone)["extra"]["error_kind"] == "gone"
+    # Dropping the reference for a missing object is not a session problem: the next poll
+    # would log in again, so every deleted VM burns a vSphere session every interval until
+    # the endpoint refuses new ones and the healthy targets start failing too.
+    assert len(fake.logins) == logins
+    assert vmware._session["si"] is not None
+
+
+def test_a_dead_session_is_still_rebuilt_by_the_next_poll(monkeypatch):
+    connect_live(monkeypatch)
+    poll = {"type": "vmware", "name": "DC-01", "kind": "vm", "moid": "vm-101"}
+    vmware.poll_target(poll)
+    assert vmware._session["si"] is not None
+
+    def expire(si, moid, kind, endpoint=""):
+        raise vmware.VMwareError("session", "The vSphere session expired.")
+    monkeypatch.setattr(vmware, "read_one", expire)
+    assert vmware.poll_target(poll)["extra"]["error_kind"] == "session"
+    assert vmware._session["si"] is None              # this one genuinely needs a new login
+
+
 def test_host_speeds_falls_back_to_reading_the_host(monkeypatch):
     _, fake, _ = connect_live(monkeypatch)
     db.drop_json_key(vmware.INVENTORY_KEY)            # no cached core speed
@@ -1130,6 +1177,44 @@ def test_a_disconnect_during_a_read_is_not_overwritten():
     snap = asyncio.run(go())
     assert snap["status"] == "cancelled"
     assert vmware.get_connection() is None and vmware.stored_inventory() is None
+
+
+def test_a_read_keeps_a_credential_rotated_while_it_ran():
+    configured()
+
+    async def go():
+        await vmware.start_refresh()
+        await asyncio.sleep(0.05)                      # mid-read: the snapshot is in flight
+        vmware.save_connection({"host": "10.0.0.5", "user": "readonly@vsphere.local",
+                                "password": "rotated-pw", "pin": "cd" * 32, "mock": True})
+        await vmware._task
+        return vmware.get_connection(redact=False)
+
+    conn = asyncio.run(go())
+    # start_refresh() captured the old row; finishing the read must write only what it
+    # learned, or a password the operator changed (or a certificate they re-approved)
+    # during those seconds silently reverts and every later poll fails on auth.
+    assert conn["password"] == "rotated-pw" and conn["user"] == "readonly@vsphere.local"
+    assert conn["pin"] == "cd" * 32 and conn["mode"] == "mock"
+    assert conn["product"] and conn["version"]        # inventory facts did land
+
+
+def test_a_read_of_a_forgotten_endpoint_stops_being_reported():
+    configured()
+
+    async def go():
+        await vmware.start_refresh()
+        await vmware._task
+        return vmware.get_inventory()
+
+    assert asyncio.run(go())["refresh"]["status"] == "done"
+    vmware.disconnect()
+    assert vmware.get_inventory()["refresh"] is None
+    vmware.save_connection({"host": "10.0.0.9", "user": "r", "password": SECRET,
+                            "pin": "ab" * 32, "mock": True})
+    # A progress block belongs to the endpoint that produced it: describing an old login
+    # under a new one, or after a Forget, leaves a banner the operator cannot clear.
+    assert vmware.get_inventory()["refresh"] is None
 
 
 def test_cancel_when_nothing_is_running_is_harmless():

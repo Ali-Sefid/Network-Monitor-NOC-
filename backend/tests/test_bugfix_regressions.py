@@ -645,3 +645,137 @@ def test_runtime_knobs_are_read_on_a_worker_thread(temp_db, monkeypatch):
     asyncio.run(go())
     assert len(seen) == 1, "the cycle should read runtime settings once"
     assert all(t is not threading.main_thread() for t in seen), "SQLite ran on the event loop"
+
+
+# --- sweep 3: a snapshot-then-delete clear must be one transaction -----------
+
+class _MidflightWriter:
+    """A write on a second connection, started while a clear sits between its snapshot
+    and its DELETE.
+
+    Taking the write lock up front (BEGIN IMMEDIATE) makes the intruder wait for the
+    DELETE to commit, so what the clear returns really is what it removed. Run the same
+    code without the transaction and the write lands in the gap: the row is deleted
+    although no snapshot ever mentioned it, so Undo restores the wrong list.
+    """
+
+    def __init__(self, write):
+        self.write = write
+        self.thread = None
+        self.fired = False
+
+    def fire(self):
+        self.thread = threading.Thread(target=self.write, daemon=True)
+        self.thread.start()
+
+    def landed(self):
+        self.thread.join(5)
+        assert not self.thread.is_alive(), "the racing write never finished"
+
+
+def _race_the_snapshot(monkeypatch, marker, racer):
+    """Hook the snapshot SELECT itself, so the intruder starts exactly inside the gap."""
+    real_connect = db._connect
+
+    class Wrapped:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def execute(self, sql, *args):
+            if marker in sql and not racer.fired:
+                racer.fired = True
+                racer.fire()
+                time.sleep(0.15)  # long enough for an unserialized write to land
+            return self.inner.execute(sql, *args)
+
+    monkeypatch.setattr(db, "_connect", lambda: Wrapped(real_connect()))
+    return racer
+
+
+def _assert_raced(monkeypatch, marker, write):
+    racer = _MidflightWriter(write)
+    _race_the_snapshot(monkeypatch, marker, racer)
+    return racer
+
+
+def test_clearing_the_hosts_keeps_one_a_sweep_found_mid_clear(temp_db, monkeypatch):
+    db.upsert_discovered_host("10.0.0.1", "gw", 1.0, 1)
+    racer = _assert_raced(monkeypatch, "SELECT * FROM discovered_hosts",
+                          lambda: db.upsert_discovered_host("10.0.0.2", "printer", 2.0, 1))
+    snapshot = db.clear_discovered_hosts()
+    racer.landed()
+    assert [h["ip"] for h in snapshot] == ["10.0.0.1"]
+    assert [h["ip"] for h in db.list_discovered_hosts()] == ["10.0.0.2"], \
+        "the mid-clear host was deleted without ever appearing in the Undo snapshot"
+
+
+def test_deleting_one_host_keeps_a_host_rescanned_mid_delete(temp_db, monkeypatch):
+    db.upsert_discovered_host("10.0.0.1", "old", 1.0, 1)
+    racer = _assert_raced(monkeypatch, "SELECT * FROM discovered_hosts WHERE ip",
+                          lambda: db.upsert_discovered_host("10.0.0.1", "late", 4.0, 2))
+    gone = db.delete_discovered_host("10.0.0.1")
+    racer.landed()
+    assert gone["hostname"] == "old"
+    assert [h["hostname"] for h in db.list_discovered_hosts()] == ["late"], \
+        "the sweep's fresh row was erased by a delete that had already decided its fate"
+
+
+def test_clearing_the_archive_keeps_a_sweep_that_ended_mid_clear(temp_db, monkeypatch):
+    first = db.create_scan("10.1.1.0/29", 8)
+    db.finish_scan(first, "done", 8, 3)
+    racer = _assert_raced(monkeypatch, "SELECT * FROM scans", lambda: db.finish_scan(
+        db.create_scan("10.2.2.0/29", 8), "done", 8, 1))
+    snapshot = db.clear_scans()
+    racer.landed()
+    assert [s["cidr"] for s in snapshot] == ["10.1.1.0/29"]
+    assert [s["cidr"] for s in db.list_scans()] == ["10.2.2.0/29"], \
+        "a sweep that closed during the clear vanished from the archive and from Undo"
+
+
+def test_clearing_cdp_keeps_neighbors_found_mid_clear(temp_db, monkeypatch):
+    db.replace_cdp_neighbors("sw1", [{"local_port": "Gi1/0", "neighbor_device": "ap1"}])
+    racer = _assert_raced(monkeypatch, "SELECT * FROM cdp_neighbors",
+                          lambda: db.replace_cdp_neighbors("sw2", [{"local_port": "Gi1/1",
+                                                                    "neighbor_device": "ap2"}]))
+    snapshot = db.clear_cdp_neighbors()
+    racer.landed()
+    assert [n["device"] for n in snapshot] == ["sw1"]
+    assert [n["device"] for n in db.list_cdp_neighbors()] == ["sw2"]
+
+
+def test_clearing_lldp_keeps_neighbors_found_mid_clear(temp_db, monkeypatch):
+    db.replace_lldp_neighbors("sw1", [{"local_port": "eth1", "neighbor_device": "ap1"}])
+    racer = _assert_raced(monkeypatch, "SELECT * FROM lldp_neighbors",
+                          lambda: db.replace_lldp_neighbors("sw2", [{"local_port": "eth2",
+                                                                     "neighbor_device": "ap2"}]))
+    snapshot = db.clear_lldp_neighbors()
+    racer.landed()
+    assert [n["device"] for n in snapshot] == ["sw1"]
+    assert [n["device"] for n in db.list_lldp_neighbors()] == ["sw2"]
+
+
+# --- sweep 3: locked writers wait their turn, and a killed sweep is closed ---
+
+def test_connections_carry_a_busy_timeout(temp_db):
+    """The collector, a sweep and a deep scan write concurrently. Without a wait the
+    second writer gets an instant 'database is locked' instead of its turn."""
+    conn = db._connect()
+    try:
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] >= 1000
+    finally:
+        conn.close()
+
+
+def test_a_sweep_killed_mid_run_is_closed_at_boot(temp_db):
+    """A backend that dies during a sweep leaves status='running' behind: Discover would
+    show a frozen progress bar, keep the CIDR box disabled and refuse to clear."""
+    sid = db.create_scan("10.7.7.0/29", 8)
+    assert [s["status"] for s in db.list_scans() if s["id"] == sid] == ["running"]
+    db.init_db()
+    row = next(s for s in db.list_scans() if s["id"] == sid)
+    assert row["status"] == "error"
+    assert "interrupted" in (row["error"] or "")
+    assert row["finished_at"], "the frozen sweep needs an end time for its duration"

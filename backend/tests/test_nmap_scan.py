@@ -397,7 +397,7 @@ def test_timeout_with_nothing_saved_is_an_error(temp_db, monkeypatch):
     assert db.list_discovered_hosts() == []
 
 
-def test_host_list_uses_Pn_and_range_does_not(temp_db, monkeypatch):
+def test_Pn_needs_sweep_evidence_not_just_a_host_list(temp_db, monkeypatch):
     _fake_nmap(monkeypatch)
     flags = []
 
@@ -406,15 +406,22 @@ def test_host_list_uses_Pn_and_range_does_not(temp_db, monkeypatch):
         return _xml_for(batch)
 
     monkeypatch.setattr(nmap_scan, "_run_batch", fake)
+    hosts = _ips(2)
+    db.upsert_discovered_host(hosts[0], None, 1.0, None)                    # the sweep saw it
+    db.upsert_target({"name": "srv", "type": "ping", "address": hosts[1]})  # the operator monitors it
 
     async def go():
-        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=_ips(2))
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=hosts)
         await nmap_scan._task
-        await nmap_scan.start_deep_scan("192.168.1.0/30")
+        await nmap_scan.start_deep_scan("192.168.1.0/24", hosts=[hosts[0], "192.168.1.9"])
+        await nmap_scan._task
+        await nmap_scan.start_deep_scan("192.168.1.0/30")                   # a whole range: never -Pn
         await nmap_scan._task
 
     asyncio.run(go())
-    assert flags == [True, False]
+    # One unproven address drops -Pn for its batch: letting nmap run its own discovery is
+    # gentler than hammering 100 ports on a machine nobody has seen answer (AGENTS §10).
+    assert flags == [True, False, False]
     assert nmap_scan.status()["scope"] == "range"
 
 

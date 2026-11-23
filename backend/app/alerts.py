@@ -78,6 +78,13 @@ def evaluate(sample: dict, *, active: set[tuple[str, str]] | None = None,
     # --- latency (ping/http only) ---
     latency = sample.get("latency_ms")
     if latency is None:
+        # Nothing below can resolve a latency alert without a number, so a target that
+        # stops reporting one — switched to snmp/host/vmware in Manage, or failing outright
+        # — would keep "high latency" open forever next to a healthy card. Close it quietly:
+        # there is no measured recovery to announce.
+        if (target, "latency") in active:
+            db.resolve_alerts(target, "latency")
+            active.discard((target, "latency"))
         return
     if latency > latency_threshold:
         if (target, "latency") in active:

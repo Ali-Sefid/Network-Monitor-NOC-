@@ -268,18 +268,28 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
   const vms = inventory?.vms ?? [];
   const hosts = inventory?.hosts ?? [];
   const hostNames = useMemo(() => hosts.map((h) => h.name), [hosts]);
+  // A filter naming a host the current inventory no longer has empties the table while
+  // the select still reads "All hosts" — and re-picking that option fires no change, so
+  // the operator has no way back. Fall through to the whole inventory instead.
+  const shownHostFilter = hostFilter === "all" || hostNames.includes(hostFilter) ? hostFilter : "all";
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return vms.filter((v) => {
-      if (hostFilter !== "all" && v.host !== hostFilter) return false;
+      if (shownHostFilter !== "all" && v.host !== shownHostFilter) return false;
       if (!q) return true;
       return `${v.name} ${v.host} ${v.guest_os} ${v.guest_hostname} ${v.ips.join(" ")} ${v.datastore}`
         .toLowerCase().includes(q);
     });
-  }, [vms, query, hostFilter]);
+  }, [vms, query, shownHostFilter]);
   const selectable = useMemo(() => filtered.filter((v) => !v.template), [filtered]);
-  const allSelected = selectable.length > 0 && selectable.every((v) => selected.has(v.moid));
-  const chosen = useMemo(() => [...selected], [selected]);
+  // A refresh or a reconnect retires machines: a tick on a VM that is gone would inflate
+  // the counter and then be refused by the backend when it is submitted.
+  const kept = useMemo(() => {
+    const live = new Set(vms.filter((v) => !v.template).map((v) => v.moid));
+    return new Set([...selected].filter((moid) => live.has(moid)));
+  }, [selected, vms]);
+  const allSelected = selectable.length > 0 && selectable.every((v) => kept.has(v.moid));
+  const chosen = useMemo(() => [...kept], [kept]);
 
   const formOpen = !connected || editing;
   const canConnect = !!endpoint.trim() && !!user.trim() && authorized && !busy
@@ -563,7 +573,7 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
               </label>
               {hosts.length > 1 && (
                 <div className="select-wrap hv-host-filter">
-                  <select value={hostFilter} onChange={(e) => setHostFilter(e.target.value)} aria-label="Filter by host">
+                  <select value={shownHostFilter} onChange={(e) => setHostFilter(e.target.value)} aria-label="Filter by host">
                     <option value="all">All hosts</option>
                     {hostNames.map((n) => <option key={n} value={n}>{n}</option>)}
                   </select>

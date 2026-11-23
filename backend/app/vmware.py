@@ -1041,14 +1041,18 @@ async def _run(conn: dict, use_mock: bool) -> None:
         inventory["monitored"] = monitored_map()
         db.write_json_key(INVENTORY_KEY, inventory)
         about = inventory.get("about") or {}
+        # A read can outlive an edit: the operator may have rotated the password or
+        # re-approved a renewed certificate while it ran. Refresh from the row as it is
+        # now and write back only what this read learned, so a stale snapshot cannot
+        # clobber a credential with the one captured at start_refresh().
+        current = get_connection(redact=False) or conn
         conn = save_connection({
-            "host": conn["host"], "port": conn.get("port"), "user": conn.get("user"),
-            "password": conn.get("password"), "pin": conn.get("pin"),
-            "monitor_hosts": conn.get("monitor_hosts"), "mock": conn.get("mode") == "mock",
+            "host": current["host"], "port": current.get("port"),
+            "mock": current.get("mode") == "mock",
             "api_type": inventory.get("api_type") or about.get("api_type", ""),
             "product": about.get("name", ""), "version": about.get("version", ""),
             "build": about.get("build", ""),
-        }, current=conn)
+        }, current=current)
         if conn.get("monitor_hosts"):
             register_hosts(inventory, conn)
         _state.update(hosts=inventory["stats"]["hosts"], vms=inventory["stats"]["vms"],
@@ -1238,10 +1242,13 @@ def poll_target(target: dict) -> dict:
         row = read_one(si, target["moid"], kind, endpoint)
     except VMwareError as exc:
         out["extra"] = exc.as_dict()
-        # A dead or refused session is rebuilt on the next poll; dropping the
-        # reference without Logout avoids killing calls other threads are mid-way
-        # through with the same session.
-        drop_session(logout=False)
+        if exc.kind != "gone":
+            # A dead or refused session is rebuilt on the next poll; dropping the
+            # reference without Logout avoids killing calls other threads are mid-way
+            # through with the same session. A VM that left the inventory is not a
+            # session problem — logging in again every 15s would burn a vSphere
+            # session per deleted object until the endpoint refuses new ones.
+            drop_session(logout=False)
     except Exception as exc:
         out["extra"] = classify(exc, endpoint).as_dict()
         drop_session(logout=False)
@@ -1393,6 +1400,13 @@ async def connect(host, port=None, user: str = "", password: str = "", *,
                               and int(stored.get("port") or DEFAULT_PORT) == use_port)
         pin = clean_pin(stored.get("pin")) if same_endpoint else ""
         requested = clean_pin(approve)
+        rotated = bool(pin and pin != probe["sha256"])
+        if rotated:
+            # The endpoint regenerated its certificate after the operator approved the
+            # old one. Re-approval is the only safe path: discard the stale pin so the
+            # new fingerprint is shown for approval, and keep sending no credential
+            # until it is echoed back.
+            pin = ""
         if requested:
             if requested != probe["sha256"]:
                 raise VMwareError(
@@ -1405,7 +1419,7 @@ async def connect(host, port=None, user: str = "", password: str = "", *,
             return {"needs_approval": True, "host": resolved_host, "port": use_port,
                     "fingerprint": probe["display"], "sha256": probe["sha256"],
                     "algorithm": probe["algorithm"], "tls_version": probe["tls_version"],
-                    "certificate_pem": probe["pem"]}
+                    "rotated": rotated, "certificate_pem": probe["pem"]}
         merged = save_connection({"host": resolved_host, "port": use_port, "user": user,
                                   "password": password, "pin": pin,
                                   "monitor_hosts": monitor_hosts})
@@ -1483,6 +1497,12 @@ def get_inventory() -> dict:
     inventory = stored_inventory()
     if inventory is not None:
         inventory = {**inventory, "monitored": monitored_map()}
+    refresh = _snapshot()
+    # A progress block belongs to the endpoint that produced it. After a Forget, or a
+    # reconnect to another host, the old read would keep describing a login that no
+    # longer exists — leaving a "Read failed" banner the operator cannot clear.
+    if refresh is not None and (conn is None or refresh.get("host") != conn.get("host")):
+        refresh = None
     return {
         "configured": bool(conn),
         "connected": bool(conn and conn.get("connected_at")),
@@ -1490,7 +1510,7 @@ def get_inventory() -> dict:
                      else "ESXi host" if conn else ""),
         "mode": (conn or {}).get("mode") or "",
         "connection": conn,
-        "refresh": _snapshot(),
+        "refresh": refresh,
         "inventory": inventory,
         "monitored": (inventory or {}).get("monitored") or {},
     }

@@ -342,11 +342,16 @@ export default function Topology({
     finally { setBusy(false); }
   };
   const doAuto = async () => {
+    const snapshot = stripLive(graphRef.current);
     setBusy(true);
     try {
       const g = await autoTopology(includeDiscovered);
+      const built = JSON.stringify(stripLive(g));
       setGraph(g); setDirty(false); fit(g); setSel(null);
-      notify(`Built a map from ${g.nodes.length} devices`, "success");
+      notify(`Built a map from ${g.nodes.length} devices`, "success", {
+        label: "Undo",
+        onClick: () => { void undoMap(snapshot, built, "The map changed after auto-build, so nothing was restored"); },
+      });
     } catch (e) { notify(e instanceof Error ? e.message : "Auto-build failed", "error"); }
     finally { setBusy(false); }
   };
@@ -358,20 +363,22 @@ export default function Topology({
       setGraph(g); setDirty(false); setSel(null); setConfirmClear(false);
       notify("Cleared the topology map", "info", {
         label: "Undo",
-        onClick: () => { void undoClear(snapshot); },
+        onClick: () => { void undoMap(snapshot, null, "The map changed after the clear, so nothing was restored"); },
       });
     } catch (e) { notify(e instanceof Error ? e.message : "Clear failed", "error"); }
     finally { setBusy(false); }
   };
   // The whole map is one stored row, so undo means writing that snapshot back. It is
   // refused once anything new is on the canvas, otherwise the undo would erase it.
-  const undoClear = async (snapshot: TopoGraph) => {
-    if (graphRef.current.nodes.length) { notify("The map changed after the clear, so nothing was restored", "error"); return; }
+  const undoMap = async (snapshot: TopoGraph, built: string | null, staleMessage: string) => {
+    const now = JSON.stringify(stripLive(graphRef.current));
+    const untouched = built === null ? graphRef.current.nodes.length === 0 : now === built;
+    if (!untouched) { notify(staleMessage, "error"); return; }
     setBusy(true);
     try {
       const g = await saveTopology(snapshot);
       setGraph(g); setDirty(false); fit(g); setSel(null);
-      notify("Restored the cleared map", "success");
+      notify("Restored the map as it was", "success");
     } catch (e) { notify(e instanceof Error ? e.message : "Restore failed", "error"); }
     finally { setBusy(false); }
   };

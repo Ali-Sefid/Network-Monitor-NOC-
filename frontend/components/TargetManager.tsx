@@ -71,11 +71,17 @@ export default function TargetManager({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+
+  const loadSettings = () => {
+    setSettingsError(null);
+    fetchSettings()
+      .then(setSettings)
+      .catch((e) => setSettingsError(e instanceof Error ? e.message : "Could not read the settings"));
+  };
 
   useEffect(() => {
-    if (open && tab === "settings") {
-      fetchSettings().then(setSettings).catch(() => setSettings(null));
-    }
+    if (open && tab === "settings") loadSettings();
   }, [open, tab]);
 
   useEffect(() => {
@@ -143,12 +149,15 @@ export default function TargetManager({
       setConfirmDelete(null);
       if (editing === name) { setEditing(null); setForm(BLANK); }
       onChanged();
-      notify(`Deleted “${name}”`, "info", {
-        label: "Undo",
+      // Undo brings the device and its credentials back, but the samples, alerts and
+      // uptime rollups are deleted with it and cannot come back, so say so here rather
+      // than letting "Undo" promise a restore that only partly happens.
+      notify(`Deleted “${name}” — its samples and uptime history went with it`, "info", {
+        label: "Restore device",
         onClick: async () => {
           try {
             await restoreTarget(name);
-            onChanged(); notify(`Restored “${name}” — credentials included`);
+            onChanged(); notify(`Restored “${name}” — credentials included, history not recoverable`);
           } catch (e) { notify(e instanceof Error ? e.message : "Restore failed", "error"); }
         },
       });
@@ -393,6 +402,18 @@ export default function TargetManager({
                 {editing && <button className="btn ghost" onClick={() => { setEditing(null); setForm(BLANK); }}>Cancel</button>}
               </div>
             </div>
+          </div>
+        )}
+
+        {tab === "settings" && !settings && (
+          <div className="modal-body">
+            <p className="form-problem"><Icon name="alert-triangle" size={14} />
+              {settingsError ?? "Loading settings…"}</p>
+            {settingsError && (
+              <div className="form-actions">
+                <button className="btn ghost" onClick={loadSettings}><Icon name="refresh" size={16} />Retry</button>
+              </div>
+            )}
           </div>
         )}
 

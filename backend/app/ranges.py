@@ -53,8 +53,10 @@ def get_ranges() -> list[dict]:
     stored = db.get_saved_ranges()
     if stored is None:
         seeded = _defaults()
-        db.set_saved_ranges(seeded)
-        return seeded
+        if db.seed_saved_ranges(seeded):
+            return seeded
+        # Someone saved the list in the meantime: their ranges win, not the defaults.
+        stored = db.get_saved_ranges() or []
     out: list[dict] = []
     seen: set[str] = set()
     ids: set[str] = set()

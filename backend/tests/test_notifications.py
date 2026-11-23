@@ -150,6 +150,30 @@ def test_non_2xx_is_failure(temp_db, monkeypatch):
     assert "500" in detail
 
 
+def test_a_failing_channel_never_logs_the_credential_it_quoted(temp_db, monkeypatch):
+    """httpx names the offending URL in its error text, and the Telegram token and the
+    Slack/webhook URLs *are* credentials — they must not reach notification_log."""
+    token = "1234567:AA-very-secret-token"
+    slack = "https://hooks.slack.com/services/T00000/B00000/zzzsecret"
+    n.save_config({
+        "enabled": True,
+        "telegram": {"enabled": True, "bot_token": token, "chat_id": "42"},
+        "slack": {"enabled": True, "webhook_url": slack},
+    })
+
+    def boom(url, **kwargs):
+        raise n.httpx.ConnectError(f"[Errno 111] could not connect to {url}")
+
+    monkeypatch.setattr(n.httpx, "post", boom)
+    results = n.deliver("Router is DOWN", "down", "Router")
+    by_channel = {r["channel"]: r for r in results}
+    assert by_channel["telegram"]["ok"] is False and by_channel["slack"]["ok"] is False
+    assert token not in by_channel["telegram"]["detail"] and "1234567:AA" not in by_channel["telegram"]["detail"]
+    assert slack not in by_channel["slack"]["detail"]
+    logged = str([row["detail"] for row in db.notification_log(50)])
+    assert token not in logged and slack not in logged
+
+
 def test_email_sender(temp_db, monkeypatch):
     sent = {}
 

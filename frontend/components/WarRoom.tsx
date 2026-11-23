@@ -38,18 +38,20 @@ function BigSignal({ up, latency }: { up: boolean; latency: number | null }) {
   );
 }
 
-function BigGauge({ pct }: { pct: number }) {
+function BigGauge({ pct }: { pct: number | null }) {
   const r = 40;
   const c = 2 * Math.PI * r;
-  const clamped = Math.max(0, Math.min(100, pct));
+  const clamped = pct == null ? 0 : Math.max(0, Math.min(100, pct));
   return (
-    <div className="wr-gauge">
+    <div className={`wr-gauge ${pct == null ? "empty" : ""}`} title={pct == null ? "No CPU reading" : `CPU ${Math.round(clamped)}%`}>
       <svg width="96" height="96" viewBox="0 0 96 96">
         <circle className="track" cx="48" cy="48" r={r} fill="none" strokeWidth="8" />
-        <circle className="val" cx="48" cy="48" r={r} fill="none" strokeWidth="8"
-          strokeDasharray={c} strokeDashoffset={c * (1 - clamped / 100)} />
+        {pct != null && (
+          <circle className="val" cx="48" cy="48" r={r} fill="none" strokeWidth="8"
+            strokeDasharray={c} strokeDashoffset={c * (1 - clamped / 100)} />
+        )}
       </svg>
-      <span className="gtxt">{Math.round(clamped)}<small>%</small></span>
+      <span className="gtxt">{pct == null ? "—" : <>{Math.round(clamped)}<small>%</small></>}</span>
     </div>
   );
 }
@@ -216,7 +218,7 @@ export default function WarRoom({
                     <span className="m-u">{metric.unit}</span>
                   </div>
                   {isGauge
-                    ? <BigGauge pct={spot.latest?.cpu ?? 0} />
+                    ? <BigGauge pct={spot.latest?.cpu ?? null} />
                     : <BigSignal up={spotStatus === "up"} latency={spot.latest?.latency_ms ?? null} />}
                 </div>
                 {showChart && (

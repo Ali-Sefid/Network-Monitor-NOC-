@@ -46,3 +46,18 @@ def test_latency_alert_and_resolve(temp_db):
     assert any(a["kind"] == "latency" for a in db.active_alerts())
     alerts.evaluate(_sample(latency=20.0))
     assert db.active_alerts() == []
+
+
+def test_a_sample_without_a_latency_clears_the_stale_alert(temp_db):
+    """An snmp/tcp target never reports latency; the alert must not sit open forever."""
+    alerts.evaluate(_sample(latency=900.0))
+    assert any(a["kind"] == "latency" for a in db.active_alerts())
+    alerts.evaluate({"target": "r1", "up": True, "latency_ms": None,
+                     "status_code": None, "cpu": None, "mem": None})
+    assert db.active_alerts() == []
+
+
+def test_a_sample_without_a_latency_does_not_open_an_alert(temp_db):
+    alerts.evaluate({"target": "r1", "up": True, "latency_ms": None,
+                     "status_code": None, "cpu": None, "mem": None})
+    assert db.active_alerts() == []

@@ -11,15 +11,16 @@ change in time, then multiply by 8 to turn bytes into bits:
 Two real-world wrinkles this module handles:
 
   * **Counter wrap.** 32-bit counters (the classic ifInOctets) roll over at 2**32,
-    so a negative delta usually means one wrap and we add 2**32 back. A counter
-    that has already exceeded 2**32 must be 64-bit (ifHCInOctets), which cannot
-    realistically wrap — there a decrease is a reset and the pair is dropped
+    which is only ~34 seconds of a gigabit link: an interval can therefore contain
+    several rollovers, and one of them is all the arithmetic can recover. That is why
+    the poller also reads the 64-bit ifHCInOctets/ifHCOutOctets from ifXTable and
+    those are preferred whenever both samples have them. A 64-bit counter cannot
+    wrap between two polls, so there a decrease is a reset and the pair is dropped
     rather than turned into a fabricated ~34 Gbps spike.
   * **Counter reset.** A reboot zeroes the totals. We detect a reboot via a
     *decreasing* sysUpTime and skip that sample pair entirely. A manual
-    `clear counters` without a reboot is indistinguishable from a wrap while both
-    readings are still below 2**32 — a known limitation; real NMS use 64-bit ifHC
-    counters + uptime.
+    `clear counters` without a reboot is indistinguishable from a wrap on a 32-bit
+    counter — another reason to prefer the 64-bit ones.
 
 Rates are computed on read from the stored raw samples — nothing new is persisted,
 so the graph always reflects whatever history is currently retained.
@@ -36,16 +37,30 @@ def _counter(value: object) -> int | None:
         return None
 
 
-def _rate_bps(prev: int | None, cur: int | None, dt: float) -> float | None:
+def _rate_bps(prev: int | None, cur: int | None, dt: float, *, sixty_four_bit: bool = False) -> float | None:
     """Bits/sec between two counter readings, or None if the pair is unusable."""
     if prev is None or cur is None or dt <= 0:
         return None
     delta = cur - prev
     if delta < 0:
-        if max(prev, cur) >= COUNTER32_MAX:
+        # A 64-bit counter needs 584 years at gigabit speed to reach its limit, so a
+        # decrease there is a reset. Only a 32-bit reading gets the wrap added back.
+        if sixty_four_bit or max(prev, cur) >= COUNTER32_MAX:
             return None  # 64-bit counter went backwards: a reset, not a wrap
         delta += COUNTER32_MAX  # both readings fit in 32 bits: assume one wrap
     return delta * 8.0 / dt
+
+
+def _pick(p: dict, c: dict, base: str) -> tuple[int | None, int | None, bool]:
+    """The counter pair for one interface, preferring the 64-bit ifXTable counters.
+
+    Both samples have to carry them: mixing a 64-bit reading with a 32-bit one would
+    turn the difference into nonsense.
+    """
+    p64, c64 = _counter(p.get(f"{base}_64")), _counter(c.get(f"{base}_64"))
+    if p64 is not None and c64 is not None:
+        return p64, c64, True
+    return _counter(p.get(base)), _counter(c.get(base)), False
 
 
 def _interfaces(sample: dict) -> dict[int, dict]:
@@ -94,8 +109,10 @@ def interface_rates(samples: list[dict]) -> list[dict]:
                     p = prev_ifaces.get(idx)
                     if p is None:
                         continue
-                    in_bps = _rate_bps(_counter(p.get("in_octets")), _counter(c.get("in_octets")), dt)
-                    out_bps = _rate_bps(_counter(p.get("out_octets")), _counter(c.get("out_octets")), dt)
+                    in_prev, in_cur, in64 = _pick(p, c, "in_octets")
+                    out_prev, out_cur, out64 = _pick(p, c, "out_octets")
+                    in_bps = _rate_bps(in_prev, in_cur, dt, sixty_four_bit=in64)
+                    out_bps = _rate_bps(out_prev, out_cur, dt, sixty_four_bit=out64)
                     if in_bps is None and out_bps is None:
                         continue
                     entry = series.setdefault(idx, {

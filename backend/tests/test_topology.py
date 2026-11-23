@@ -35,6 +35,22 @@ def test_inventory_persists_and_survives_auto_build(temp_db):
     assert rebuilt["Spare switch"]["inventory"] == saved[1]["inventory"]
 
 
+def test_auto_graph_keeps_hand_drawn_nodes_and_links(temp_db):
+    """Auto-build documents the monitored fleet; it must not erase the operator's map."""
+    db.upsert_target({"name": "Router", "type": "ping", "address": "127.0.0.1"})
+    branch = {"id": "branch", "label": "Branch office", "type": "cloud", "x": 400.0, "y": 300.0}
+    vpn = {"id": "l1", "source": "core", "target": "branch", "label": "VPN", "kind": "logical", "speed": ""}
+    topology.save_graph({"nodes": [{"id": "core", "label": "Core switch", "type": "switch"}, branch],
+                         "links": [vpn]})
+    g = topology.auto_graph()
+    assert any(n["id"] == "branch" and n["x"] == 400.0 for n in g["nodes"])
+    assert any(l["source"] == "core" and l["target"] == "branch" for l in g["links"])
+    again = topology.auto_graph()   # rebuilding twice must not double the hand-placed work
+    assert sum(1 for n in again["nodes"] if n["id"] == "branch") == 1
+    assert sum(1 for l in again["links"] if l["source"] == "core" and l["target"] == "branch") == 1
+    assert sum(1 for n in again["nodes"] if n["id"] == "core") == 1
+
+
 def test_baseline_reports_removal_of_inventory_fields(temp_db):
     node = {"id": "r", "label": "Router", "inventory": {"site": "Main office"}}
     topology.save_graph({"nodes": [node], "links": []})

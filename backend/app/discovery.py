@@ -212,7 +212,10 @@ async def _run(hosts: list[str], concurrency: int, timeout: int) -> None:
             _state["scanned"] += 1
             if up:
                 hostname = await asyncio.to_thread(_reverse_dns, ip)
-                db.upsert_discovered_host(ip, hostname, latency, scan_id)
+                # One commit per live address, so this write belongs off the event loop
+                # like the ping and the DNS lookup do: waiting on it (or on a lock held
+                # by a concurrent clear) would freeze every API request and the collector.
+                await asyncio.to_thread(db.upsert_discovered_host, ip, hostname, latency, scan_id)
                 seen.append({"ip": ip, "hostname": hostname, "latency_ms": latency})
                 _state["found"] += 1
 

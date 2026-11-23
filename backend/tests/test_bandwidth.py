@@ -38,6 +38,37 @@ def test_counter_wrap():
     assert pts[0]["in_bps"] == 8_000.0  # 10_000 * 8 / 10
 
 
+def _iface64(idx, in64, out64, in32=None, out32=None):
+    row = _iface(idx, in64 if in32 is None else in32, out64 if out32 is None else out32)
+    row["in_octets_64"], row["out_octets_64"] = in64, out64
+    return row
+
+
+def test_64_bit_counters_survive_several_32_bit_wraps():
+    """A gigabit link crosses 2**32 bytes in ~34 s, so one interval can hide several
+    rollovers. The ifXTable counters are the only honest reading of that traffic."""
+    total = 5_000_000_000                       # 1 Gbps for 40 s
+    low = total % COUNTER32_MAX                 # what a 32-bit counter shows
+    pts = interface_rates([
+        _sample(0, [_iface64(1, 0, 0)]),
+        _sample(40, [_iface64(1, total, total, in32=low, out32=low)]),
+    ])[0]["points"]
+    assert pts[0]["in_bps"] == 1_000_000_000.0
+    plain = interface_rates([
+        _sample(0, [_iface(1, 0, 0)]),
+        _sample(40, [_iface(1, low, low)]),
+    ])[0]["points"]
+    assert plain[0]["in_bps"] < 200_000_000.0    # the same traffic, under-reported
+
+
+def test_64_bit_decrease_is_a_reset_not_a_wrap():
+    samples = [
+        _sample(0, [_iface64(1, 9_000_000_000, 9_000_000_000)]),
+        _sample(10, [_iface64(1, 1000, 1000)]),
+    ]
+    assert interface_rates(samples) == []
+
+
 def test_reboot_skips_pair():
     # Uptime goes backwards -> device rebooted -> counters reset -> no rate.
     samples = [
