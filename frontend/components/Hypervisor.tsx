@@ -4,8 +4,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 import {
-  cancelHypervisorRefresh, connectHypervisor, disconnectHypervisor, fetchHypervisor,
-  monitorHypervisorVms, refreshHypervisor, restoreHypervisor,
+  cancelHypervisorRefresh, clearTargetHistory, connectHypervisor, disconnectHypervisor,
+  fetchHypervisor, monitorHypervisorHosts, monitorHypervisorVms, refreshHypervisor,
+  restoreHypervisor, restoreTarget, restoreTargetHistory, unmonitorHypervisor,
   type HypervisorConnectResult, type HypervisorHost, type HypervisorInventory,
   type HypervisorConnection, type HypervisorState, type HypervisorVm,
 } from "@/lib/api";
@@ -220,6 +221,83 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start monitoring those virtual machines");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doMonitorHost = async (moid: string, label: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await monitorHypervisorHosts([moid]);
+      if (r.created.length) notify(`Monitoring ${label} — a host going dark now alerts like any device`, "success");
+      else if (r.existing.length) notify(`Already monitored · ${r.existing.join(", ")}`, "info");
+      if (r.refused.length) notify(r.refused.join(" "), "error");
+      onChanged();
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not start monitoring that host");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /** Stopping is the Manage panel's delete, so the target's record goes with it. */
+  const doStop = async (moid: string, name: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await unmonitorHypervisor([moid]);
+      if (r.removed.length) {
+        notify(`Stopped monitoring ${name} — its history went with the target`, "info", {
+          label: "Undo",
+          onClick: async () => {
+            try {
+              const back = await restoreTarget(name);
+              notify(back.history ? `${name} is monitored again, history included`
+                : `${name} is monitored again — its history had already been dropped`,
+                back.history ? "success" : "info");
+              onChanged();
+              await load();
+            } catch (e) {
+              notify(e instanceof Error ? e.message : "Undo failed", "error");
+            }
+          },
+        });
+      }
+      if (r.refused.length) notify(r.refused.join(" "), "error");
+      onChanged();
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not stop monitoring that device");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const doClearHistory = async (name: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await clearTargetHistory(name);
+      notify(`Cleared ${plural(r.samples, "sample")}, ${plural(r.alerts, "alert")} and the uptime record of ${name}`,
+        "info", {
+          label: "Undo",
+          onClick: async () => {
+            try {
+              const back = await restoreTargetHistory(name);
+              notify(back.restored ? `Restored ${plural(back.restored, "record")} of ${name}`
+                : `Nothing left to restore for ${name}`, back.restored ? "success" : "info");
+              onChanged();
+            } catch (e) {
+              notify(e instanceof Error ? e.message : "Undo failed", "error");
+            }
+          },
+        });
+      onChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not clear that device's history");
     } finally {
       setBusy(false);
     }
@@ -537,7 +615,11 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
 
       {inventory && inventory.hosts.length > 0 && (
         <div className={`hv-hosts ${inventory.hosts.length > 1 ? "many" : ""}`}>
-          {inventory.hosts.map((h) => <HostCard key={h.moid} host={h} />)}
+          {inventory.hosts.map((h) => (
+            <HostCard key={h.moid} host={h} target={monitored[h.moid]} busy={busy}
+              onMonitor={() => doMonitorHost(h.moid, h.name)}
+              onStop={(name) => doStop(h.moid, name)} onClearHistory={doClearHistory} />
+          ))}
         </div>
       )}
 
@@ -633,7 +715,8 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
               )}
               {filtered.map((v) => (
                 <VmRow key={v.moid} vm={v} target={monitored[v.moid]} picked={selected.has(v.moid)}
-                  busy={busy} onToggle={() => toggle(v.moid)} onMonitor={() => doMonitor([v.moid])} />
+                  busy={busy} onToggle={() => toggle(v.moid)} onMonitor={() => doMonitor([v.moid])}
+                  onStop={(name) => doStop(v.moid, name)} onClearHistory={doClearHistory} />
               ))}
             </div>
           </div>
@@ -660,7 +743,40 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
   );
 }
 
-function HostCard({ host: h }: { host: HypervisorHost }) {
+/** The two ways back from "monitored", shared by a host card and a VM row. */
+function MonitorActions({ target, busy, onStop, onClearHistory }: {
+  target: string;
+  busy: boolean;
+  onStop: (name: string) => void;
+  onClearHistory: (name: string) => void;
+}) {
+  return (
+    <>
+      <span className="hv-mon" title={`Target “${target}” is polled on the dashboard`}>
+        <Icon name="check-circle" size={13} /><span className="hv-mon-name">{target}</span>
+      </span>
+      <button className="icon-btn hv-icon" onClick={() => onClearHistory(target)} disabled={busy}
+        title={`Clear the history of ${target} — the device stays monitored`}
+        aria-label={`Clear the history of ${target}`}>
+        <Icon name="trash" size={14} />
+      </button>
+      <button className="icon-btn hv-icon danger" onClick={() => onStop(target)} disabled={busy}
+        title={`Stop monitoring ${target} — removes the target and its history`}
+        aria-label={`Stop monitoring ${target}`}>
+        <Icon name="x" size={14} />
+      </button>
+    </>
+  );
+}
+
+function HostCard({ host: h, target, busy, onMonitor, onStop, onClearHistory }: {
+  host: HypervisorHost;
+  target?: string;
+  busy: boolean;
+  onMonitor: () => void;
+  onStop: (name: string) => void;
+  onClearHistory: (name: string) => void;
+}) {
   const tone = h.maintenance ? "warn" : hostStateTone(h.connection_state);
   const state = h.maintenance ? "maintenance" : h.connection_state;
   return (
@@ -686,17 +802,29 @@ function HostCard({ host: h }: { host: HypervisorHost }) {
         {(h.swapped_mb ?? 0) > 0 && <span className="hv-warn-fact"><em>swapped</em><b>{fmtMem(h.swapped_mb)}</b></span>}
       </div>
       {(h.model || h.vendor) && <div className="hv-host-model">{[h.vendor, h.model].filter(Boolean).join(" · ")}</div>}
+      <div className="hv-host-acts">
+        {target ? (
+          <MonitorActions target={target} busy={busy} onStop={onStop} onClearHistory={onClearHistory} />
+        ) : (
+          <button className="btn small ghost hv-add" onClick={onMonitor} disabled={busy}
+            title={`Monitor ${h.name} as a target`}>
+            <Icon name="plus" size={14} /><span className="hv-add-label">Monitor host</span>
+          </button>
+        )}
+      </div>
     </div>
   );
 }
 
-function VmRow({ vm: v, target, picked, busy, onToggle, onMonitor }: {
+function VmRow({ vm: v, target, picked, busy, onToggle, onMonitor, onStop, onClearHistory }: {
   vm: HypervisorVm;
   target?: string;
   picked: boolean;
   busy: boolean;
   onToggle: () => void;
   onMonitor: () => void;
+  onStop: (name: string) => void;
+  onClearHistory: (name: string) => void;
 }) {
   const toolsStale = v.power_state === "poweredOn" && v.tools_running !== "" && v.tools_running !== "guestToolsRunning";
   return (
@@ -736,9 +864,7 @@ function VmRow({ vm: v, target, picked, busy, onToggle, onMonitor }: {
       <span className="hv-cell hv-dstore" title={v.datastores.join(", ")}>{v.datastore || "—"}</span>
       <span className="hv-cell hv-act">
         {target ? (
-          <span className="hv-mon" title={`Target “${target}” is polled on the dashboard`}>
-            <Icon name="check-circle" size={13} />{target}
-          </span>
+          <MonitorActions target={target} busy={busy} onStop={onStop} onClearHistory={onClearHistory} />
         ) : (
           <button className="btn small ghost hv-add" onClick={onMonitor} disabled={v.template || busy}
             title={`Monitor ${v.name}`}>

@@ -52,6 +52,35 @@ VMWARE_CONFIG = ("kind", "moid", "instance_uuid", "hypervisor", "vm_name")
 
 DELETED_TARGET_KEEP = 20
 _deleted_targets: dict[str, dict] = {}
+# A device's record is far bigger than its row, so fewer of them are held. Undo works
+# while the toast is open; after that the history is gone with the rest of the buffer.
+DELETED_HISTORY_KEEP = 6
+_deleted_history: dict[str, dict] = {}
+
+
+def _remember_history(name: str, snapshot: dict) -> None:
+    _deleted_history[name] = snapshot
+    while len(_deleted_history) > DELETED_HISTORY_KEEP:
+        _deleted_history.pop(next(iter(_deleted_history)))
+
+
+def _forget_history(name: str) -> dict | None:
+    return _deleted_history.pop(name, None)
+
+
+def _remember_target(target: dict) -> None:
+    """Keep a deleted row, and its record, so Undo needs no credentials from the browser."""
+    name = target["name"]
+    _deleted_targets[name] = target
+    while len(_deleted_targets) > DELETED_TARGET_KEEP:
+        _deleted_targets.pop(next(iter(_deleted_targets)))
+    _remember_history(name, db.clear_target_history(name))
+
+
+def _history_counts(snapshot: dict) -> dict:
+    return {"samples": len(snapshot.get("samples") or []),
+            "alerts": len(snapshot.get("alerts") or []),
+            "rollups": len(snapshot.get("rollups") or [])}
 
 
 def _redact_target(t: dict) -> dict:
@@ -166,16 +195,37 @@ def update_target(name: str, payload: dict):
     return _redact_target(target)
 
 
+# Registered ahead of the bare `/targets/{name:path}` delete below: `:path` is greedy,
+# so a later route would never see "DC-01/history" as anything but a device name.
+@router.delete("/targets/{name:path}/history")
+def clear_target_history(name: str):
+    """Clear one device's record and keep the device: the panel's "Clear history"."""
+    if db.get_target(name) is None:
+        raise HTTPException(status_code=404, detail="Unknown target")
+    snapshot = db.clear_target_history(name)
+    _remember_history(name, snapshot)
+    return {"target": name, **_history_counts(snapshot)}
+
+
+@router.post("/targets/{name:path}/history/restore")
+def restore_target_history(name: str):
+    if db.get_target(name) is None:
+        raise HTTPException(status_code=404, detail="Unknown target")
+    snapshot = _forget_history(name)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="Nothing to restore for this target.")
+    return {"target": name, "restored": db.restore_target_history(name, snapshot)}
+
+
 @router.delete("/targets/{name:path}", status_code=204)
 def delete_target(name: str):
     existing = db.get_target(name)
     if existing is None:
         raise HTTPException(status_code=404, detail="Unknown target")
     # Undo must not need the credentials back from the browser (they are never
-    # sent there), so the full row is kept server-side for a short while.
-    _deleted_targets[name] = existing
-    while len(_deleted_targets) > DELETED_TARGET_KEEP:
-        _deleted_targets.pop(next(iter(_deleted_targets)))
+    # sent there), so the full row — and the record that goes with it — is kept
+    # server-side for a short while.
+    _remember_target(existing)
     db.delete_target(name)
     return None
 
@@ -188,7 +238,11 @@ def restore_target(name: str):
     if snapshot is None:
         raise HTTPException(status_code=404, detail="Nothing to restore for this target — add it again.")
     db.upsert_target(snapshot)
-    return _redact_target(snapshot)
+    history = _forget_history(name)
+    # The count travels back so the panel can say what it actually did: the buffer is
+    # short-lived and in memory, so a restore after a restart brings the device alone.
+    restored = db.restore_target_history(name, history) if history else 0
+    return {**_redact_target(snapshot), "history": restored}
 
 
 # --- Runtime settings ---
@@ -610,6 +664,30 @@ def monitor_vmware_vms(payload: VMwareMonitorPayload):
         return vmware.monitor_vms(payload.moids)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/vmware/hosts/monitor")
+def monitor_vmware_hosts(payload: VMwareMonitorPayload):
+    """Promote picked ESXi hosts to targets — the host card's own Monitor button."""
+    try:
+        return vmware.monitor_hosts(payload.moids)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@router.post("/vmware/unmonitor")
+def unmonitor_vmware(payload: VMwareMonitorPayload):
+    """Stop monitoring hypervisor objects. Their targets go, vSphere objects never do."""
+    try:
+        rows, refused = vmware.targets_by_moid(payload.moids)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    removed = []
+    for row in rows:
+        _remember_target(row)      # the same undo the Manage panel offers
+        db.delete_target(row["name"])
+        removed.append(row["name"])
+    return {"removed": removed, "refused": refused, "targets": removed}
 
 
 @router.delete("/vmware")

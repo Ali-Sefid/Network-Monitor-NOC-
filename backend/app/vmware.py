@@ -1105,9 +1105,16 @@ async def _run(conn: dict, use_mock: bool) -> None:
             "api_type": inventory.get("api_type") or about.get("api_type", ""),
             "product": about.get("name", ""), "version": about.get("version", ""),
             "build": about.get("build", ""),
+            # A read that came back IS a working login. Without the stamp the panel drops
+            # its connected header after a restart — Read again, Change and Forget vanish
+            # and the connect form returns, telling the operator to reconnect an endpoint
+            # whose inventory it is still showing underneath.
+            "connected": time.time(),
         }, current=current)
-        if conn.get("monitor_hosts"):
-            register_hosts(inventory, conn)
+        # Host targets are registered when the operator opts in, never on every read: a
+        # host removed in Manage is a decision, and a refresh that re-created it would
+        # put a device back the operator just deleted — history and all. The host card
+        # offers Monitor for any host that is not a target right now.
         _state.update(hosts=inventory["stats"]["hosts"], vms=inventory["stats"]["vms"],
                       api_type=inventory.get("api_type") or _state["api_type"],
                       phase="done", status="done")
@@ -1205,6 +1212,19 @@ def _inventory_host_row(moid: str) -> dict:
     return {}
 
 
+def _datastore_names() -> dict[str, str]:
+    """moid -> the name the operator gave the volume.
+
+    A single-object VM read reports its datastores by id, and on ESXi those ids are a
+    UUID or an "ip:/path" string. The inventory is the only place that pairs them with
+    names, so without this the VM's own row says "data" and its chart says
+    "61f8ffc6-32e5b9a0-7d95-1c98ec15e1c4".
+    """
+    inv = stored_inventory() or {}
+    return {str(ds["moid"]): str(ds.get("name") or "")
+            for ds in inv.get("datastores") or [] if isinstance(ds, dict) and ds.get("moid")}
+
+
 def monitor_vms(moids: list[str]) -> dict:
     """Promote virtual machines to real targets so alerts, uptime, history and the
     topology map apply to them exactly as they do to a switch."""
@@ -1251,23 +1271,72 @@ def monitor_vms(moids: list[str]) -> dict:
             "targets": created + updated}
 
 
-def register_hosts(inventory: dict, conn: dict) -> dict:
-    """Add each ESXi host as a target so a host going dark alerts like any device."""
+def register_hosts(inventory: dict, conn: dict, moids: list[str] | None = None) -> dict:
+    """Add ESXi hosts as targets so a host going dark alerts like any device.
+
+    `moids` narrows the work to what the panel just asked for; a connect passes nothing.
+    """
+    wanted = {str(m).strip() for m in (moids or [])} or None
     created: list[str] = []
+    existing: list[str] = []
+    refused: list[str] = []
+    seen: set[str] = set()
     for host in inventory.get("hosts", []):
+        seen.add(str(host["moid"]))
+        if wanted is not None and str(host["moid"]) not in wanted:
+            continue
         name = target_name_for("host", host["name"])
         current = db.get_target(name)
         if current is not None and (current.get("type") != "vmware"
                                     or str(current.get("moid") or "") != host["moid"]):
+            refused.append(f"A target named {name} already covers something else — "
+                           "rename it or the host first.")
             continue
         target = validate_target({
             "name": name, "type": "vmware", "address": conn["host"], "kind": "host",
             "moid": host["moid"], "hypervisor": conn["host"], "vm_name": "",
         })
         db.upsert_target(target)
-        if current is None:
-            created.append(name)
-    return {"created": created}
+        (existing if current is not None else created).append(name)
+    if wanted is not None:
+        for moid in sorted(wanted - seen):
+            refused.append(f"{moid} is not an ESXi host in the current inventory — read it again.")
+    return {"created": created, "existing": existing, "refused": refused,
+            "targets": created + existing}
+
+
+def monitor_hosts(moids: list[str]) -> dict:
+    """Monitor the picked hosts, one click per host card."""
+    conn = get_connection(redact=False)
+    if not conn:
+        raise ValueError("No hypervisor is configured yet.")
+    inventory = stored_inventory()
+    if inventory is None:
+        raise ValueError("Read the hypervisor inventory before monitoring hosts.")
+    if not [m for m in moids if str(m).strip()]:
+        raise ValueError("Pick at least one host.")
+    return register_hosts(inventory, conn, moids)
+
+
+def targets_by_moid(moids: list[str]) -> tuple[list[dict], list[str]]:
+    """The hypervisor targets behind these managed objects, and why any has none.
+
+    Only a `vmware` row qualifies: a switch that happens to carry a moid is not this
+    virtual machine, and stopping monitoring must never delete it.
+    """
+    by_moid = {str(t.get("moid")): t for t in db.list_targets()
+               if t.get("type") == "vmware" and t.get("moid")}
+    rows: list[dict] = []
+    refused: list[str] = []
+    for moid in dict.fromkeys(str(m).strip() for m in moids if str(m).strip()):
+        target = by_moid.get(moid)
+        if target is None:
+            refused.append(f"{moid} is not monitored — nothing to stop.")
+            continue
+        rows.append(target)
+    if not rows and not refused:
+        raise ValueError("Pick at least one virtual machine or host.")
+    return rows, refused
 
 
 def hypervisor_targets() -> list[dict]:
@@ -1361,7 +1430,7 @@ def _host_sample(row: dict, out: dict) -> dict:
 def _vm_sample(si, row: dict, out: dict, endpoint: str) -> dict:
     host_moid = _text(_attr(row.get("runtime.host"), "_moId")) or _text(row.get("runtime.host"))
     hosts = host_speeds(si, [host_moid], endpoint) if host_moid else {}
-    vm = vm_row(row, hosts)
+    vm = vm_row(row, hosts, _datastore_names())
     power = vm["power_state"]
     out["up"] = power == "poweredOn"
     out["cpu"] = vm["cpu_pct"]

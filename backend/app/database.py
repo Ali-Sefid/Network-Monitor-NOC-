@@ -250,6 +250,58 @@ def rename_target(old: str, new: str) -> None:
         conn.execute("UPDATE uptime_rollup SET target=? WHERE target=?", (new, old))
 
 
+def clear_target_history(name: str) -> dict:
+    """Drop one device's samples, alerts and uptime hours, and hand the rows back.
+
+    The caller keeps them briefly so "Clear history" can be undone without asking the
+    browser to carry the whole record, and so removing a device can restore it intact.
+    """
+    with get_conn() as conn:
+        rows = {
+            "samples": [dict(r) for r in conn.execute(
+                "SELECT * FROM samples WHERE target=?", (name,)).fetchall()],
+            "alerts": [dict(r) for r in conn.execute(
+                "SELECT * FROM alerts WHERE target=?", (name,)).fetchall()],
+            "rollups": [dict(r) for r in conn.execute(
+                "SELECT * FROM uptime_rollup WHERE target=?", (name,)).fetchall()],
+        }
+        conn.execute("DELETE FROM samples WHERE target=?", (name,))
+        conn.execute("DELETE FROM alerts WHERE target=?", (name,))
+        conn.execute("DELETE FROM uptime_rollup WHERE target=?", (name,))
+    return rows
+
+
+def restore_target_history(name: str, snapshot: dict) -> int:
+    """Put a cleared record back, ids included, so charts and reports resume where they were."""
+    count = 0
+    with get_conn() as conn:
+        for s in snapshot.get("samples") or []:
+            conn.execute(
+                "INSERT OR REPLACE INTO samples(id, target, ts, up, latency_ms, status_code, "
+                "cpu, mem, extra) VALUES(?,?,?,?,?,?,?,?,?)",
+                (s.get("id"), name, s["ts"], s["up"], s.get("latency_ms"), s.get("status_code"),
+                 s.get("cpu"), s.get("mem"), s.get("extra")),
+            )
+            count += 1
+        for a in snapshot.get("alerts") or []:
+            conn.execute(
+                "INSERT OR REPLACE INTO alerts(id, target, ts, kind, message, active) "
+                "VALUES(?,?,?,?,?,?)",
+                (a.get("id"), name, a["ts"], a["kind"], a["message"], a["active"]),
+            )
+            count += 1
+        for r in snapshot.get("rollups") or []:
+            conn.execute(
+                "INSERT OR REPLACE INTO uptime_rollup(target, bucket, samples, up_samples, "
+                "down_seconds, outages, longest_outage_s, ends_down, open_run_s) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (name, r["bucket"], r["samples"], r["up_samples"], r["down_seconds"],
+                 r["outages"], r["longest_outage_s"], r["ends_down"], r["open_run_s"]),
+            )
+            count += 1
+    return count
+
+
 def seed_targets_if_empty(targets: list[dict]) -> None:
     with get_conn() as conn:
         count = conn.execute("SELECT COUNT(*) FROM targets").fetchone()[0]

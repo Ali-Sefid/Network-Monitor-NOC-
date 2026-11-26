@@ -96,6 +96,54 @@ def test_delete_target_cleans_history(temp_db):
     assert db.active_alerts() == []
 
 
+def test_clearing_history_leaves_the_device_alone(temp_db):
+    """`/targets/{name:path}` is greedy, so the history route has to win the match: if the
+    bare delete ever shadowed it, "Clear history" would answer 404 — for a target called
+    "r1/history" — and a reordered pair could delete the device instead."""
+    client = TestClient(app)
+    for name in ("r1", "HQ/Core"):
+        db.upsert_target({"name": name, "type": "ping", "address": "1.1.1.1"})
+        db.insert_sample(name, True, latency_ms=5)
+    cleared = client.delete(f"/api/targets/{quote('HQ/Core', safe='')}/history")
+    assert cleared.json() == {"target": "HQ/Core", "samples": 1, "alerts": 0, "rollups": 0}
+    assert sorted(t["name"] for t in db.list_targets()) == ["HQ/Core", "r1"]
+    assert db.history("HQ/Core", 60) == [] and len(db.history("r1", 60)) == 1
+
+
+def test_undoing_a_delete_restores_the_record_too(temp_db):
+    """The row without its samples is a device with a blank chart: Manage's Undo promises
+    the device back, so the buffered record comes back with it."""
+    client = TestClient(app)
+    db.upsert_target({"name": "r1", "type": "ping", "address": "1.1.1.1"})
+    for up in (True, False, True):
+        db.insert_sample("r1", bool(up), latency_ms=5)
+    db.open_alert("r1", "down", "test")
+    client.delete("/api/targets/r1")
+    assert db.get_target("r1") is None and db.active_alerts() == []
+
+    assert client.post("/api/targets/r1/restore").json()["name"] == "r1"
+    assert len(db.history("r1", 60)) == 3
+    assert [a["target"] for a in db.active_alerts()] == ["r1"]
+    # a second Undo would resurrect nothing, and must not hand back the same rows twice
+    assert client.post("/api/targets/r1/restore").status_code == 409
+
+
+def test_restore_reports_the_history_it_actually_brought_back(temp_db):
+    """The panel promises the record back, so the answer has to say how much of that
+    promise the short-lived buffer could keep — 0 after a restart, not a silent blank chart."""
+    client = TestClient(app)
+    db.upsert_target({"name": "bare", "type": "ping", "address": "1.1.1.1"})
+    db.upsert_target({"name": "full", "type": "ping", "address": "1.1.1.2"})
+    for _ in range(2):
+        db.insert_sample("full", True, latency_ms=5)
+    db.open_alert("full", "down", "test")
+
+    client.delete("/api/targets/bare")
+    assert client.post("/api/targets/bare/restore").json()["history"] == 0
+    client.delete("/api/targets/full")
+    assert client.post("/api/targets/full/restore").json()["history"] == 3
+
+
 def test_seed_only_when_empty(temp_db):
     db.seed_targets_if_empty([{"name": "a", "type": "ping", "address": "1.1.1.1"}])
     db.seed_targets_if_empty([{"name": "b", "type": "ping", "address": "2.2.2.2"}])

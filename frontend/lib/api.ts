@@ -233,8 +233,24 @@ export const updateTarget = (name: string, t: TargetInput) =>
   send<Target>("PUT", `/api/targets/${encodeURIComponent(name)}`, t);
 export const deleteTarget = (name: string) => send<void>("DELETE", `/api/targets/${encodeURIComponent(name)}`);
 /** Undo a delete server-side, so write-only SNMP credentials come back too. */
+/** Undo a delete. `history` is how many record rows came back with the device: the server
+ *  buffers them only briefly, so 0 means the device is back and its chart is not. */
 export const restoreTarget = (name: string) =>
-  send<Target>("POST", `/api/targets/${encodeURIComponent(name)}/restore`);
+  send<Target & { history?: number }>("POST", `/api/targets/${encodeURIComponent(name)}/restore`);
+
+export interface TargetHistoryResult {
+  target: string;
+  samples: number;
+  alerts: number;
+  rollups: number;
+}
+
+/** Clear one device's record and keep the device itself. */
+export const clearTargetHistory = (name: string) =>
+  send<TargetHistoryResult>("DELETE", `/api/targets/${encodeURIComponent(name)}/history`);
+export const restoreTargetHistory = (name: string) =>
+  send<{ target: string; restored: number }>(
+    "POST", `/api/targets/${encodeURIComponent(name)}/history/restore`);
 
 export const fetchSettings = () => get<RuntimeSettings>("/api/settings");
 export const updateSettings = (s: Partial<RuntimeSettings>) => send<RuntimeSettings>("PUT", "/api/settings", s);
@@ -693,6 +709,25 @@ export const cancelHypervisorRefresh = () =>
   send<HypervisorRefresh | null>("POST", "/api/vmware/refresh/cancel");
 export const monitorHypervisorVms = (moids: string[]) =>
   send<HypervisorMonitorResult>("POST", "/api/vmware/vms/monitor", { moids });
+
+export interface HypervisorHostMonitorResult {
+  created: string[];
+  existing: string[];
+  refused: string[];
+  targets: string[];
+}
+
+export interface HypervisorUnmonitorResult {
+  removed: string[];
+  refused: string[];
+  targets: string[];
+}
+
+export const monitorHypervisorHosts = (moids: string[]) =>
+  send<HypervisorHostMonitorResult>("POST", "/api/vmware/hosts/monitor", { moids });
+/** Stop monitoring hypervisor objects: their targets go, the vSphere objects never do. */
+export const unmonitorHypervisor = (moids: string[]) =>
+  send<HypervisorUnmonitorResult>("POST", "/api/vmware/unmonitor", { moids });
 export const disconnectHypervisor = (removeTargets = true) =>
   send<HypervisorDisconnectResult>("DELETE", `/api/vmware?remove_targets=${removeTargets}`);
 /** Undo a disconnect server-side — the tombstone holds the vSphere password, so it never travels. */

@@ -1731,6 +1731,8 @@ button { font-family: inherit; }
 .hv-host-facts b { color: var(--ink); font-weight: 650; font-variant-numeric: tabular-nums; }
 .hv-warn-fact em, .hv-warn-fact b { color: var(--amber); }
 .hv-host-model { margin-top: 8px; font-size: 10.5px; color: var(--faint); }
+/* a host is monitored or it is not, exactly like a VM row — the card says which */
+.hv-host-acts { display: flex; align-items: center; justify-content: flex-end; gap: 5px; margin-top: 10px; }
 
 .hv-ds { margin-top: 14px; }
 .hv-sub-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--faint); }
@@ -1761,7 +1763,7 @@ button { font-family: inherit; }
 /* Nine columns never fit the 920px-wide discovery modal without a sideways
    scrollbar, so the desktop grid drops Guest OS and Datastore — both already
    live in the VM detail facts. Breakpoints follow the modal, not the viewport. */
-.hv-row { display: grid; grid-template-columns: 24px minmax(110px,1.5fr) minmax(78px,1fr) 72px minmax(84px,0.9fr) 128px 110px; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--stroke-2); }
+.hv-row { display: grid; grid-template-columns: 24px minmax(110px,1.5fr) minmax(78px,1fr) 72px minmax(84px,0.9fr) 128px 152px; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--stroke-2); }
 .hv-row > :nth-child(5), .hv-row > :nth-child(8) { display: none; }
 .hv-row:last-child { border-bottom: none; }
 .hv-head { position: sticky; top: 0; z-index: 2; height: 34px; box-sizing: border-box; background: rgb(25, 30, 47); font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); }
@@ -1787,9 +1789,15 @@ button { font-family: inherit; }
 .hv-load-row b { min-width: 34px; text-align: right; font-family: var(--mono); font-size: 10.5px; color: var(--ink); font-variant-numeric: tabular-nums; }
 .hv-ip { font-family: var(--mono); font-size: 11.5px; }
 .hv-dstore { font-size: 11.5px; }
-.hv-act { display: flex; justify-content: flex-end; overflow: visible; }
-.hv-mon { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; font-size: 11px; font-weight: 700; color: var(--green); background: rgba(52,211,153,0.1); border: 1px solid rgba(52,211,153,0.28); padding: 5px 8px; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hv-act { display: flex; align-items: center; justify-content: flex-end; gap: 5px; overflow: visible; }
+.hv-mon { display: inline-flex; align-items: center; gap: 5px; min-width: 0; font-size: 11px; font-weight: 700; color: var(--green); background: rgba(52,211,153,0.1); border: 1px solid rgba(52,211,153,0.28); padding: 5px 8px; border-radius: 999px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hv-mon svg { flex-shrink: 0; }
+.hv-mon-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* the two ways back from "monitored" are secondary, so they are icons, not buttons */
+.hv-icon { display: grid; place-items: center; width: 26px; height: 26px; flex-shrink: 0; padding: 0; border-radius: 8px; color: var(--muted); background: rgba(255,255,255,0.04); border: 1px solid var(--stroke-2); transition: color 0.15s, background 0.15s, border-color 0.15s; }
+.hv-icon:hover:not(:disabled) { color: var(--ink); background: var(--glass-hi); border-color: var(--stroke); }
+.hv-icon.danger:hover:not(:disabled) { color: #fda4af; background: rgba(244,63,94,0.12); border-color: rgba(244,63,94,0.4); }
+.hv-icon:disabled { opacity: 0.4; cursor: not-allowed; }
 .hv-add.btn.small { padding: 6px 9px; white-space: nowrap; }
 .hv-add:hover { color: #dbeafe; border-color: rgba(96,165,250,0.45); background: rgba(96,165,250,0.12); }
 .hv-empty { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 22px 14px; font-size: 12.5px; color: var(--faint); }
@@ -1816,7 +1824,7 @@ button { font-family: inherit; }
 /* a narrow window fits name, power and the whole address, nothing else — Host and
    Load are one click away in the VM facts */
 @container dis (max-width: 699px) {
-  .hv-row { grid-template-columns: 18px minmax(0,1fr) 74px 112px 96px; gap: 6px; padding: 7px 9px; }
+  .hv-row { grid-template-columns: 18px minmax(0,1fr) 74px 112px 118px; gap: 6px; padding: 7px 9px; }
   .hv-row > :nth-child(3), .hv-row > :nth-child(7) { display: none; }
 }
 
@@ -1837,11 +1845,14 @@ button { font-family: inherit; }
   .hv-monitor-bar .btn { flex: 1; justify-content: center; }
   .hv-hint { display: none; }
   /* a phone keeps the three cells that decide anything: which VM, is it running, is it watched */
-  .hv-row { grid-template-columns: 20px minmax(0,1fr) 46px 74px; gap: 5px; padding: 7px 8px; }
+  .hv-row { grid-template-columns: 20px minmax(0,1fr) 46px 88px; gap: 5px; padding: 7px 8px; }
   .hv-row > :nth-child(3), .hv-row > :nth-child(5), .hv-row > :nth-child(6),
   .hv-row > :nth-child(7), .hv-row > :nth-child(8) { display: none; }
   .hv-add-label { display: none; }
   .hv-add.btn.small { padding: 6px 7px; }
   .hv-body .hv-act { justify-content: center; }
   .hv-mon { padding: 5px 6px; max-width: 100%; }
+  /* a phone reads the state from the icon alone; the target name is in its title */
+  .hv-mon-name { display: none; }
+  .hv-icon { width: 24px; height: 24px; }
 }

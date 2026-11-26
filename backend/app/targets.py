@@ -17,8 +17,11 @@ ALLOWED_TYPES = ("ping", "http", "host", "snmp", "service", "vmware")
 ALLOWED_SNMP_TRANSPORTS = ("mock", "pysnmp")
 ALLOWED_VMWARE_KINDS = ("vm", "host")
 
-# vSphere managed-object ids are short and typed: vm-1234, host-9, datastore-1.
-_MOID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*(?:-[\w.:@+]+)+$")
+# vSphere managed-object ids come in two shapes. A vCenter prefixes them — vm-1234, host-9,
+# datastore-1 — while a standalone ESXi host numbers its virtual machines outright (10, 11)
+# and calls itself ha-host. Both are accepted; anything with a separator this code would have
+# to quote or escape on the way into the SDK is not.
+_MOID_RE = re.compile(r"^(?:[A-Za-z][A-Za-z0-9]*(?:-[\w.:@+]+)+|\d{1,16})$")
 
 DEFAULT_TARGETS = [
     {"name": "Cloudflare DNS", "type": "ping", "address": "1.1.1.1"},
@@ -116,7 +119,8 @@ def validate_target(raw: dict) -> dict:
         moid = str(raw.get("moid") or "").strip()
         if not _MOID_RE.match(moid):
             raise ValueError("Hypervisor targets need the vSphere managed-object id "
-                             "shown in the inventory (for example vm-1234 or host-9).")
+                             "shown in the inventory (for example vm-1234, host-9, "
+                             "or 10 on a standalone ESXi host).")
         cleaned["kind"] = subtype
         cleaned["moid"] = moid
         # instance_uuid is copied from the inventory, never typed, and vSphere writes

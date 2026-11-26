@@ -149,15 +149,20 @@ export default function TargetManager({
       setConfirmDelete(null);
       if (editing === name) { setEditing(null); setForm(BLANK); }
       onChanged();
-      // Undo brings the device and its credentials back, but the samples, alerts and
-      // uptime rollups are deleted with it and cannot come back, so say so here rather
-      // than letting "Undo" promise a restore that only partly happens.
-      notify(`Deleted “${name}” — its samples and uptime history went with it`, "info", {
+      // The server keeps the deleted row and its samples, alerts and uptime hours for a
+      // short while, so Restore gives the device back with its chart — no credentials have
+      // to cross the wire to do it. The buffer is brief, so the outcome is reported, not
+      // promised.
+      notify(`Deleted “${name}” — Restore brings the device and its history back`, "info", {
         label: "Restore device",
         onClick: async () => {
           try {
-            await restoreTarget(name);
-            onChanged(); notify(`Restored “${name}” — credentials included, history not recoverable`);
+            const back = await restoreTarget(name);
+            onChanged();
+            notify(back.history
+              ? `Restored “${name}” — device and its history back together`
+              : `Restored “${name}” — its history had already been dropped`,
+              back.history ? "success" : "info");
           } catch (e) { notify(e instanceof Error ? e.message : "Restore failed", "error"); }
         },
       });
