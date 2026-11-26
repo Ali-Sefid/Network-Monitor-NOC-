@@ -1,0 +1,16 @@
+{
+  "name": "network-monitor-noc",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local dev entry point: starts the uvicorn backend and the next dev frontend together.",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:backend": "node scripts/dev.mjs backend",
+    "dev:frontend": "node scripts/dev.mjs frontend",
+    "test": "node scripts/dev.mjs test",
+    "typecheck": "npm --prefix frontend run typecheck"
+  }
+}

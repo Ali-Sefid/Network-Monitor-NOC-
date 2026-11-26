@@ -87,7 +87,34 @@ so API requests stay responsive while checks run.
 
 ## Quick start
 
-### Option A — Docker (recommended, one command)
+### Option A — One command from the repo root (recommended for development)
+
+```bash
+npm --prefix frontend install   # once, to populate frontend/node_modules
+npm run dev
+```
+
+- Dashboard: http://localhost:3000
+- API docs (Swagger): http://127.0.0.1:8000/docs
+
+`scripts/dev.mjs` has no dependencies and starts both services in one terminal: uvicorn and
+`next dev`, each line of output prefixed `[api]` or `[web]`. Editing a file under `backend/app/`
+restarts the backend on its own, and `Ctrl+C` stops both. It refuses to start if port 3000 or
+8000 is already taken and prints the process to kill, so the frontend never silently slips to
+:3001. Other entry points: `npm run dev:backend`, `npm run dev:frontend`, `npm test`
+(the backend pytest suite) and `npm run typecheck`.
+
+> **Why the script restarts uvicorn instead of passing `--reload`:** on Windows uvicorn reloads
+> by raising `CTRL_C_EVENT`, which only reaches processes attached to the same console. A child
+> started by a wrapper has no console, so the event lands nowhere and the reloader blocks forever
+> after the first edit — the server keeps serving stale code and never reloads again. The
+> supervisor watches `backend/app/` and restarts the process instead. `npm run dev` still prints
+> the uvicorn command it runs, and Option C below uses `--reload` directly, which is correct when
+> uvicorn owns a real terminal.
+
+### Option B — Docker (one command, no local toolchains)
+
+Needs the Docker engine running (Docker Desktop started); `docker version` confirms it.
 
 ```bash
 docker compose up --build
@@ -96,7 +123,7 @@ docker compose up --build
 - Dashboard: http://localhost:3000
 - API docs (Swagger): http://localhost:8000/docs
 
-### Option B — Run locally
+### Option C — Run locally, two terminals
 
 **Backend** (Python 3.11+):
 
@@ -105,7 +132,7 @@ cd backend
 python -m venv .venv
 # Windows: .venv\Scripts\activate   |   macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --reload-dir app --port 8000
 ```
 
 **Frontend** (Node 20+), in a second terminal:
@@ -118,6 +145,10 @@ npm run dev
 ```
 
 Open http://localhost:3000. Within a few seconds you'll see live samples.
+
+> **Why `--reload-dir app`:** `watchfiles` is not installed, so uvicorn falls back to stat
+> polling, which walks every watched directory on each cycle. Pointing the watch at `app/`
+> instead of `backend/` keeps it off `.venv` and `data/`.
 
 > **Windows note:** the ICMP collector uses the built-in `ping` command, so no admin
 > rights or extra libraries are needed. On Debian/Ubuntu Docker images we install

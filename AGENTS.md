@@ -30,6 +30,8 @@ trust boundary is "the operator is on their own LAN and authorized to scan it".
 .
 ├── AGENTS.md                  # this file
 ├── README.md                  # user-facing feature documentation + screenshots
+├── package.json               # root dev entry: npm run dev / dev:backend / dev:frontend / test
+├── scripts/dev.mjs            # zero-dependency supervisor for both dev servers (see §3)
 ├── docker-compose.yml         # optional containerised run (backend+frontend)
 ├── .github/workflows/ci.yml   # CI: backend pytest (py3.12), frontend typecheck+build (node22)
 ├── backend/
@@ -51,12 +53,18 @@ trust boundary is "the operator is on their own LAN and authorized to scan it".
 
 ## 3. Quick command reference
 
-Run backend commands **from `backend/`**, frontend commands **from `frontend/`**.
+Run backend commands **from `backend/`**, frontend commands **from `frontend/`** — except the
+root shortcuts below, which work from the repository root.
 
 | Task | Command | Notes |
 |---|---|---|
+| **Run the whole stack** | `npm run dev` (repo root) | uvicorn + `next dev` in one terminal, `[api]`/`[web]` prefixes, `Ctrl+C` kills both, `.py` edits under `backend/app/` restart the api. Refuses to start if 3000/8000 is taken. Needs `frontend/node_modules`. |
+| Backend only | `npm run dev:backend` (root) | same supervisor, no frontend; `MONITOR_NO_RELOAD=1` disables the restart watcher |
+| Frontend only | `npm run dev:frontend` (root) | spawns `next dev -p 3000` through node directly |
+| Backend tests | `npm test` (root) | same as the `backend/` command below |
+| Typecheck | `npm run typecheck` (root) | same as the `frontend/` command below |
 | Backend deps | `python -m venv .venv && .venv/Scripts/pip install -r requirements.txt` | Windows path shown; POSIX: `.venv/bin/pip` |
-| Run backend | `.venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000` | **No hot reload** — restart after any backend edit |
+| Run backend | `.venv/Scripts/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app` | hot reload; **keep `--reload-dir app`** (see §9) |
 | Backend health | `curl http://127.0.0.1:8000/api/health` | `{"status":"ok","interval_seconds":15}` |
 | Backend tests | `.venv/Scripts/python -m pytest tests/ -q` | must stay green; no real network I/O |
 | Frontend deps | `npm ci` (or `npm install`) | |
@@ -171,7 +179,10 @@ via the matching `.../restore` endpoint. Target delete uses a server-side tombst
 
 ## 8. Verification workflow (required for UI/feature work)
 
-1. Backend: restart uvicorn (no hot reload), run full pytest.
+1. Backend: `npm run dev` restarts the api on `backend/app/*.py` edits, but a reload can die on
+   an import error and stay down — watch `[api]` or poll `/api/health` after each edit. Started
+   the manual way (`uvicorn` without `--reload`), restart after every backend edit.
+   Then run full pytest.
 2. Frontend: `npm run typecheck`; for a production check stop dev then `npm run build`,
    then restart dev.
 3. Browser: exercise the golden path **and** edge cases on desktop and mobile
@@ -187,8 +198,20 @@ via the matching `.../restore` endpoint. Target delete uses a server-side tombst
 
 ## 9. Known hazards & gotchas
 
-- **uvicorn does not hot-reload.** A `404 {"detail":"Not Found"}` (FastAPI default)
-  usually means the running process predates the route → restart the backend.
+- **`uvicorn --reload` cannot reload from inside a wrapper on Windows.** Its restart raises
+  `CTRL_C_EVENT`, which only reaches processes sharing a console; a child with piped stdio and
+  no console never gets it, `BaseReload.restart()` blocks in `join()`, and the server keeps
+  serving stale code while logging "Reloading…" once. That is why `scripts/dev.mjs` watches
+  `backend/app/*.py` and restarts uvicorn itself. Use `--reload` only when uvicorn owns a real
+  terminal — and then keep **`--reload-dir app`**: `watchfiles` is not installed, so `StatReload`
+  stat-walks every watched directory each cycle and `backend/` would drag in `.venv` and `data/`.
+- A `404 {"detail":"Not Found"}` (FastAPI default) usually means the running process predates
+  the route → confirm the restart line appeared (`↻ [api] restarting…` under `npm run dev`),
+  else restart; a reload can also die on an import error and stay down.
+- **A force-killed supervisor orphans both servers.** `dev.mjs` tears down its trees on
+  `Ctrl+C`/SIGTERM, but `taskkill /F` or an abrupt "stop background task" cannot be caught:
+  `next-server` keeps `:3000` and uvicorn keeps `:8000`. The script then refuses to start and
+  prints the PID; clear it with `taskkill //PID <pid> //F //T`.
 - **Never `npm run build` while `next dev` is running.** Stop dev first; an orphan
   child can keep holding `:3000` → `netstat -ano | grep :3000` then
   `taskkill //PID <pid> //F //T` (Git Bash on Windows needs the doubled slash).
