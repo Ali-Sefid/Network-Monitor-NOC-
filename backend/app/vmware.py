@@ -203,7 +203,7 @@ def probe_certificate(host: str, port: int = DEFAULT_PORT,
         with socket.create_connection((host, port), timeout=timeout) as sock:
             with client_context().wrap_socket(sock, server_hostname=host) as tls:
                 der = tls.getpeercert(binary_form=True)
-                version = tls.version or ""
+                version = tls.version() or ""  # a method on SSLSocket, not an attribute
     except ssl.SSLError as exc:
         raise VMwareError(
             "tls", f"TLS handshake with {host}:{port} failed — {exc}.",
@@ -327,11 +327,18 @@ def _stamp(conn: dict) -> str:
     return "|".join(str(conn.get(k) or "") for k in ("mode", "host", "port", "user", "pin")) + "|" + secret
 
 
-def classify(exc: Exception, endpoint: str = "") -> VMwareError:
+def _fault_name(exc: Exception) -> str:
+    """Unqualified fault class name. pyVmomi builds its fault classes under the schema
+    name, so `type(exc).__name__` is 'vmodl.fault.InvalidLogin' — matching the tail is
+    the only way any of the named branches below can fire against a real endpoint."""
+    return type(exc).__name__.rsplit(".", 1)[-1]
+
+
+def classify(exc: Exception, endpoint: str = "", api_type: str = "") -> VMwareError:
     """Turn a pyVmomi/socket fault into a diagnosis, not just 'down'."""
     label = endpoint or "the vSphere endpoint"
-    name = type(exc).__name__
-    text = f"{name}: {exc}"
+    name = _fault_name(exc)
+    text = f"{type(exc).__name__}: {exc}"
     low = text.lower()
     if name in ("InvalidLogin", "InvalidAccount", "UnknownCredentialType"):
         return VMwareError("auth", f"{label} refused those credentials.",
@@ -340,11 +347,25 @@ def classify(exc: Exception, endpoint: str = "") -> VMwareError:
                            "expired accounts fail the same way.")
     if name in ("NoPermission", "NotAuthenticated", "InvalidSession"):
         kind = "permission" if name == "NoPermission" else "session"
-        hint = ("The vSphere session expired; the next read logs in again."
-                if kind == "session" else
-                "The login works but cannot view the inventory. Give the vSphere user "
-                "read-only access to the datacenter objects, not just the root.")
+        if kind == "session":
+            hint = "The vSphere session expired; the next read logs in again."
+        elif api_type and not is_vcenter(api_type):
+            hint = ("The login works but cannot read the inventory. On a standalone ESXi "
+                    "host, assign the role on the host object itself (Host and Clusters → "
+                    "the ESXi host → Permissions → Add Role) and tick 'Propagate to this "
+                    "object and its children' — without propagation the virtual machines "
+                    "under the host stay invisible even though the host name resolves.")
+        else:
+            hint = ("The login works but cannot view the inventory. Give the vSphere user "
+                    "read-only access to the datacenter objects, not just the root.")
         return VMwareError(kind, f"{label} answered with {name}.", hint)
+    if name in ("InvalidProperty", "InvalidPath"):
+        bad = str(getattr(exc, "name", "") or "") or "a property this build does not expose"
+        return VMwareError("property", f"{label} rejected the vSphere property {bad}.",
+                           "ESXi and vCenter releases differ in which counters they "
+                           "publish. Unsupported paths are dropped and the read retried, "
+                           "so refresh again; if it persists, this endpoint refuses the "
+                           "inventory properties rather than a single performance counter.")
     if "thumbprint" in low or "certificate" in low and "mismatch" in low:
         return VMwareError("cert-changed",
                            f"{label} presented a certificate that does not match the "
@@ -389,6 +410,9 @@ def open_session(conn: dict) -> object:
             "regenerated its certificate, re-approve the fingerprint; otherwise treat "
             "this as a man-in-the-middle and investigate before connecting.")
     _, _, SmartConnect, _ = _sdk()
+    # Which paths a build hides is a property of that endpoint, so a fresh login starts
+    # discovery again instead of inheriting the pruning decisions of a different host.
+    _UNSUPPORTED_PATHS.clear()
     try:
         si = SmartConnect(host=host, port=port, user=conn.get("user"),
                           pwd=conn.get("password"), sslContext=client_context(),
@@ -431,16 +455,13 @@ HOST_PROPS = [
     "summary.config.product",
     "summary.hardware.model",
     "summary.hardware.vendor",
-    "summary.hardware.numCpuPackages",
+    "summary.hardware.numCpuPkgs",
     "summary.hardware.numCpuCores",
     "summary.hardware.numCpuThreads",
     "summary.hardware.cpuMhz",
     "summary.hardware.memorySize",
     "summary.quickStats.overallCpuUsage",
     "summary.quickStats.overallMemoryUsage",
-    "summary.quickStats.balloonedMemory",
-    "summary.quickStats.swappedMemory",
-    "summary.quickStats.compressedMemory",
     "summary.quickStats.uptime",
     "vm",
 ]
@@ -454,20 +475,19 @@ VM_PROPS = [
     "summary.config.instanceUuid",
     "summary.config.guestFullName",
     "summary.config.template",
-    "config.hardware.numCpu",
+    "config.hardware.numCPU",
     "config.hardware.memoryMB",
     "summary.quickStats.overallCpuUsage",
-    "summary.quickStats.overallMemoryUsage",
     "summary.quickStats.guestMemoryUsage",
+    "summary.quickStats.hostMemoryUsage",
     "summary.quickStats.balloonedMemory",
     "summary.quickStats.swappedMemory",
+    "summary.quickStats.compressedMemory",
     "summary.quickStats.uptimeSeconds",
     "summary.guest.toolsStatus",
     "summary.guest.toolsRunningStatus",
-    "summary.guest.guestState",
     "summary.guest.ipAddress",
     "summary.guest.hostName",
-    "summary.guest.net",
     "summary.storage.committed",
     "datastore",
 ]
@@ -482,12 +502,15 @@ DATASTORE_PROPS = [
 
 # Per-poll reads stay to the fields a sample needs.
 VM_POLL_PROPS = ["name", "runtime.powerState", "runtime.host",
-                 "config.hardware.numCpu", "config.hardware.memoryMB",
+                 "config.hardware.numCPU", "config.hardware.memoryMB",
                  "summary.guest.toolsStatus", "summary.guest.toolsRunningStatus",
-                 "summary.guest.guestState", "summary.guest.ipAddress",
-                 "summary.guest.hostName", "summary.guest.net",
+                 "summary.guest.ipAddress",
+                 "summary.guest.hostName",
                  "summary.quickStats.overallCpuUsage",
-                 "summary.quickStats.overallMemoryUsage",
+                 "summary.quickStats.guestMemoryUsage",
+                 "summary.quickStats.hostMemoryUsage",
+                 "summary.quickStats.balloonedMemory", "summary.quickStats.swappedMemory",
+                 "summary.quickStats.compressedMemory",
                  "summary.quickStats.uptimeSeconds", "datastore"]
 HOST_POLL_PROPS = [p for p in HOST_PROPS if p != "vm"]
 
@@ -535,43 +558,15 @@ def _ref_ids(value) -> list[str]:
     return out
 
 
-def _guest_ips(guest_net, primary) -> list[str]:
-    """Addresses from summary.guest.net, with the Tools-reported primary first.
+def _guest_ips(primary) -> list[str]:
+    """The Tools-reported address.
 
-    `net` entries carry an `ipConfig` block on a VM summary and a plain
-    `ipAddress` list on a guest summary, and some builds answer with a single
-    string — all three shapes are handled so a version difference cannot turn
-    into a column of empty IPs.
+    `VirtualMachine.summary.guest` is a GuestSummary, which carries one `ipAddress` and no
+    per-NIC `net` list at all — asking for it faults the whole property query, so the panel
+    reads the single address it can have and a multi-homed VM shows its primary.
     """
-    out: list[str] = []
-
-    def add(value) -> None:
-        """Walk whichever of those shapes vSphere actually sent."""
-        if value is None:
-            return
-        if isinstance(value, str):
-            if value and value not in out:
-                out.append(value)
-            return
-        if hasattr(value, "ipAddress"):
-            add(value.ipAddress)
-            return
-        if isinstance(value, (list, tuple)):
-            for item in value:
-                add(item)
-
-    for entry in guest_net or []:
-        add(_attr(_attr(entry, "ipConfig"), "ipAddress"))
-        add(_attr(entry, "ipAddress"))
-    primary = _text(primary)
-    if primary and primary not in out:
-        out.insert(0, primary)
-    return out
-
-
-def _network_names(guest_net) -> list[str]:
-    names = {_text(_attr(entry, "network")) for entry in guest_net or []}
-    return sorted(names - {""})
+    ip = _text(primary)
+    return [ip] if ip else []
 
 
 def host_row(row: dict) -> dict:
@@ -598,7 +593,7 @@ def host_row(row: dict) -> dict:
         "build": _text(_attr(product, "build")),
         "model": _text(row.get("summary.hardware.model")),
         "vendor": _text(row.get("summary.hardware.vendor")),
-        "cpu_packages": _num(row.get("summary.hardware.numCpuPackages")),
+        "cpu_packages": _num(row.get("summary.hardware.numCpuPkgs")),
         "cpu_cores": cores,
         "cpu_threads": threads,
         "cpu_mhz": mhz,
@@ -609,9 +604,11 @@ def host_row(row: dict) -> dict:
         "mem_total_mb": total_mb,
         "mem_usage_mb": used_mb,
         "mem_pct": _pct(used_mb, total_mb),
-        "ballooned_mb": _num(row.get("summary.quickStats.balloonedMemory")),
-        "swapped_mb": _num(row.get("summary.quickStats.swappedMemory")),
-        "compressed_mb": _num(row.get("summary.quickStats.compressedMemory")),
+        # Ballooning and swapping are per-VM counters that build_inventory sums onto the
+        # host card; compression has no host-level figure at all, so it stays unknown.
+        "ballooned_mb": None,
+        "swapped_mb": None,
+        "compressed_mb": None,
         "uptime_seconds": _num(row.get("summary.quickStats.uptime")),
         "vm_moids": vm_moids,
         "vm_count": len(vm_moids),
@@ -626,12 +623,25 @@ def vm_row(row: dict, hosts: dict, datastore_names: dict | None = None) -> dict:
     """
     host_moid = _text(_attr(row.get("runtime.host"), "_moId")) or _text(row.get("runtime.host"))
     host = hosts.get(host_moid) or {}
-    cores = _num(row.get("config.hardware.numCpu"))
+    cores = _num(row.get("config.hardware.numCPU"))
     mem_mb = _num(row.get("config.hardware.memoryMB"))
     cpu_mhz = _num(row.get("summary.quickStats.overallCpuUsage"))
     host_mhz = _num(host.get("cpu_mhz"))
-    used_mb = _num(row.get("summary.quickStats.overallMemoryUsage"))
-    net = row.get("summary.guest.net")
+    used_mb = _num(row.get("summary.quickStats.guestMemoryUsage"))
+    if used_mb is None:
+        # guestMemoryUsage needs VMware Tools; hostMemoryUsage is what the VM costs the
+        # host (allocation plus overhead), so a VM without tools still shows a number.
+        used_mb = _num(row.get("summary.quickStats.hostMemoryUsage"))
+    # GuestSummary has no guestState property (only the full GuestInfo object does, and
+    # reading it per VM costs a call each), so the guest's own state is derived: power
+    # decides "notRunning", running tools decide "running", and neither means unknown.
+    power = _text(row.get("runtime.powerState"))
+    if power != "poweredOn":
+        guest_state = "notRunning"
+    elif row.get("summary.guest.toolsRunningStatus") == "guestToolsRunning":
+        guest_state = "running"
+    else:
+        guest_state = ""
     datastores = [(datastore_names or {}).get(moid, moid) for moid in _ref_ids(row.get("datastore"))]
     return {
         "moid": _text(row.get("_moid")),
@@ -640,14 +650,13 @@ def vm_row(row: dict, hosts: dict, datastore_names: dict | None = None) -> dict:
         "name": _text(row.get("name")),
         "host": _text(host.get("name")),
         "host_moid": host_moid,
-        "power_state": _text(row.get("runtime.powerState")),
+        "power_state": power,
         "connection_state": _text(row.get("runtime.connectionState")),
         "template": bool(row.get("summary.config.template")),
         "guest_os": _text(row.get("summary.config.guestFullName")),
-        "guest_state": _text(row.get("summary.guest.guestState")),
+        "guest_state": guest_state,
         "guest_hostname": _text(row.get("summary.guest.hostName")),
-        "ips": _guest_ips(net, row.get("summary.guest.ipAddress")),
-        "networks": _network_names(net),
+        "ips": _guest_ips(row.get("summary.guest.ipAddress")),
         "tools_status": _text(row.get("summary.guest.toolsStatus")),
         "tools_running": _text(row.get("summary.guest.toolsRunningStatus")),
         "cpu_cores": cores,
@@ -658,6 +667,7 @@ def vm_row(row: dict, hosts: dict, datastore_names: dict | None = None) -> dict:
         "mem_pct": _pct(used_mb, mem_mb),
         "ballooned_mb": _num(row.get("summary.quickStats.balloonedMemory")),
         "swapped_mb": _num(row.get("summary.quickStats.swappedMemory")),
+        "compressed_mb": _num(row.get("summary.quickStats.compressedMemory")),
         "uptime_seconds": _num(row.get("summary.quickStats.uptimeSeconds")),
         "committed_gb": _num(row.get("summary.storage.committed"), 1 / _GB),
         "datastores": datastores,
@@ -716,6 +726,14 @@ def build_inventory(rows: list[dict], *, about: dict | None = None,
             f"This endpoint manages {len(host_list)} ESXi hosts, above the "
             f"{MAX_HOSTS}-host read cap. Connect to the individual hosts you need.")
 
+    # vSphere has no host-level ballooning or swapping counter, so a host card carries the
+    # sum of its virtual machines — the figure the ESXi console reports as memory pressure.
+    for host in host_list:
+        mine = [v for v in vm_list if v["host_moid"] == host["moid"]]
+        for field in ("ballooned_mb", "swapped_mb"):
+            known = [v[field] for v in mine if v[field] is not None]
+            host[field] = round(sum(known), 1) if known else None
+
     powered_on = sum(1 for v in vm_list if v["power_state"] == "poweredOn")
     templates = sum(1 for v in vm_list if v["template"])
     api_type = about.get("api_type") or next((h["api_type"] for h in host_list if h["api_type"]), "")
@@ -750,6 +768,28 @@ def _type_name(obj_type) -> str:
     return str(getattr(obj_type, "__name__", "")).rsplit(".", 1)[-1]
 
 
+_UNSUPPORTED_PATHS: set[str] = set()
+
+
+def _path_set(paths) -> list[str]:
+    return [p for p in paths if p not in _UNSUPPORTED_PATHS]
+
+
+def _unsupported_path(exc: Exception, paths: list[str]) -> str:
+    """The property this build refuses, when the fault names one of our own paths.
+
+    Which counters a release publishes varies between ESXi builds and vCenter —
+    `VirtualMachine.summary.quickStats.guestMemoryUsage` needs VMware Tools, and a VM-only
+    counter asked of a host faults outright — and the collector rejects the *entire* query
+    for one unknown path, which would otherwise throw away every host and VM on the
+    endpoint. Remembering the path keeps the next read from re-faulting on it.
+    """
+    if _fault_name(exc) not in ("InvalidProperty", "InvalidPath"):
+        return ""
+    name = str(getattr(exc, "name", "") or "")
+    return name if name in paths else ""
+
+
 def _rows_from_content(content, requests) -> list[dict]:
     """One PropertyCollector round-trip per managed type, rooted at the inventory."""
     vim, vmodl, _, _ = _sdk()
@@ -757,13 +797,25 @@ def _rows_from_content(content, requests) -> list[dict]:
     out: list[dict] = []
     for obj_type, paths in requests:
         container = content.viewManager.CreateContainerView(content.rootFolder, [obj_type], True)
+        paths = _path_set(paths)
         try:
-            spec = pc.FilterSpec(
-                objectSet=[pc.ObjectSpec(obj=container, skip=True, selectSet=[
-                    pc.TraversalSpec(name="traverse", type=vim.ContainerView,
-                                     path="view", skip=False)])],
-                propSet=[pc.PropertySpec(type=obj_type, pathSet=list(paths), all=False)])
-            pages = content.propertyCollector.RetrieveContents([spec])
+            while True:
+                try:
+                    spec = pc.FilterSpec(
+                        objectSet=[pc.ObjectSpec(obj=container, skip=True, selectSet=[
+                            pc.TraversalSpec(name="traverse", type=vim.ContainerView,
+                                             path="view", skip=False)])],
+                        propSet=[pc.PropertySpec(type=obj_type, pathSet=list(paths), all=False)])
+                    pages = content.propertyCollector.RetrieveContents([spec])
+                    break
+                except Exception as exc:
+                    # One path left means an empty pathSet, which asks for *every*
+                    # property — never send that, so the last rejection is fatal.
+                    bad = _unsupported_path(exc, paths)
+                    if not bad or len(paths) <= 1:
+                        raise
+                    _UNSUPPORTED_PATHS.add(bad)
+                    paths = [p for p in paths if p != bad]
         finally:
             try:
                 container.Destroy()
@@ -776,7 +828,7 @@ def _rows_from_content(content, requests) -> list[dict]:
 def _page_row(page, type_name: str) -> dict:
     row = {"_moid": _text(getattr(page.obj, "_moId", "") or page.obj), "_type": type_name}
     for prop in page.propSet:
-        row[prop.name] = prop.value
+        row[prop.name] = prop.val  # vmodl.DynamicProperty carries the value as `val`
     return row
 
 
@@ -798,9 +850,11 @@ def about_of(si) -> dict:
 
 def read_inventory(si, endpoint: str = "") -> dict:
     vim, _, _, _ = _sdk()
+    api_type = ""
     try:
         content = si.RetrieveContent()
         about = about_of(si)
+        api_type = about.get("api_type", "")
         rows = _rows_from_content(content, [
             (vim.HostSystem, HOST_PROPS),
             (vim.VirtualMachine, VM_PROPS),
@@ -809,26 +863,35 @@ def read_inventory(si, endpoint: str = "") -> dict:
     except VMwareError:
         raise
     except Exception as exc:
-        raise classify(exc, endpoint) from exc
+        raise classify(exc, endpoint, api_type=api_type) from exc
     return build_inventory(rows, about=about)
 
 
-def read_one(si, moid: str, kind: str, endpoint: str = "") -> dict:
+def read_one(si, moid: str, kind: str, endpoint: str = "", api_type: str = "") -> dict:
     """Read one managed object — the per-target poll path (a single small call)."""
     vim, vmodl, _, _ = _sdk()
     obj_type = vim.HostSystem if kind == "host" else vim.VirtualMachine
-    paths = HOST_POLL_PROPS if kind == "host" else VM_POLL_PROPS
+    paths = _path_set(HOST_POLL_PROPS if kind == "host" else VM_POLL_PROPS)
     try:
         mo = obj_type(str(moid), si._stub)
-        spec = vmodl.query.PropertyCollector.FilterSpec(
-            objectSet=[vmodl.query.PropertyCollector.ObjectSpec(obj=mo, skip=False)],
-            propSet=[vmodl.query.PropertyCollector.PropertySpec(
-                type=obj_type, pathSet=list(paths), all=False)])
-        pages = si.RetrieveContent().propertyCollector.RetrieveContents([spec])
+        while True:
+            try:
+                spec = vmodl.query.PropertyCollector.FilterSpec(
+                    objectSet=[vmodl.query.PropertyCollector.ObjectSpec(obj=mo, skip=False)],
+                    propSet=[vmodl.query.PropertyCollector.PropertySpec(
+                        type=obj_type, pathSet=list(paths), all=False)])
+                pages = si.RetrieveContent().propertyCollector.RetrieveContents([spec])
+                break
+            except Exception as exc:
+                bad = _unsupported_path(exc, paths)
+                if not bad or len(paths) <= 1:
+                    raise
+                _UNSUPPORTED_PATHS.add(bad)
+                paths = [p for p in paths if p != bad]
     except VMwareError:
         raise
     except Exception as exc:
-        raise classify(exc, endpoint) from exc
+        raise classify(exc, endpoint, api_type=api_type) from exc
     if not pages:
         raise VMwareError("gone", f"{moid} is no longer in the vSphere inventory.",
                           "The object was deleted, or moved behind an endpoint this "
@@ -885,15 +948,6 @@ class _MockAbout:
     build = "24022510"
 
 
-class _MockNet:
-    """Stand-in for a guest NIC summary entry (network name + its addresses)."""
-
-    def __init__(self, network: str, ips: list[str]):
-        self.network = network
-        self.ipAddress = list(ips)
-        self.ipConfig = None
-
-
 _MOCK_VM_SPECS = [
     # moid, name, power, guest OS, ip, hostname, vCPU, RAM MB, used MHz, used MB,
     # committed GB, datastore moid, uptime seconds, template
@@ -920,16 +974,16 @@ def _mock_vm_row(spec) -> dict:
         "summary.config.instanceUuid": f"564d0000-0000-4000-8000-{moid.partition('-')[2].zfill(12)}",
         "summary.config.guestFullName": guest_os,
         "summary.config.template": template,
-        "config.hardware.numCpu": cores, "config.hardware.memoryMB": mem_mb,
+        "config.hardware.numCPU": cores, "config.hardware.memoryMB": mem_mb,
         "summary.quickStats.overallCpuUsage": cpu_mhz,
-        "summary.quickStats.overallMemoryUsage": mem_used,
+        "summary.quickStats.guestMemoryUsage": mem_used,
+        "summary.quickStats.hostMemoryUsage": (mem_used + 96) if on else 0,
         "summary.quickStats.balloonedMemory": 0, "summary.quickStats.swappedMemory": 0,
+        "summary.quickStats.compressedMemory": 512 if on else 0,
         "summary.quickStats.uptimeSeconds": uptime,
         "summary.guest.toolsStatus": "toolsOk" if on else "toolsNotRunning",
-        "summary.guest.toolsRunningStatus": "guestStarted" if on else "notRunning",
-        "summary.guest.guestState": "running" if on else "notRunning",
+        "summary.guest.toolsRunningStatus": "guestToolsRunning" if on else "guestToolsNotRunning",
         "summary.guest.ipAddress": ip or None, "summary.guest.hostName": hostname or None,
-        "summary.guest.net": [_MockNet("VM Network", [ip] if ip else [])],
         "summary.storage.committed": int(committed * _GB),
         "datastore": [_MockRef(datastore)],
     }
@@ -940,12 +994,11 @@ _MOCK_HOST_ROW = {
     "summary.runtime.connectionState": "connected", "summary.runtime.inMaintenanceMode": False,
     "summary.config.product": _MockAbout(),
     "summary.hardware.model": "PowerEdge R650", "summary.hardware.vendor": "Dell Inc.",
-    "summary.hardware.numCpuPackages": 2, "summary.hardware.numCpuCores": 16,
+    "summary.hardware.numCpuPkgs": 2, "summary.hardware.numCpuCores": 16,
     "summary.hardware.numCpuThreads": 32, "summary.hardware.cpuMhz": 2400,
     "summary.hardware.memorySize": 384 * _GB,
     "summary.quickStats.overallCpuUsage": 5210, "summary.quickStats.overallMemoryUsage": 165000,
-    "summary.quickStats.balloonedMemory": 0, "summary.quickStats.swappedMemory": 0,
-    "summary.quickStats.compressedMemory": 4096, "summary.quickStats.uptime": 1209600,
+    "summary.quickStats.uptime": 1209600,
     "vm": [_MockRef(spec[0]) for spec in _MOCK_VM_SPECS],
 }
 
@@ -1144,6 +1197,14 @@ def stored_inventory() -> dict | None:
     return row if isinstance(row, dict) and row.get("vms") is not None else None
 
 
+def _inventory_host_row(moid: str) -> dict:
+    """The inventory's own row for this host — {} when it has never been read."""
+    for host in (stored_inventory() or {}).get("hosts") or []:
+        if isinstance(host, dict) and host.get("moid") == moid:
+            return host
+    return {}
+
+
 def monitor_vms(moids: list[str]) -> dict:
     """Promote virtual machines to real targets so alerts, uptime, history and the
     topology map apply to them exactly as they do to a switch."""
@@ -1235,11 +1296,12 @@ def poll_target(target: dict) -> dict:
         return mock_poll(target, kind)
 
     endpoint = f"{conn['host']}:{conn.get('port') or DEFAULT_PORT}"
+    api_type = str(conn.get("api_type") or "")
     start = time.perf_counter()
     row = None
     try:
         si = session_for(conn)
-        row = read_one(si, target["moid"], kind, endpoint)
+        row = read_one(si, target["moid"], kind, endpoint, api_type=api_type)
     except VMwareError as exc:
         out["extra"] = exc.as_dict()
         if exc.kind != "gone":
@@ -1250,7 +1312,7 @@ def poll_target(target: dict) -> dict:
             # session per deleted object until the endpoint refuses new ones.
             drop_session(logout=False)
     except Exception as exc:
-        out["extra"] = classify(exc, endpoint).as_dict()
+        out["extra"] = classify(exc, endpoint, api_type=api_type).as_dict()
         drop_session(logout=False)
     out["latency_ms"] = round((time.perf_counter() - start) * 1000, 1)
     if row is None:
@@ -1265,9 +1327,16 @@ def _host_sample(row: dict, out: dict) -> dict:
     out["up"] = host["connection_state"] == "connected"
     out["cpu"] = host["cpu_pct"]
     out["mem"] = host["mem_pct"]
-    # HOST_POLL_PROPS leaves "vm" out to keep the poll small, so an absent list is
-    # unknown rather than an empty host: report None instead of a false zero.
-    known_vms = "vm" in row
+    # HOST_POLL_PROPS leaves "vm" out to keep the poll small, and vSphere has no host-level
+    # ballooning or swapping counter at all — build_inventory derives all three from the
+    # virtual machines. The last inventory read already carries them, so the card borrows
+    # those figures instead of presenting a monitored host as empty and pressure-free.
+    stored = _inventory_host_row(host["moid"])
+    if "vm" not in row:
+        host["vm_count"] = stored.get("vm_count")   # unknown, not the false zero host_row gives
+    for field in ("ballooned_mb", "swapped_mb"):
+        if host[field] is None:
+            host[field] = stored.get(field)
     out["extra"] = {
         "kind": "host", "moid": host["moid"], "hypervisor": host["name"],
         "connection_state": host["connection_state"], "maintenance": host["maintenance"],
@@ -1276,7 +1345,7 @@ def _host_sample(row: dict, out: dict) -> dict:
         "cpu_capacity_ghz": host["cpu_capacity_ghz"],
         "mem_pct": host["mem_pct"], "mem_usage_mb": host["mem_usage_mb"],
         "mem_total_mb": host["mem_total_mb"], "ballooned_mb": host["ballooned_mb"],
-        "swapped_mb": host["swapped_mb"], "vm_count": host["vm_count"] if known_vms else None,
+        "swapped_mb": host["swapped_mb"], "vm_count": host["vm_count"],
         "uptime_seconds": host["uptime_seconds"], "version": host["version"],
         "build": host["build"], "model": host["model"],
     }
@@ -1306,6 +1375,8 @@ def _vm_sample(si, row: dict, out: dict, endpoint: str) -> dict:
         "cpu_pct": vm["cpu_pct"], "cpu_cores": vm["cpu_cores"],
         "cpu_usage_mhz": vm["cpu_usage_mhz"], "mem_pct": vm["mem_pct"],
         "mem_usage_mb": vm["mem_usage_mb"], "mem_mb": vm["mem_mb"],
+        "ballooned_mb": vm["ballooned_mb"], "swapped_mb": vm["swapped_mb"],
+        "compressed_mb": vm["compressed_mb"],
         "uptime_seconds": vm["uptime_seconds"], "datastore": vm["datastore"],
     }
     if power != "poweredOn":
@@ -1313,7 +1384,7 @@ def _vm_sample(si, row: dict, out: dict, endpoint: str) -> dict:
             "powered-off", f"The virtual machine reports power state '{power}'.",
             "A powered-off VM is unreachable by definition; power it on or stop "
             "monitoring it.").as_dict())
-    elif vm["tools_running"] not in ("", "guestStarted"):
+    elif vm["tools_running"] not in ("", "guestToolsRunning"):
         out["extra"]["tools_warning"] = (
             f"VMware Tools is {vm['tools_running']}, so the guest CPU and memory "
             "figures may be stale.")

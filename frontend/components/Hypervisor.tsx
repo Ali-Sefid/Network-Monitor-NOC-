@@ -698,7 +698,7 @@ function VmRow({ vm: v, target, picked, busy, onToggle, onMonitor }: {
   onToggle: () => void;
   onMonitor: () => void;
 }) {
-  const toolsStale = v.power_state === "poweredOn" && v.tools_running !== "" && v.tools_running !== "guestStarted";
+  const toolsStale = v.power_state === "poweredOn" && v.tools_running !== "" && v.tools_running !== "guestToolsRunning";
   return (
     <div className={`hv-row ${picked ? "sel" : ""} ${v.template ? "tpl" : ""}`} role="row">
       <span className="hv-cell dis-check">

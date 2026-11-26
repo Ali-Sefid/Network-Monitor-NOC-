@@ -39,6 +39,7 @@ def _reset():
     vmware._session.update(si=None, stamp="")
     vmware._state = None
     vmware._task = None
+    vmware._UNSUPPORTED_PATHS.clear()
     vmware._cancel = None
     vmware._forgotten = None
 
@@ -82,6 +83,9 @@ class FakePropertyCollector:
         self.rows = rows
         self.calls = []
 
+    def reject(self, paths):
+        """Hook for a build that hides a path; the base collector answers every request."""
+
     def RetrieveContents(self, specs):
         pages = []
         for spec in specs:
@@ -93,11 +97,12 @@ class FakePropertyCollector:
             # managed object (the poll path) asks for that object alone.
             moid = None if isinstance(obj, vim.view.ContainerView) else getattr(obj, "_moId", None)
             self.calls.append({"type": label, "paths": paths, "moid": moid})
+            self.reject(paths)
             for row in self.rows.get(label, []):
                 if moid is not None and row["_moid"] != moid:
                     continue
                 pages.append(_Bag(obj=FakeRef(row["_moid"]),
-                                  propSet=[_Bag(name=name, value=row.get(name))
+                                  propSet=[_Bag(name=name, val=row.get(name))
                                            for name in paths]))
         return pages
 
@@ -259,7 +264,9 @@ class _FakeSocket:
 class _FakeTLS:
     def __init__(self, der):
         self._der = der
-        self.version = "TLSv1.2"
+
+    def version(self):  # ssl.SSLSocket.version() is a method — an attribute here hid a bug
+        return "TLSv1.2"
 
     def getpeercert(self, binary_form=False):
         return self._der
@@ -333,6 +340,36 @@ def test_classify_uses_the_vsphere_fault_name():
         assert err.hint and "vSphere endpoint" in err.message
 
 
+def test_classify_permission_hint_knows_an_esxi_host():
+    fault = type("NoPermission", (Exception,), {})
+    esxi = vmware.classify(fault(), "172.16.100.1:443", api_type="HostAgent")
+    assert esxi.kind == "permission"
+    assert "Propagate to this object and its children" in esxi.hint
+    center = vmware.classify(fault(), "vc.corp.local:443", api_type="VirtualCenter")
+    assert "datacenter" in center.hint and "Propagate" not in center.hint
+    assert "datacenter" in vmware.classify(fault()).hint  # a build we never identified
+
+
+def test_classify_an_unsupported_property_is_not_a_generic_failure():
+    fault = type("InvalidProperty", (Exception,), {})
+    bare = vmware.classify(fault("vmodl.query.InvalidProperty"), "10.0.0.5:443")
+    assert bare.kind == "property" and "refresh" in bare.hint.lower()
+    named = fault("vmodl.query.InvalidProperty")
+    named.name = "summary.quickStats.compressedMemory"
+    assert "compressedMemory" in vmware.classify(named).message
+
+
+def test_classify_matches_the_qualified_pyvmomi_fault_names():
+    """A live endpoint raises `vmodl.fault.InvalidLogin` — an unqualified match never fires."""
+    for qualified, kind in [("vmodl.fault.InvalidLogin", "auth"),
+                            ("vim.fault.NoPermission", "permission"),
+                            ("vmodl.fault.InvalidSession", "session"),
+                            ("vmodl.query.InvalidProperty", "property")]:
+        err = vmware.classify(type(qualified, (Exception,), {})("no"), "10.0.0.5:443",
+                              api_type="HostAgent")
+        assert err.kind == kind, qualified
+
+
 def test_classify_thumbprint_mismatch_is_a_cert_change():
     fault = type("ThumbprintMismatchException", (Exception,), {})
     err = vmware.classify(fault("Thumbprint for the certificate does not match"))
@@ -381,24 +418,11 @@ def test_pct_clamps_and_refuses_to_divide_by_zero(part, whole, expected):
     assert vmware._pct(part, whole) == expected
 
 
-def test_guest_ips_handles_every_net_shape():
-    assert vmware._guest_ips(None, None) == []
-    assert vmware._guest_ips(None, "10.0.0.1") == ["10.0.0.1"]
-    nets = [_Bag(ipConfig=_Bag(ipAddress=["10.0.0.2"])),
-            _Bag(ipAddress=["10.0.0.3"]),
-            _Bag(ipAddress="10.0.0.4"),
-            _Bag(ipAddress=[FakeRef("host-11")]),      # a managed ref is not an address
-            _Bag(network="VM Network")]
-    assert vmware._guest_ips(nets, "10.0.0.9") == ["10.0.0.9", "10.0.0.2", "10.0.0.3", "10.0.0.4"]
-
-
-def test_guest_ips_primary_is_not_duplicated():
-    assert vmware._guest_ips([_Bag(ipAddress=["10.0.0.1"])], "10.0.0.1") == ["10.0.0.1"]
-
-
-def test_network_names_sorted_and_clean():
-    nets = [_Bag(network="VM Network"), _Bag(network="vlan20"), _Bag(network=""), None]
-    assert vmware._network_names(nets) == ["VM Network", "vlan20"]
+def test_guest_ips_is_the_single_tools_address():
+    """GuestSummary publishes one ipAddress, so an empty one is honestly no address."""
+    assert vmware._guest_ips(None) == []
+    assert vmware._guest_ips("") == []
+    assert vmware._guest_ips("10.0.0.1") == ["10.0.0.1"]
 
 
 def test_host_row_matches_the_esxi_console():
@@ -409,7 +433,20 @@ def test_host_row_matches_the_esxi_console():
     assert host["cpu_capacity_ghz"] == 38.4          # 16 cores x 2400 MHz
     assert host["cpu_pct"] == 13.6                   # 5210 MHz in use
     assert host["mem_total_mb"] == 393216.0 and host["mem_pct"] == 42.0
-    assert host["compressed_mb"] == 4096 and host["vm_count"] == 4
+    assert host["vm_count"] == 4
+    # Ballooning, swapping and compression are per-VM counters: a bare host row does not
+    # know them, and build_inventory sums the host's VMs into the first two.
+    assert host["ballooned_mb"] is None and host["compressed_mb"] is None
+
+
+def test_host_card_sums_the_memory_pressure_of_its_vms():
+    rows = [dict(vmware._MOCK_HOST_ROW)] + [
+        {**vmware._mock_vm_row(spec), "summary.quickStats.balloonedMemory": balloon,
+         "summary.quickStats.swappedMemory": swapped}
+        for spec, balloon, swapped in ((vmware._MOCK_VM_SPECS[0], 300, 40),
+                                       (vmware._MOCK_VM_SPECS[1], 200, 0))]
+    host = vmware.build_inventory(rows)["hosts"][0]
+    assert host["ballooned_mb"] == 500.0 and host["swapped_mb"] == 40.0
     assert host["model"] == "PowerEdge R650" and host["uptime_seconds"] == 1209600
 
 
@@ -430,10 +467,31 @@ def test_vm_row_normalizes_cpu_against_the_host_core_speed():
     assert dc["host"] == "esx01.corp.local" and dc["host_moid"] == "host-11"
     assert dc["ips"] == ["10.0.0.11"] and dc["guest_hostname"] == "dc-01.corp.local"
     assert dc["committed_gb"] == 120.4 and dc["datastore"] == "datastore-ssd"
-    assert dc["networks"] == ["VM Network"]
     off = vmware.vm_row(rows["vm-104"], hosts, names)
     assert off["template"] is True and off["power_state"] == "poweredOff"
     assert off["ips"] == [] and off["guest_state"] == "notRunning"
+
+
+def test_vm_row_memory_prefers_the_guest_figure():
+    """guestMemoryUsage is the in-guest number; hostMemoryUsage only stands in without tools."""
+    row = vmware._mock_vm_row(vmware._MOCK_VM_SPECS[0])
+    row["summary.quickStats.guestMemoryUsage"] = 4096
+    row["summary.quickStats.hostMemoryUsage"] = 5000
+    vm = vmware.vm_row(row, {}, None)
+    total = row["config.hardware.memoryMB"]
+    assert vm["mem_usage_mb"] == 4096 and abs(vm["mem_pct"] - 4096 / total * 100) < 0.11
+    row.pop("summary.quickStats.guestMemoryUsage")
+    assert vmware.vm_row(row, {}, None)["mem_usage_mb"] == 5000
+
+
+def test_vm_row_derives_guest_state_from_power_and_tools():
+    """GuestSummary publishes no guestState; power and running tools decide the badge."""
+    row = vmware._mock_vm_row(vmware._MOCK_VM_SPECS[0])
+    assert vmware.vm_row(row, {}, None)["guest_state"] == "running"
+    row["summary.guest.toolsRunningStatus"] = "guestToolsNotRunning"
+    assert vmware.vm_row(row, {}, None)["guest_state"] == ""       # on, but the guest is dark
+    row["runtime.powerState"] = "poweredOff"
+    assert vmware.vm_row(row, {}, None)["guest_state"] == "notRunning"
 
 
 def test_vm_row_without_host_speed_leaves_cpu_unknown():
@@ -525,6 +583,119 @@ def test_read_inventory_detects_a_vcenter():
     si = FakeServiceInstance(about=fake_about("VirtualCenter"))
     assert vmware.read_inventory(si)["api_type"] == "VirtualCenter"
     assert vmware.is_vcenter(vmware.about_of(si)["api_type"])
+
+
+# --- builds that do not publish every counter ----------------------------------------
+
+def test_page_row_uses_the_real_dynamic_property_field():
+    """vmodl.DynamicProperty spells its payload `val`; reading `value` throws away every row."""
+    page = _Bag(obj=FakeRef("vm-9"), propSet=[_Bag(name="name", val="DC-01")])
+    assert vmware._page_row(page, "VirtualMachine") == {"_moid": "vm-9", "_type": "VirtualMachine",
+                                                        "name": "DC-01"}
+
+
+COMPRESSED = "summary.quickStats.compressedMemory"
+
+
+@pytest.fixture
+def prunable_paths():
+    """_UNSUPPORTED_PATHS is process-wide, so pruning must not leak into the next test."""
+    vmware._UNSUPPORTED_PATHS.clear()
+    yield vmware._UNSUPPORTED_PATHS
+    vmware._UNSUPPORTED_PATHS.clear()
+
+
+class _RejectingCollector(FakePropertyCollector):
+    """vSphere faults the whole query on one path the build does not publish."""
+
+    def __init__(self, rows, bad):
+        super().__init__(rows)
+        self.bad = set(bad)
+
+    def reject(self, paths):
+        rejected = set(paths) & self.bad
+        if not rejected:
+            return
+        # Recorded before the raise, so a test sees the attempt that was refused too.
+        # The class is qualified exactly as pyVmomi builds its faults.
+        fault = type("vmodl.query.InvalidProperty", (Exception,), {})(
+            f"{sorted(rejected)[0]} is not valid")
+        fault.name = sorted(rejected)[0]
+        raise fault
+
+
+def _si_rejecting(bad):
+    si = FakeServiceInstance()
+    collector = _RejectingCollector(live_rows(), bad)
+    si.RetrieveContent().propertyCollector = collector
+    return si, collector
+
+
+def test_an_unsupported_vm_counter_does_not_cost_the_inventory(prunable_paths):
+    si, collector = _si_rejecting({COMPRESSED})
+    inv = vmware.read_inventory(si)
+    asked = [call["paths"] for call in collector.calls if call["type"] == "VirtualMachine"]
+    assert COMPRESSED in asked[0]                     # the build had to say so first
+    assert COMPRESSED not in asked[1]                 # retried without it
+    assert prunable_paths == {COMPRESSED}
+    assert inv["stats"]["vms"] == 4 and inv["hosts"], "the whole inventory survived"
+    assert all(v["compressed_mb"] is None for v in inv["vms"])  # the counter stays unknown
+
+
+def test_a_pruned_property_is_never_requested_again(prunable_paths):
+    si, _ = _si_rejecting({COMPRESSED})
+    vmware.read_inventory(si)
+    plain = FakeServiceInstance()
+    vmware.read_inventory(plain)
+    poll = plain.RetrieveContent()
+    assert all(COMPRESSED not in call["paths"] for call in poll.propertyCollector.calls)
+    moid = vmware._MOCK_VM_SPECS[0][0]
+    row = vmware.read_one(plain, moid, "vm")          # VM_POLL_PROPS carries it too
+    assert poll.propertyCollector.calls[-1]["paths"] and \
+        COMPRESSED not in poll.propertyCollector.calls[-1]["paths"]
+    assert row["_moid"] == moid
+
+
+def test_the_last_supported_property_is_never_dropped_for_an_empty_pathset(prunable_paths):
+    si, collector = _si_rejecting({"name", "hardware.cpuInfo.numCpuCores"})
+    with pytest.raises(Exception, match="is not valid"):
+        vmware._rows_from_content(si.RetrieveContent(),
+                                  [(vim.HostSystem, ["name", "hardware.cpuInfo.numCpuCores"])])
+    asked = [call["paths"] for call in collector.calls]
+    assert asked == [["name", "hardware.cpuInfo.numCpuCores"], ["name"]]  # an empty set means
+    assert prunable_paths == {"hardware.cpuInfo.numCpuCores"}             # "give me everything"
+
+
+def test_every_requested_property_path_resolves_in_the_vsphere_schema():
+    """Paths are case-sensitive: `config.hardware.numCpu` looked right and every endpoint
+    refused it. pyVmomi carries the schema, so it can spell-check what we ask for."""
+    def resolves(obj_type, path):
+        cur = obj_type
+        for part in path.split("."):
+            try:
+                info = cur._GetPropertyInfo(part)
+            except AttributeError:
+                return False
+            if info is None or not hasattr(info, "type"):
+                return False
+            cur = info.type
+        return True
+
+    for obj_type, paths in ((vim.HostSystem, vmware.HOST_PROPS + vmware.HOST_POLL_PROPS),
+                            (vim.VirtualMachine, vmware.VM_PROPS + vmware.VM_POLL_PROPS),
+                            (vim.Datastore, vmware.DATASTORE_PROPS)):
+        for path in paths:
+            assert resolves(obj_type, path), f"{obj_type.__name__}.{path} is not a vSphere path"
+
+
+def test_a_new_login_rediscovers_which_paths_the_build_hides(monkeypatch):
+    """Pruning belongs to one endpoint; a reconnect must not inherit another's decisions."""
+    cert, fake = live_env(monkeypatch)
+    vmware._UNSUPPORTED_PATHS.add(COMPRESSED)
+    vmware.open_session({"host": "10.0.0.5", "port": 443, "user": "r", "password": SECRET,
+                         "pin": cert["sha256"]})
+    assert vmware._UNSUPPORTED_PATHS == set()
+    assert len(fake.logins) == 1
     assert not vmware.is_vcenter("HostAgent")
 
 
@@ -916,7 +1087,7 @@ def test_live_poll_reads_the_fake_hypervisor(monkeypatch):
     sample = vmware.poll_target(db.get_target("DC-01"))
     assert sample["up"] is True and sample["cpu"] == 6.4 and sample["mem"] == 62.5
     assert sample["extra"]["host"] == "esx01.corp.local"
-    assert sample["extra"]["tools_running"] == "guestStarted"
+    assert sample["extra"]["tools_running"] == "guestToolsRunning"
     assert "tools_warning" not in sample["extra"]
     assert sample["latency_ms"] is not None
     assert len(fake.logins) == 1                       # the stored session is reused
@@ -936,10 +1107,23 @@ def test_live_poll_rates_cpu_from_the_cached_host_speed(monkeypatch):
 
 def test_live_host_poll_reports_capacity_and_state(monkeypatch):
     connect_live(monkeypatch, monitor_hosts=True)
+    db.drop_json_key(vmware.INVENTORY_KEY)              # nothing cached to borrow from
     sample = vmware.poll_target(db.get_target("ESXi esx01.corp.local"))
     assert sample["up"] is True and sample["cpu"] == 13.6 and sample["mem"] == 42.0
-    assert sample["extra"]["vm_count"] is None          # lean poll path: unknown, not a false zero
+    assert sample["extra"]["vm_count"] is None          # unknown, not a false zero
     assert sample["extra"]["cpu_mhz"] == 2400.0
+
+
+def test_live_host_poll_borrows_what_the_lean_read_cannot_see(monkeypatch):
+    """The poll path omits the guest list and vSphere has no host-level balloon counter, so
+    the card takes both from the inventory read that does carry them."""
+    connect_live(monkeypatch, monitor_hosts=True)
+    inventory = vmware.stored_inventory()
+    inventory["hosts"][0].update(vm_count=21, ballooned_mb=1024.0, swapped_mb=256.0)
+    db.write_json_key(vmware.INVENTORY_KEY, inventory)
+    extra = vmware.poll_target(db.get_target("ESXi esx01.corp.local"))["extra"]
+    assert extra["vm_count"] == 21
+    assert extra["ballooned_mb"] == 1024.0 and extra["swapped_mb"] == 256.0
 
 
 def test_live_poll_of_a_powered_off_vm_carries_the_reason(monkeypatch):
@@ -1012,7 +1196,7 @@ def test_a_dead_session_is_still_rebuilt_by_the_next_poll(monkeypatch):
     vmware.poll_target(poll)
     assert vmware._session["si"] is not None
 
-    def expire(si, moid, kind, endpoint=""):
+    def expire(si, moid, kind, endpoint="", api_type=""):
         raise vmware.VMwareError("session", "The vSphere session expired.")
     monkeypatch.setattr(vmware, "read_one", expire)
     assert vmware.poll_target(poll)["extra"]["error_kind"] == "session"

@@ -65,6 +65,7 @@ export interface VmwareExtra {
   mem_total_mb?: number | null;
   ballooned_mb?: number | null;
   swapped_mb?: number | null;
+  compressed_mb?: number | null;
   vm_count?: number | null;
   uptime_seconds?: number | null;
   version?: string;
@@ -543,7 +544,6 @@ export interface HypervisorVm {
   guest_state: string;
   guest_hostname: string;
   ips: string[];
-  networks: string[];
   tools_status: string;
   tools_running: string;
   cpu_cores: number | null;
@@ -554,6 +554,7 @@ export interface HypervisorVm {
   mem_pct: number | null;
   ballooned_mb: number | null;
   swapped_mb: number | null;
+  compressed_mb: number | null;
   uptime_seconds: number | null;
   committed_gb: number | null;
   datastores: string[];

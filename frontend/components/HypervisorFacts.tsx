@@ -30,17 +30,18 @@ function powerLabel(state?: string): string | null {
 function toolsLabel(x: VmwareExtra): string | null {
   if (!x.tools_running && !x.tools_status) return null;
   const base = x.tools_running || x.tools_status || "";
-  // vSphere reports a healthy guest as "guestStarted" — the same rule the backend
+  // vSphere reports a healthy guest as "guestToolsRunning" — the same rule the backend
   // uses to decide whether to warn about stale CPU and memory figures.
   if (x.tools_warning) return `${base} — ${x.tools_warning}`;
   if (!x.tools_running) return base;
-  return x.tools_running === "guestStarted" ? "VMware Tools running" : base;
+  return x.tools_running === "guestToolsRunning" ? "VMware Tools running" : base;
 }
 
 function pressure(x: VmwareExtra): string | null {
   const parts: string[] = [];
   if (x.ballooned_mb) parts.push(`ballooned ${fmtMem(x.ballooned_mb)}`);
   if (x.swapped_mb) parts.push(`swapped ${fmtMem(x.swapped_mb)}`);
+  if (x.compressed_mb) parts.push(`compressed ${fmtMem(x.compressed_mb)}`);
   return parts.length ? parts.join(" · ") : null;
 }
 
