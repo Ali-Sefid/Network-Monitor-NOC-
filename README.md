@@ -87,6 +87,9 @@ so API requests stay responsive while checks run.
 
 ## Quick start
 
+Every command, how to stop it cleanly, and how to reclaim a port a killed run left
+behind: **[COMMANDS.md](COMMANDS.md)**.
+
 ### Option A — One command from the repo root (recommended for development)
 
 ```bash

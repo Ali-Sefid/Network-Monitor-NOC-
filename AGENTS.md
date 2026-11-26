@@ -29,6 +29,7 @@ trust boundary is "the operator is on their own LAN and authorized to scan it".
 ```
 .
 ├── AGENTS.md                  # this file
+├── COMMANDS.md                # run/stop/taskkill reference for humans and agents
 ├── README.md                  # user-facing feature documentation + screenshots
 ├── package.json               # root dev entry: npm run dev / dev:backend / dev:frontend / test
 ├── scripts/dev.mjs            # zero-dependency supervisor for both dev servers (see §3)
@@ -54,7 +55,8 @@ trust boundary is "the operator is on their own LAN and authorized to scan it".
 ## 3. Quick command reference
 
 Run backend commands **from `backend/`**, frontend commands **from `frontend/`** — except the
-root shortcuts below, which work from the repository root.
+root shortcuts below, which work from the repository root. Full reference, including how to
+stop a run and free its port: **`COMMANDS.md`**.
 
 | Task | Command | Notes |
 |---|---|---|
