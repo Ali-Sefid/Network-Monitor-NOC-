@@ -106,12 +106,15 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
   const [confirmForget, setConfirmForget] = useState(false);
   const [showCert, setShowCert] = useState(false);
   const seenRefresh = useRef<string | null>(null);
+  const loadSeq = useRef(0);
 
   const load = useCallback(async () => {
+    const mine = ++loadSeq.current;
     try {
-      setSt(await fetchHypervisor());
+      const next = await fetchHypervisor();
+      if (mine === loadSeq.current) setSt(next);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Cannot reach the hypervisor API");
+      if (mine === loadSeq.current) setError(e instanceof Error ? e.message : "Cannot reach the hypervisor API");
     }
   }, []);
 
@@ -143,8 +146,8 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
   const connected = !!st?.connected;
   const stats = inventory?.stats;
 
-  // A fingerprint belongs to one host:port. Editing either invalidates the prompt.
-  useEffect(() => { setApproval(null); }, [endpoint, port]);
+  // A fingerprint and authorization belong to one host:port. Editing either invalidates both.
+  useEffect(() => { setApproval(null); setAuthorized(false); }, [endpoint, port]);
 
   const prefill = useCallback(() => {
     setEndpoint(conn?.host ?? "");
@@ -371,7 +374,7 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
 
   const formOpen = !connected || editing;
   const canConnect = !!endpoint.trim() && !!user.trim() && authorized && !busy
-    && (!!password || !!conn?.password_set);
+    && (mock || !!password || !!conn?.password_set);
 
   return (
     <div className="dis-deep dis-hv">

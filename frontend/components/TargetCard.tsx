@@ -1,10 +1,15 @@
-import type { ServiceExtra, SnmpExtra, Target, VmwareExtra } from "@/lib/api";
+import type { IloExtra, ServiceExtra, SnmpExtra, Target, VmwareExtra } from "@/lib/api";
 import Icon, { TYPE_ICON } from "@/components/Icon";
 
 function primaryMetric(t: Target): { value: string; unit: string } {
   const s = t.latest;
   if (!s) return { value: "—", unit: "" };
   if (t.type === "host" || t.type === "snmp" || t.type === "vmware") return { value: s.cpu?.toFixed(0) ?? "—", unit: "% CPU" };
+  if (t.type === "ilo") {
+    const extra = s.extra as IloExtra | null | undefined;
+    if (extra?.power_watts != null) return { value: extra.power_watts.toFixed(0), unit: "W" };
+    if (extra?.max_temperature_c != null) return { value: extra.max_temperature_c.toFixed(0), unit: "°C" };
+  }
   if (t.type === "http") return { value: s.status_code?.toString() ?? "—", unit: s.latency_ms ? `${s.latency_ms.toFixed(0)}ms` : "" };
   return { value: s.latency_ms?.toFixed(1) ?? "—", unit: "ms" };
 }
@@ -28,8 +33,8 @@ function snmpDetail(t: Target): string | null {
 }
 
 /** A failed poll always says why — the same rule SNMP and hypervisor targets follow. */
-function pollFailure(t: Target): SnmpExtra | VmwareExtra | null {
-  const extra = t.latest?.extra as (SnmpExtra | VmwareExtra | null | undefined);
+function pollFailure(t: Target): SnmpExtra | VmwareExtra | IloExtra | null {
+  const extra = t.latest?.extra as (SnmpExtra | VmwareExtra | IloExtra | null | undefined);
   return extra?.error ? extra : null;
 }
 
@@ -43,6 +48,15 @@ function hypervisorDetail(t: Target): string | null {
   }
   const off = extra.power_state && extra.power_state !== "poweredOn" ? extra.power_state : "";
   return [extra.host, extra.ip || off].filter(Boolean).join(" · ") || null;
+}
+
+function iloDetail(t: Target): string | null {
+  if (t.type !== "ilo") return null;
+  const extra = t.latest?.extra as IloExtra | null | undefined;
+  if (!extra || extra.error) return null;
+  const health = extra.health === "critical" ? "CRITICAL" : extra.health ? extra.health.toUpperCase() : "";
+  const power = extra.power_watts != null ? `${extra.power_watts.toFixed(0)} W` : "";
+  return [health, extra.power_state, power].filter(Boolean).join(" · ") || extra.system_model || null;
 }
 
 function serviceDetail(t: Target): string | null {
@@ -88,7 +102,7 @@ export default function TargetCard({
   const status = !s ? "unknown" : s.up ? "up" : "down";
   const metric = primaryMetric(target);
   const failure = pollFailure(target);
-  const detail = hypervisorDetail(target) ?? snmpDetail(target) ?? serviceDetail(target);
+  const detail = iloDetail(target) ?? hypervisorDetail(target) ?? snmpDetail(target) ?? serviceDetail(target);
   const isGauge = target.type === "host" || target.type === "snmp" || target.type === "vmware";
 
   return (

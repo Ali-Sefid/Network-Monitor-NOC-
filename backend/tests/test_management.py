@@ -45,6 +45,24 @@ def test_target_crud_roundtrip(temp_db):
     assert db.get_target("r1") is None
 
 
+def test_partial_target_edit_preserves_required_config(temp_db):
+    client = TestClient(app)
+    db.upsert_target({"name": "r1", "type": "ping", "address": "127.0.0.1"})
+    db.upsert_target({"name": "sw", "type": "snmp", "address": "mock", "transport": "mock",
+                      "community": "secret", "port": 161})
+
+    edited = client.put("/api/targets/r1", json={"address": "127.0.0.2"})
+    assert edited.status_code == 200
+    assert edited.json()["type"] == "ping"
+    assert db.get_target("r1")["address"] == "127.0.0.2"
+
+    edited = client.put("/api/targets/sw", json={"address": "mock-edited"})
+    assert edited.status_code == 200
+    stored = db.get_target("sw")
+    assert stored["type"] == "snmp" and stored["transport"] == "mock"
+    assert stored["community"] == "secret" and stored["port"] == 161
+
+
 def test_target_with_slash_can_be_managed(temp_db):
     client = TestClient(app)
     name = "HQ/Core Switch"
@@ -97,17 +115,29 @@ def test_delete_target_cleans_history(temp_db):
 
 
 def test_clearing_history_leaves_the_device_alone(temp_db):
-    """`/targets/{name:path}` is greedy, so the history route has to win the match: if the
-    bare delete ever shadowed it, "Clear history" would answer 404 — for a target called
-    "r1/history" — and a reordered pair could delete the device instead."""
+    """History clearing is a POST action so DELETE stays unambiguous for slash names."""
     client = TestClient(app)
     for name in ("r1", "HQ/Core"):
         db.upsert_target({"name": name, "type": "ping", "address": "1.1.1.1"})
         db.insert_sample(name, True, latency_ms=5)
-    cleared = client.delete(f"/api/targets/{quote('HQ/Core', safe='')}/history")
+    cleared = client.post(f"/api/targets/{quote('HQ/Core', safe='')}/history/clear")
     assert cleared.json() == {"target": "HQ/Core", "samples": 1, "alerts": 0, "rollups": 0}
     assert sorted(t["name"] for t in db.list_targets()) == ["HQ/Core", "r1"]
     assert db.history("HQ/Core", 60) == [] and len(db.history("r1", 60)) == 1
+
+
+def test_target_ending_in_history_can_be_cleared_and_deleted(temp_db):
+    client = TestClient(app)
+    name = "DC-01/history"
+    db.upsert_target({"name": name, "type": "ping", "address": "127.0.0.1"})
+    db.insert_sample(name, True, latency_ms=5)
+    path = f"/api/targets/{quote(name, safe='')}"
+
+    cleared = client.post(f"{path}/history/clear")
+    assert cleared.status_code == 200
+    assert db.get_target(name) is not None and db.history(name, 60) == []
+    assert client.delete(path).status_code == 204
+    assert db.get_target(name) is None
 
 
 def test_undoing_a_delete_restores_the_record_too(temp_db):
@@ -149,6 +179,20 @@ def test_seed_only_when_empty(temp_db):
     db.seed_targets_if_empty([{"name": "b", "type": "ping", "address": "2.2.2.2"}])
     names = [t["name"] for t in db.list_targets()]
     assert names == ["a"]  # second seed ignored because DB not empty
+
+
+@pytest.mark.parametrize("raw", [
+    '{"latency_threshold_ms":NaN}',
+    '{"latency_threshold_ms":Infinity}',
+    '{"sla_target_pct":NaN}',
+    '{"sla_target_pct":Infinity}',
+])
+def test_settings_reject_non_finite_numbers(temp_db, raw):
+    client = TestClient(app)
+    response = client.put("/api/settings", content=raw, headers={"content-type": "application/json"})
+    assert response.status_code == 422
+    assert runtime.get_runtime()["latency_threshold_ms"] == settings.latency_threshold_ms
+    assert runtime.get_runtime()["sla_target_pct"] == settings.sla_target_pct
 
 
 def test_settings_override_runtime(temp_db):

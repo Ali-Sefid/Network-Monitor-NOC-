@@ -4,6 +4,8 @@ Targets and settings are stored in the database and editable at runtime, so the
 monitor can be reconfigured for any company from the UI without a restart.
 """
 import json
+import math
+import threading
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -12,6 +14,7 @@ from . import database as db
 from . import bandwidth
 from . import cdp
 from . import discovery
+from . import ilo
 from . import lldp
 from . import nmap_scan
 from . import notifications
@@ -44,6 +47,7 @@ def health():
 # --- Targets (read) ---
 
 SNMP_SECRETS = ("community", "v3_auth_key", "v3_priv_key")
+ILO_SECRETS = ("password",)
 SNMP_CONFIG = ("transport", "protocol", "port", "v3_user", "v3_auth_protocol",
                "v3_priv_protocol", *SNMP_SECRETS)
 # A hypervisor target points at a vSphere managed object; renaming it must not
@@ -84,9 +88,9 @@ def _history_counts(snapshot: dict) -> dict:
 
 
 def _redact_target(t: dict) -> dict:
-    """SNMP credentials are write-only — expose only whether one is stored."""
+    """Device credentials are write-only — expose only whether one is stored."""
     out = dict(t)
-    for field in SNMP_SECRETS:
+    for field in (*SNMP_SECRETS, *ILO_SECRETS):
         if field in out:
             out[f"{field}_set"] = bool(out[field])
             out[field] = ""
@@ -153,6 +157,26 @@ async def snmp_query(name: str, payload: dict):
     return {"ok": True, **result}
 
 
+class IloCertificatePayload(BaseModel):
+    address: str
+    port: int | None = None
+    timeout: int | None = None
+
+
+@router.post("/targets/ilo/certificate")
+def ilo_certificate(payload: IloCertificatePayload):
+    """Inspect an iLO TLS certificate without receiving or transmitting credentials."""
+    try:
+        host, port = ilo.normalize_host(payload.address, payload.port)
+        timeout = ilo.clean_timeout(payload.timeout or 5)
+        certificate = ilo.probe_certificate(host, port, timeout)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except ilo.ILOError as exc:
+        raise HTTPException(status_code=422, detail=f"{exc.message} {exc.hint}".strip())
+    return {"ok": True, "address": host, "port": port, **certificate}
+
+
 # --- Targets (write) ---
 
 @router.post("/targets", status_code=201)
@@ -172,9 +196,8 @@ def update_target(name: str, payload: dict):
     existing = db.get_target(name)
     if existing is None:
         raise HTTPException(status_code=404, detail="Unknown target")
-    body = {**payload, "name": payload.get("name", name)}
-    # A partial edit must not downgrade the SNMP version or wipe write-only
-    # credentials: anything the caller left out keeps its stored value.
+    body = {**existing, **payload, "name": payload.get("name", name)}
+    # Merge the stored row first; blank write-only fields still keep their saved values below.
     if (body.get("type") or existing.get("type")) == "snmp":
         for field in SNMP_CONFIG:
             if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
@@ -183,6 +206,10 @@ def update_target(name: str, payload: dict):
         for field in VMWARE_CONFIG:
             if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
                 body[field] = existing[field]
+    if (body.get("type") or existing.get("type")) == "ilo":
+        # A blank password keeps the stored credential; an empty pin still clears it.
+        if body.get("password") in (None, "") and existing.get("password"):
+            body["password"] = existing["password"]
     try:
         target = validate_target(body)
     except (ValueError, TypeError) as exc:
@@ -195,9 +222,8 @@ def update_target(name: str, payload: dict):
     return _redact_target(target)
 
 
-# Registered ahead of the bare `/targets/{name:path}` delete below: `:path` is greedy,
-# so a later route would never see "DC-01/history" as anything but a device name.
-@router.delete("/targets/{name:path}/history")
+# A POST action keeps DELETE /targets/{name:path} unambiguous for names ending in /history.
+@router.post("/targets/{name:path}/history/clear")
 def clear_target_history(name: str):
     """Clear one device's record and keep the device: the panel's "Clear history"."""
     if db.get_target(name) is None:
@@ -266,10 +292,14 @@ def update_settings(payload: SettingsPayload):
         raise HTTPException(status_code=422, detail="interval_seconds must be >= 1")
     if "down_after_samples" in values and values["down_after_samples"] < 1:
         raise HTTPException(status_code=422, detail="down_after_samples must be >= 1")
-    if "latency_threshold_ms" in values and values["latency_threshold_ms"] <= 0:
-        raise HTTPException(status_code=422, detail="latency_threshold_ms must be > 0")
-    if "sla_target_pct" in values and not (0 < values["sla_target_pct"] <= 100):
-        raise HTTPException(status_code=422, detail="sla_target_pct must be between 0 and 100")
+    if "latency_threshold_ms" in values and (
+        not math.isfinite(values["latency_threshold_ms"]) or values["latency_threshold_ms"] <= 0
+    ):
+        raise HTTPException(status_code=422, detail="latency_threshold_ms must be a finite number > 0")
+    if "sla_target_pct" in values and (
+        not math.isfinite(values["sla_target_pct"]) or not (0 < values["sla_target_pct"] <= 100)
+    ):
+        raise HTTPException(status_code=422, detail="sla_target_pct must be a finite number between 0 and 100")
     db.set_settings_overrides(values)
     return runtime.get_runtime()
 
@@ -706,28 +736,44 @@ def restore_vmware():
 
 # --- Topology / rack map ---
 
+_topology_lock = threading.RLock()
+
+
+def _topology_result(graph: dict) -> dict:
+    return {**graph, "revision": db.get_topology_revision()}
+
+
 @router.get("/topology")
 def get_topology():
-    return topology.get_graph()
+    with _topology_lock:
+        return _topology_result(topology.get_graph())
 
 
 @router.put("/topology")
 def put_topology(payload: dict):
+    revision = payload.get("revision")
+    if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int)):
+        raise HTTPException(status_code=422, detail="Topology revision must be an integer.")
     try:
-        return topology.save_graph(payload)
+        with _topology_lock:
+            return _topology_result(topology.save_graph(payload, expected_revision=revision))
+    except topology.TopologyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (ValueError, TypeError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/topology/auto")
 def auto_topology(payload: dict | None = None):
     include = bool((payload or {}).get("include_discovered"))
-    return topology.auto_graph(include)
+    with _topology_lock:
+        return _topology_result(topology.auto_graph(include))
 
 
 @router.delete("/topology")
 def delete_topology():
-    return topology.clear_graph()
+    with _topology_lock:
+        return _topology_result(topology.clear_graph())
 
 
 class TopologyBaselinePayload(BaseModel):
@@ -796,4 +842,7 @@ def import_topology_neighbors(payload: NeighborImportPayload):
     groups: dict[str, list[dict]] = {}
     for r in rows:
         groups.setdefault(r["device"], []).append(r)
-    return topology.import_neighbors(groups, payload.protocol)
+    with _topology_lock:
+        result = topology.import_neighbors(groups, payload.protocol)
+        result["graph"] = _topology_result(result["graph"])
+    return result

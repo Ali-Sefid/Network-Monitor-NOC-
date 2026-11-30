@@ -42,6 +42,7 @@ function mergeLive(g: TopoGraph, targets: Target[]): TopoGraph {
 
 function stripLive(g: TopoGraph): TopoGraph {
   return {
+    revision: g.revision,
     nodes: g.nodes.map((n) => ({
       id: n.id, label: n.label, type: n.type, target: n.target ?? null,
       address: n.address ?? "", x: n.x, y: n.y, meta: n.meta ?? {}, inventory: n.inventory,
@@ -114,6 +115,7 @@ export default function Topology({
       if (!cur) return null;
       if (cur.kind === "node") {
         setGraph((g) => ({
+          ...g,
           nodes: g.nodes.filter((n) => n.id !== cur.id),
           links: g.links.filter((l) => l.source !== cur.id && l.target !== cur.id),
         }));
@@ -334,10 +336,17 @@ export default function Topology({
   const resetStyle = () => { setControls(DEFAULT_CONTROLS); fit(graphRef.current); notify("Reset style and view", "info"); };
 
   const doSave = async () => {
+    const submitted = stripLive(graphRef.current);
+    const submittedKey = JSON.stringify(submitted);
     setBusy(true);
     try {
-      const g = await saveTopology(stripLive(graphRef.current));
-      setGraph(g); setDirty(false); notify("Topology saved", "success");
+      const g = await saveTopology(submitted);
+      if (JSON.stringify(stripLive(graphRef.current)) === submittedKey) {
+        setGraph(g); setDirty(false); notify("Topology saved", "success");
+      } else {
+        setGraph((cur) => ({ ...cur, revision: g.revision }));
+        notify("Topology saved; edits made during the save are still unsaved", "info");
+      }
     } catch (e) { notify(e instanceof Error ? e.message : "Save failed", "error"); }
     finally { setBusy(false); }
   };
@@ -376,7 +385,8 @@ export default function Topology({
     if (!untouched) { notify(staleMessage, "error"); return; }
     setBusy(true);
     try {
-      const g = await saveTopology(snapshot);
+      // The destructive action advanced the revision; undo must target that newer version.
+      const g = await saveTopology({ ...snapshot, revision: graphRef.current.revision });
       setGraph(g); setDirty(false); fit(g); setSel(null);
       notify("Restored the map as it was", "success");
     } catch (e) { notify(e instanceof Error ? e.message : "Restore failed", "error"); }

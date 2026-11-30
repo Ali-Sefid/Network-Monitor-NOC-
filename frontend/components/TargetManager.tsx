@@ -1,16 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  createTarget, deleteTarget, fetchSettings, restoreTarget, updateSettings, updateTarget,
+  createTarget, deleteTarget, fetchSettings, inspectIloCertificate, restoreTarget, updateSettings, updateTarget,
   SNMP_AUTH_PROTOCOLS, SNMP_PRIV_PROTOCOLS, SNMP_PROTOCOLS,
-  type RuntimeSettings, type SnmpAuthProtocol, type SnmpPrivProtocol, type SnmpProtocol,
+  type IloCertificate, type RuntimeSettings, type SnmpAuthProtocol, type SnmpPrivProtocol, type SnmpProtocol,
   type Target, type TargetInput, type TargetType,
 } from "@/lib/api";
 import Icon, { TYPE_ICON } from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 
-const TYPES: TargetType[] = ["ping", "http", "host", "snmp", "service"];
+const TYPES: TargetType[] = ["ping", "http", "host", "snmp", "service", "ilo"];
 const BLANK: TargetInput = { name: "", type: "ping", address: "", transport: "pysnmp", protocol: "v2c" };
 
 const PROTOCOL_HINT: Record<SnmpProtocol, string> = {
@@ -38,7 +38,33 @@ function oidProblem(raw: string): string | null {
   return null;
 }
 
+function targetProblem(f: TargetInput): string | null {
+  if (!f.name.trim()) return "Target name is required.";
+  if (f.type !== "host" && !f.address.trim()) return "Target address is required for this type.";
+  if (f.type === "service" || f.type === "snmp") {
+    const port = f.port ?? (f.type === "service" ? 443 : 161);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return `${f.type === "service" ? "Service" : "SNMP"} port must be between 1 and 65535.`;
+    }
+  }
+  return null;
+}
+
 /** Mirrors the backend rules so a bad credential is caught before the round trip. */
+function iloProblem(f: TargetInput, stored?: Target): string | null {
+  if (f.type !== "ilo") return null;
+  const port = f.port ?? 443;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return "iLO port must be between 1 and 65535.";
+  const timeout = f.timeout ?? 5;
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30) return "iLO timeout must be between 1 and 30 seconds.";
+  const pin = (f.tls_pin ?? "").trim().toLowerCase().replace(/^sha256:/, "").replace(/[:\s]/g, "");
+  if (pin && !/^[0-9a-f]{64}$/.test(pin)) return "A TLS pin must be a SHA-256 fingerprint (64 hex digits).";
+  if (f.transport === "mock") return null;
+  if (!f.username?.trim()) return "iLO Redfish needs a username with read-only access.";
+  if (!f.password && !stored?.password_set) return "iLO Redfish needs a password.";
+  return null;
+}
+
 function snmpProblem(f: TargetInput, stored?: Target): string | null {
   if (f.type !== "snmp") return null;
   // The OIDs are stored (and normalized) even while the toggle is off.
@@ -72,6 +98,10 @@ export default function TargetManager({
   const [busy, setBusy] = useState(false);
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [certificate, setCertificate] = useState<IloCertificate | null>(null);
+  const [certificateBusy, setCertificateBusy] = useState(false);
+  const [certificateError, setCertificateError] = useState<string | null>(null);
+  const certificateRequest = useRef(0);
 
   const loadSettings = () => {
     setSettingsError(null);
@@ -86,21 +116,41 @@ export default function TargetManager({
 
   useEffect(() => {
     if (open) { setTab("targets"); setError(null); }
-    else { setForm(BLANK); setEditing(null); setConfirmDelete(null); setError(null); }
+    else {
+      certificateRequest.current += 1;
+      setForm(BLANK); setEditing(null); setConfirmDelete(null); setError(null);
+      setCertificate(null); setCertificateError(null); setCertificateBusy(false);
+    }
   }, [open]);
+
+  useEffect(() => {
+    certificateRequest.current += 1;
+    setCertificate(null);
+    setCertificateError(null);
+    setCertificateBusy(false);
+  }, [form.type, form.address, form.port, form.timeout, editing]);
 
   if (!open) return null;
 
-  const set = (patch: Partial<TargetInput>) => setForm((f) => ({ ...f, ...patch }));
+  const set = (patch: Partial<TargetInput>) => {
+    if (["type", "address", "port", "timeout"].some((key) => key in patch)) {
+      certificateRequest.current += 1;
+      setCertificate(null);
+      setCertificateError(null);
+      setCertificateBusy(false);
+    }
+    setForm((f) => ({ ...f, ...patch }));
+  };
 
   const stored = editing ? targets.find((t) => t.name === editing) : undefined;
   const communityStored = Boolean(stored?.community_set);
   const authKeyStored = Boolean(stored?.v3_auth_key_set);
   const privKeyStored = Boolean(stored?.v3_priv_key_set);
+  const passwordStored = Boolean(stored?.password_set);
   const protocol = form.protocol ?? "v2c";
   const authProtocol = form.v3_auth_protocol ?? "none";
   const privProtocol = form.v3_priv_protocol ?? "none";
-  const problem = snmpProblem(form, stored);
+  const problem = targetProblem(form) ?? iloProblem(form, stored) ?? snmpProblem(form, stored);
   const privActive = privProtocol !== "none" && authProtocol !== "none";
   const customOn = Boolean(form.custom_oids);
   // A stored OID stays editable while the toggle is off, so it can be fixed or cleared.
@@ -112,8 +162,9 @@ export default function TargetManager({
     setEditing(t.name);
     setForm({
       name: t.name, type: t.type, address: t.address,
-      transport: t.transport ?? "pysnmp", protocol: t.protocol ?? "v2c",
+      transport: t.type === "ilo" ? t.transport ?? "redfish" : t.transport ?? "pysnmp", protocol: t.protocol ?? "v2c",
       community: t.community, port: t.port,
+      username: t.username, password: t.password, tls_pin: t.tls_pin, timeout: t.timeout,
       v3_user: t.v3_user, v3_auth_protocol: t.v3_auth_protocol ?? "none",
       v3_auth_key: t.v3_auth_key, v3_priv_protocol: t.v3_priv_protocol ?? "none",
       v3_priv_key: t.v3_priv_key,
@@ -124,16 +175,43 @@ export default function TargetManager({
     setError(null);
   };
 
+  const inspectCertificate = async () => {
+    const port = form.port ?? 443;
+    const timeout = form.timeout ?? 5;
+    if (!form.address.trim()) { setCertificateError("Enter the iLO management address first."); return; }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      setCertificateError("iLO port must be between 1 and 65535."); return;
+    }
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30) {
+      setCertificateError("iLO timeout must be between 1 and 30 seconds."); return;
+    }
+    const request = ++certificateRequest.current;
+    setCertificateBusy(true); setCertificateError(null);
+    try {
+      const result = await inspectIloCertificate(form.address.trim(), port, timeout);
+      if (request !== certificateRequest.current) return;
+      setCertificate(result);
+      set({ tls_pin: result.sha256 });
+    } catch (e) {
+      if (request !== certificateRequest.current) return;
+      setCertificate(null);
+      setCertificateError(e instanceof Error ? e.message : "Certificate inspection failed");
+    } finally {
+      if (request === certificateRequest.current) setCertificateBusy(false);
+    }
+  };
+
   const save = async () => {
     if (problem) { setError(problem); return; }
     setBusy(true); setError(null);
     try {
+      const payload = { ...form, name: form.name.trim(), address: form.address.trim() };
       if (editing) {
-        await updateTarget(editing, form);
-        if (form.name !== editing) onRetarget(editing, form.name);
-        notify(`Updated “${form.name}”`);
+        await updateTarget(editing, payload);
+        if (payload.name !== editing) onRetarget(editing, payload.name);
+        notify(`Updated “${payload.name}”`);
       }
-      else { await createTarget(form); notify(`Added “${form.name}”`); }
+      else { await createTarget(payload); notify(`Added “${payload.name}”`); }
       setForm(BLANK); setEditing(null);
       onChanged();
     } catch (e) {
@@ -244,16 +322,24 @@ export default function TargetManager({
                 <div className="field">
                   <label htmlFor="tm-type">Type</label>
                   <select id="tm-type" className="select" value={form.type} disabled={isHv}
-                    onChange={(e) => set({ type: e.target.value as TargetType })}>
+                    onChange={(e) => {
+                    const type = e.target.value as TargetType;
+                    set({
+                      type,
+                      transport: type === "ilo" ? "redfish" : "pysnmp",
+                      port: type === "ilo" ? 443 : type === "snmp" ? 161 : type === "service" ? 443 : undefined,
+                      timeout: type === "ilo" ? 5 : undefined,
+                    });
+                  }}>
                     {TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
                     {isHv && <option value="vmware">vmware (hypervisor)</option>}
                   </select>
                 </div>
                 <div className="field">
-                  <label htmlFor="tm-addr">{form.type === "host" ? "Address (ignored for host)" : form.type === "service" ? "Host / IP" : form.type === "vmware" ? "Hypervisor endpoint (read-only)" : "Address / IP / URL"}</label>
+                  <label htmlFor="tm-addr">{form.type === "host" ? "Address (ignored for host)" : form.type === "service" ? "Host / IP" : form.type === "vmware" ? "Hypervisor endpoint (read-only)" : form.type === "ilo" ? "iLO management host / IP" : "Address / IP / URL"}</label>
                   <input id="tm-addr" className="input" value={form.address} disabled={isHv}
                     onChange={(e) => set({ address: e.target.value })}
-                    placeholder={form.type === "http" ? "https://…" : "192.168.1.1"} />
+                    placeholder={form.type === "http" ? "https://…" : form.type === "ilo" ? "ilo.corp.local or 192.168.1.10" : "192.168.1.1"} />
                 </div>
               </div>
               {isHv && (
@@ -277,6 +363,76 @@ export default function TargetManager({
                   <label htmlFor="tm-svc-port">Port</label>
                   <input id="tm-svc-port" className="input" type="number" min={1} max={65535} value={form.port ?? 443}
                     onChange={(e) => set({ port: Number(e.target.value) })} />
+                </div>
+              )}
+              {form.type === "ilo" && (
+                <div className="ilo-form">
+                  <div className="form-grid">
+                    <div className="field">
+                      <label htmlFor="tm-ilo-transport">Transport</label>
+                      <select id="tm-ilo-transport" className="select" value={form.transport === "mock" ? "mock" : "redfish"}
+                        onChange={(e) => set({ transport: e.target.value as "mock" | "redfish" })}>
+                        <option value="redfish">Redfish (real iLO)</option>
+                        <option value="mock">mock (simulated)</option>
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label htmlFor="tm-ilo-port">HTTPS port</label>
+                      <input id="tm-ilo-port" className="input" type="number" min={1} max={65535} value={form.port ?? 443}
+                        onChange={(e) => set({ port: Number(e.target.value) })} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="tm-ilo-user">iLO username</label>
+                      <input id="tm-ilo-user" className="input" value={form.username ?? ""} onChange={(e) => set({ username: e.target.value })}
+                        placeholder="e.g. noc-monitor" autoComplete="off" />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="tm-ilo-password">iLO password</label>
+                      <input id="tm-ilo-password" className="input" type="password" value={form.password ?? ""}
+                        onChange={(e) => set({ password: e.target.value })} autoComplete="new-password"
+                        placeholder={passwordStored ? "stored — leave blank to keep" : "read-only account password"} />
+                      {passwordStored && <p className="hint-text"><Icon name="shield-check" size={14} />Stored, never sent back. Blank keeps it.</p>}
+                    </div>
+                    <div className="field">
+                      <label htmlFor="tm-ilo-timeout">Timeout (seconds)</label>
+                      <input id="tm-ilo-timeout" className="input" type="number" min={1} max={30} value={form.timeout ?? 5}
+                        onChange={(e) => set({ timeout: Number(e.target.value) })} />
+                    </div>
+                  </div>
+                  {form.transport === "mock" && (
+                    <p className="hint-text"><Icon name="info" size={14} />The mock transport simulates an HPE server. Address, credentials and TLS pin are stored but no network connection is made.</p>
+                  )}
+                  {form.transport !== "mock" && (
+                    <div className="ilo-tls">
+                      <div className="ilo-tls-head">
+                        <span className="f-ico"><Icon name="shield-check" size={16} /></span>
+                        <div className="ilo-tls-title">
+                          <strong>TLS certificate pin</strong>
+                          <span>Inspect first; credentials are sent only after the certificate is trusted.</span>
+                        </div>
+                        <button type="button" className="btn small ghost" disabled={certificateBusy || !form.address.trim()} onClick={inspectCertificate}>
+                          <Icon name={certificateBusy ? "refresh" : "shield-check"} size={14} />
+                          {certificateBusy ? "Inspecting…" : certificate ? "Inspect again" : "Inspect certificate"}
+                        </button>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="tm-ilo-pin">SHA-256 pin (blank = system CA trust)</label>
+                        <input id="tm-ilo-pin" className="input mono" value={form.tls_pin ?? ""} spellCheck={false} autoComplete="off"
+                          onChange={(e) => set({ tls_pin: e.target.value })} placeholder="64 hex digits, optionally colon-separated" />
+                      </div>
+                      {certificate && (
+                        <div className="ilo-cert">
+                          <Icon name="check-circle" size={15} />
+                          <div>
+                            <b>{certificate.display}</b>
+                            <span>{certificate.tls_version || "TLS"} · {certificate.bytes} bytes · saved as the target pin</span>
+                          </div>
+                        </div>
+                      )}
+                      {certificateError && <p className="form-problem ilo-form-error"><Icon name="alert-triangle" size={14} />{certificateError}</p>}
+                    </div>
+                  )}
+                  <p className="hint-text"><Icon name="shield" size={14} />Read-only Redfish GETs only. This monitor never changes power state, resets hardware, or edits iLO/server configuration.</p>
                 </div>
               )}
               {form.type === "snmp" && (
@@ -397,9 +553,9 @@ export default function TargetManager({
                       </div>
                     )}
                   </div>
-                  {problem && <p className="form-problem"><Icon name="alert-triangle" size={14} />{problem}</p>}
                 </div>
               )}
+              {problem && <p className="form-problem"><Icon name="alert-triangle" size={14} />{problem}</p>}
               <div className="form-actions">
                 <button className="btn" disabled={busy || !form.name || Boolean(problem)} onClick={save}>
                   <Icon name={editing ? "check" : "plus"} size={16} />{editing ? "Save changes" : "Add target"}

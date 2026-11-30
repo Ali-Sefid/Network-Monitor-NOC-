@@ -70,7 +70,7 @@ export default function SweepHistory({
   const [openId, setOpenId] = useState<number | null>(null);
   const [details, setDetails] = useState<Record<number, ScanDetail>>({});
   const [detailError, setDetailError] = useState<Record<number, string>>({});
-  const [pending, setPending] = useState<number | null>(null);
+  const [pending, setPending] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [showAll, setShowAll] = useState(false);
@@ -123,14 +123,16 @@ export default function SweepHistory({
     if (openId === id) { setOpenId(null); return; }
     setOpenId(id);
     if (details[id]) return;
-    setPending(id);
+    setPending((ids) => new Set(ids).add(id));
     try {
       const d = await fetchScanDetail(id);
       setDetails((m) => ({ ...m, [id]: d }));
       setDetailError((m) => { const n = { ...m }; delete n[id]; return n; });
     } catch (e) {
       setDetailError((m) => ({ ...m, [id]: e instanceof Error ? e.message : "Could not load this run" }));
-    } finally { setPending(null); }
+    } finally {
+      setPending((ids) => { const n = new Set(ids); n.delete(id); return n; });
+    }
   };
 
   const undo = (label: string, count: number, restore: () => Promise<{ restored: number }>) => {
@@ -294,7 +296,7 @@ export default function SweepHistory({
 
                     {open && (
                       <div className="sh-detail">
-                        {pending === r.id && !detail ? (
+                        {pending.has(r.id) && !detail ? (
                           <div className="sh-note"><Icon name="refresh" size={14} />Loading this run…</div>
                         ) : detailError[r.id] ? (
                           <div className="sh-note error"><Icon name="alert-triangle" size={14} />{detailError[r.id]}</div>

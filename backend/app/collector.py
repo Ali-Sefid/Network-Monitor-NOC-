@@ -7,6 +7,7 @@ Check types, all runnable without special hardware or admin rights:
   * snmp  -> device health (name/uptime/CPU/interfaces) via SNMP; mock-first (see snmp.py)
   * service -> TCP port reachability + connect latency (SSH/HTTPS/DB/... any open port)
   * vmware -> an ESXi host or a virtual machine, read over the vSphere API (see vmware.py)
+  * ilo -> HPE iLO health and inventory over read-only Redfish (see ilo.py)
 """
 import platform
 import re
@@ -17,6 +18,7 @@ import time
 import httpx
 import psutil
 
+from .ilo import poll_target as poll_ilo
 from .snmp import poll_snmp
 from .vmware import poll_target as poll_vmware
 
@@ -98,6 +100,8 @@ def collect_target(target: dict) -> dict:
         sample.update(poll_snmp(target))
     elif kind == "vmware":
         sample.update(poll_vmware(target))
+    elif kind == "ilo":
+        sample.update(poll_ilo(target))
     elif kind == "service":
         port = int(target.get("port", 443))
         up, latency = tcp_check(address, port)

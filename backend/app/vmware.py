@@ -1605,29 +1605,40 @@ def disconnect(*, remove_targets: bool = True) -> dict:
     global _forgotten
     snapshot = clear_connection()
     drop_session()
+    inventory = db.read_json_key(INVENTORY_KEY)
     removed: list[dict] = []
+    histories: dict[str, dict] = {}
     if remove_targets:
         for target in hypervisor_targets():
+            histories[target["name"]] = db.clear_target_history(target["name"])
             db.delete_target(target["name"])
             removed.append(target)
-    _forgotten = None if snapshot is None else {"connection": snapshot, "targets": removed}
+    _forgotten = None if snapshot is None else {
+        "connection": snapshot, "targets": removed,
+        "histories": histories, "inventory": inventory,
+    }
     db.drop_json_key(INVENTORY_KEY)
     return {"connection": _redact(snapshot) if snapshot else None,
             "targets": removed, "remove_targets": remove_targets}
 
 
 def restore() -> dict:
-    """Undo a disconnect from the tombstone: the connection, then its targets."""
+    """Undo a disconnect from the tombstone, including the removed monitoring data."""
     global _forgotten
     tombstone = _forgotten or {}
     count = restore_connection(tombstone.get("connection") or {})
     targets = 0
     if count:
         _forgotten = None
+        histories = tombstone.get("histories") or {}
         for row in tombstone.get("targets") or []:
             if isinstance(row, dict) and row.get("name") and db.get_target(row["name"]) is None:
                 db.upsert_target(row)
+                db.restore_target_history(row["name"], histories.get(row["name"]) or {})
                 targets += 1
+        inventory = tombstone.get("inventory")
+        if inventory is not None and db.read_json_key(INVENTORY_KEY) is None:
+            db.write_json_key(INVENTORY_KEY, inventory)
     return {"restored": count, "targets": targets}
 
 

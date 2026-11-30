@@ -46,6 +46,10 @@ _PORT_ABBR = (
 )
 
 
+class TopologyConflict(Exception):
+    """The stored map changed after the caller loaded it."""
+
+
 def _empty() -> dict:
     return {"nodes": [], "links": []}
 
@@ -133,10 +137,11 @@ def get_graph() -> dict:
     return graph
 
 
-def save_graph(graph: dict) -> dict:
+def save_graph(graph: dict, *, expected_revision: int | None = None) -> dict:
     if not isinstance(graph, dict):
         raise ValueError("Topology must be an object with 'nodes' and 'links'.")
-    db.set_topology_graph(_normalize(graph))
+    if not db.set_topology_graph(_normalize(graph), expected_revision=expected_revision):
+        raise TopologyConflict("The topology changed elsewhere. Reload the map before saving.")
     return get_graph()
 
 

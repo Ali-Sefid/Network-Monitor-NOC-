@@ -186,6 +186,53 @@ def test_save_graph_rejects_non_object(temp_db):
         topology.save_graph(["not", "a", "graph"])
 
 
+def test_api_rejects_a_stale_topology_save(temp_db):
+    client = TestClient(app)
+    empty = client.get("/api/topology").json()
+    assert empty["revision"] == 0
+    first = {"nodes": [{"id": "a", "label": "A"}], "links": [], "revision": empty["revision"]}
+    saved = client.put("/api/topology", json=first)
+    assert saved.status_code == 200 and saved.json()["revision"] == 1
+
+    stale = {"nodes": [{"id": "b", "label": "B"}], "links": [], "revision": empty["revision"]}
+    refused = client.put("/api/topology", json=stale)
+    assert refused.status_code == 409
+    assert [node["id"] for node in client.get("/api/topology").json()["nodes"]] == ["a"]
+
+
+def test_api_undo_refuses_to_overwrite_a_newer_map(temp_db):
+    client = TestClient(app)
+    before = {"nodes": [{"id": "a", "label": "Before"}], "links": []}
+    snapshot = client.put("/api/topology", json=before).json()
+    built = client.post("/api/topology/auto").json()
+    newer = {"nodes": [{"id": "new", "label": "Newer work"}], "links": [],
+             "revision": built["revision"]}
+    assert client.put("/api/topology", json=newer).status_code == 200
+
+    undo = client.put("/api/topology", json=snapshot)
+    assert undo.status_code == 409
+    assert [node["id"] for node in client.get("/api/topology").json()["nodes"]] == ["new"]
+
+
+@pytest.mark.parametrize("method,path", [
+    ("post", "/api/topology/auto"),
+    ("delete", "/api/topology"),
+])
+def test_api_destructive_action_undo_uses_result_revision(temp_db, method, path):
+    client = TestClient(app)
+    before = {"nodes": [{"id": "a", "label": "Before", "inventory": {"site": "Office"}}],
+              "links": []}
+    snapshot = client.put("/api/topology", json=before).json()
+    changed = getattr(client, method)(path)
+    assert changed.status_code == 200
+
+    undo = client.put("/api/topology", json={**snapshot, "revision": changed.json()["revision"]})
+    assert undo.status_code == 200
+    restored = undo.json()
+    assert [node["id"] for node in restored["nodes"]] == ["a"]
+    assert restored["nodes"][0]["inventory"] == {"site": "Office"}
+
+
 def test_clear_graph(temp_db):
     topology.auto_graph()
     assert len(topology.get_graph()["nodes"]) == 2  # cloud + core, no targets

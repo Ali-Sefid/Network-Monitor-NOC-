@@ -162,6 +162,7 @@ export default function SavedRanges({
   };
 
   const move = async (id: string, to: number) => {
+    if (saving) return;
     const previous = rangesRef.current;
     const from = previous.findIndex((r) => r.id === id);
     if (from < 0 || to < 0 || to >= previous.length || from === to) return;
@@ -271,11 +272,11 @@ export default function SavedRanges({
               {!r.private && <span className="dis-range-pub" title="Public range — a sweep needs the authorization opt-in">pub</span>}
             </button>
             <span className="dis-range-acts">
-              <button className="dis-range-act" onClick={() => openEdit(r)}
+              <button className="dis-range-act" onClick={() => openEdit(r)} disabled={saving}
                 aria-label={`Edit ${r.label || r.cidr}`} title="Edit name or CIDR">
                 <Icon name="pencil" size={12} />
               </button>
-              <button className="dis-range-act danger" onClick={() => void remove(r)}
+              <button className="dis-range-act danger" onClick={() => void remove(r)} disabled={saving}
                 aria-label={`Delete ${r.label || r.cidr}`} title="Delete range">
                 <Icon name="trash" size={12} />
               </button>

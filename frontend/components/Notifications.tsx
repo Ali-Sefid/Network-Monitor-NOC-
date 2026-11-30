@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchNotifications, testNotification, updateNotifications,
   type ChannelId, type NotificationConfig, type NotificationLogEntry, type TestResult,
@@ -70,6 +70,8 @@ export default function Notifications({
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState<ChannelId | null>(null);
   const [results, setResults] = useState<Partial<Record<ChannelId, TestResult>>>({});
+  const configRef = useRef<NotificationConfig | null>(null);
+  configRef.current = config;
 
   const load = useCallback(async (initial: boolean) => {
     try {
@@ -107,13 +109,16 @@ export default function Notifications({
 
   const save = async (silent = false): Promise<boolean> => {
     if (!config) return false;
+    const submitted = config;
     setBusy(true);
     if (!silent) setError(null);
     try {
-      const data = await updateNotifications(config);
-      setConfig(data.config);
+      const data = await updateNotifications(submitted);
+      const unchanged = configRef.current === submitted;
+      if (unchanged) setConfig(data.config);
       setLog(data.log);
-      if (!silent) notify("Notification settings saved");
+      if (!silent) notify(unchanged ? "Notification settings saved"
+        : "Settings saved; newer edits are still unsaved", unchanged ? "success" : "info");
       return true;
     } catch (e) {
       if (!silent) setError(e instanceof Error ? e.message : "Save failed");
@@ -122,10 +127,16 @@ export default function Notifications({
   };
 
   const runTest = async (id: ChannelId) => {
+    const submitted = config;
     setTesting(id);
     setResults((r) => ({ ...r, [id]: undefined }));
     const saved = await save(true);
     if (!saved) { setTesting(null); notify("Save your settings before testing", "error"); return; }
+    if (configRef.current !== submitted) {
+      setTesting(null);
+      notify("Settings changed while saving — test not sent", "info");
+      return;
+    }
     try {
       const result = await testNotification(id);
       setResults((r) => ({ ...r, [id]: result }));
@@ -304,9 +315,11 @@ export default function Notifications({
                         {renderFields(m.id)}
                       </div>
                       <div className="nt-card-foot">
-                        <button className="btn small ghost" disabled={testing === m.id} onClick={() => runTest(m.id)}>
+                        <button className="btn small ghost" disabled={busy || testing !== null}
+                          title="Saves all notification settings before sending this channel's test"
+                          onClick={() => runTest(m.id)}>
                           <Icon name={testing === m.id ? "refresh" : "send"} size={14} />
-                          {testing === m.id ? "Sending…" : "Send test"}
+                          {testing === m.id ? "Sending…" : "Save & send test"}
                         </button>
                         {result && (
                           <span className={`nt-test-result ${result.ok ? "ok" : "fail"}`} title={result.detail}>

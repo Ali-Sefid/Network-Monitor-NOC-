@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import HistoryChart from "@/components/HistoryChart";
 import Icon, { TYPE_ICON } from "@/components/Icon";
-import { fetchHistory, type Alert, type Sample, type Target } from "@/lib/api";
+import { fetchHistory, type Alert, type IloExtra, type Sample, type Target } from "@/lib/api";
 
 const HISTORY_POLL_MS = 5000;
 const ROTATE_OPTIONS = [5000, 8000, 15000, 30000];
@@ -12,10 +12,21 @@ function statusOf(t: Target): "up" | "down" | "unknown" {
   return !t.latest ? "unknown" : t.latest.up ? "up" : "down";
 }
 
+function iloMetric(t: Target): { value: string; unit: string } | null {
+  const extra = t.latest?.extra as IloExtra | null | undefined;
+  if (extra?.power_watts != null) return { value: extra.power_watts.toFixed(0), unit: "W" };
+  if (extra?.max_temperature_c != null) return { value: extra.max_temperature_c.toFixed(0), unit: "°C" };
+  return null;
+}
+
 function bigMetric(t: Target): { value: string; unit: string } {
   const s = t.latest;
   if (!s) return { value: "—", unit: "" };
   if (t.type === "host" || t.type === "snmp" || t.type === "vmware") return { value: s.cpu?.toFixed(0) ?? "—", unit: "% CPU" };
+  if (t.type === "ilo") {
+    const metric = iloMetric(t);
+    if (metric) return metric;
+  }
   if (t.type === "http") return { value: s.status_code?.toString() ?? "—", unit: s.latency_ms != null ? `${s.latency_ms.toFixed(0)} ms` : "HTTP" };
   return { value: s.latency_ms?.toFixed(1) ?? "—", unit: "ms" };
 }
@@ -24,6 +35,10 @@ function tileMetric(t: Target): string {
   const s = t.latest;
   if (!s) return "—";
   if (t.type === "host" || t.type === "snmp" || t.type === "vmware") return s.cpu != null ? `${s.cpu.toFixed(0)}%` : "—";
+  if (t.type === "ilo") {
+    const metric = iloMetric(t);
+    if (metric) return `${metric.value}${metric.unit}`;
+  }
   if (t.type === "http") return s.status_code?.toString() ?? "—";
   return s.latency_ms != null ? `${s.latency_ms.toFixed(0)}ms` : "—";
 }
@@ -115,12 +130,15 @@ export default function WarRoom({
   useEffect(() => {
     if (!spot) { setHistory([]); return; }
     let cancelled = false;
+    let seq = 0;
+    setHistory([]);
     const load = async () => {
+      const mine = ++seq;
       try {
         const h = await fetchHistory(spot.name, 30);
-        if (!cancelled) setHistory(h.samples);
+        if (!cancelled && mine === seq) setHistory(h.samples);
       } catch {
-        if (!cancelled) setHistory([]);
+        if (!cancelled && mine === seq) setHistory([]);
       }
     };
     load();

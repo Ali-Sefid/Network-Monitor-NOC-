@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { snmpQuery, updateTarget, type SnmpExtra, type SnmpQueryResult, type Target } from "@/lib/api";
 import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
@@ -67,8 +67,14 @@ export default function SnmpExplorer({ target, notify, onChanged }: { target: Ta
   const [result, setResult] = useState<SnmpQueryResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
+  const querySeq = useRef(0);
+  const targetName = useRef(target.name);
+  targetName.current = target.name;
 
-  useEffect(() => { setResult(null); setError(null); }, [target.name]);
+  useEffect(() => {
+    querySeq.current += 1;
+    setResult(null); setError(null); setBusy(false);
+  }, [target.name]);
 
   const customOn = Boolean(target.custom_oids);
   const cpuOid = target.cpu_oid?.trim() ?? "";
@@ -107,14 +113,20 @@ export default function SnmpExplorer({ target, notify, onChanged }: { target: Ta
     if (!useOid) { setError("Enter an OID, e.g. 1.3.6.1.2.1.1.1.0"); return; }
     if (nextOid != null) setOid(nextOid);
     if (nextMode != null) setMode(nextMode);
+    const mine = ++querySeq.current;
+    const queriedTarget = target.name;
     setBusy(true); setError(null);
     try {
-      const r = await snmpQuery(target.name, useOid, useMode, useMode === "walk" ? maxRows : undefined);
+      const r = await snmpQuery(queriedTarget, useOid, useMode, useMode === "walk" ? maxRows : undefined);
+      if (mine !== querySeq.current || targetName.current !== queriedTarget) return;
       setResult(r);
     } catch (e) {
+      if (mine !== querySeq.current || targetName.current !== queriedTarget) return;
       setResult(null);
       setError(e instanceof Error ? e.message : "The query could not be sent");
-    } finally { setBusy(false); }
+    } finally {
+      if (mine === querySeq.current && targetName.current === queriedTarget) setBusy(false);
+    }
   };
 
   const copy = async (text: string, label: string) => {

@@ -177,7 +177,8 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
           <div className="up-toolbar">
             <div className="seg" role="group" aria-label="Reporting window">
               {WINDOWS.map((w) => (
-                <button key={w.hours} className={hours === w.hours ? "active" : ""} onClick={() => setHours(w.hours)}>{w.label}</button>
+                <button key={w.hours} className={hours === w.hours ? "active" : ""}
+                  onClick={() => { if (w.hours !== hours) { setReport(null); setError(null); setHours(w.hours); } }}>{w.label}</button>
               ))}
             </div>
             <span className="up-sla-pill"><Icon name="shield-check" size={14} />SLA target {sla}%</span>
@@ -185,7 +186,7 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
             <button className={`btn ghost small up-refresh ${loading ? "spinning" : ""}`} onClick={load} disabled={loading}>
               <Icon name="refresh" size={15} />Refresh
             </button>
-            <button className="btn ghost small" onClick={() => report && exportCsv(report)} disabled={!report}>
+            <button className="btn ghost small" onClick={() => report && exportCsv(report)} disabled={!report || loading}>
               <Icon name="download" size={15} />Export CSV
             </button>
           </div>

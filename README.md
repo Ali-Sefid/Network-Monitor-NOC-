@@ -41,7 +41,8 @@ A project that bridges **IT infrastructure** (networking, servers) with
 
 ## Features
 
-- **Five check types** — `ping` (reachability + latency), `http` (status + latency), `host` (CPU/RAM via `psutil`), `snmp` (device name/uptime/CPU/interfaces via SNMP), and `service` (TCP port reachability for things like DNS-over-TLS, SMTP, SSH).
+- **Seven target types** — `ping` (reachability + latency), `http` (status + latency), `host` (CPU/RAM via `psutil`), `snmp` (device name/uptime/CPU/interfaces), `service` (TCP port reachability), `vmware` (read-only ESXi/vCenter host and VM inventory), and `ilo` (read-only HPE iLO Redfish health and hardware telemetry).
+- **HPE iLO monitoring** — certificate inspection and SHA-256 pinning before credentials are sent, GET-only Redfish polling, hardware health/power/thermal/fan/firmware facts, and a simulated transport for fake-first testing. See [HPE iLO monitoring](#hpe-ilo-monitoring).
 - **Time-series storage** in SQLite with automatic pruning of old samples.
 - **Alert engine** — consecutive-failure "down" alerts and high-latency alerts, with automatic recovery/resolution.
 - **Alerting that reaches you** — push alerts (and recoveries) to **Telegram, Slack, ntfy, email (SMTP), or a generic webhook**, plus browser desktop notifications. Configure and test each channel in-app; delivery is non-blocking and logged. See [Notifications](#notifications-alerting-that-reaches-you).
@@ -168,9 +169,11 @@ defaults** used only to seed a brand-new database or set deployment defaults.
 
 Click **Manage** in the dashboard's top bar:
 
-- **Targets tab** — add, edit (including rename), or delete targets. Pick the type
-  (`ping`/`http`/`host`/`snmp`); for SNMP, choose `mock` or `pysnmp` transport, port, and a
-  read-only community. Deleting a target also clears its samples and alerts.
+- **Targets tab** — add, edit (including rename), or delete targets. Pick `ping`, `http`,
+  `host`, `snmp`, `service`, or `ilo`; `vmware` targets are promoted from the Hypervisor
+  inventory. SNMP supports `mock`/`pysnmp`, versions and read-only credentials. iLO supports
+  certificate inspection/pinning and `mock`/`redfish`. Stored passwords and keys are write-only;
+  leaving a secret field blank keeps its saved value. Delete offers a short-lived Restore action.
 - **Settings tab** — collection interval, latency alert threshold, how many failed
   checks trigger a "down" alert, and the SLA availability target used by the Reports view.
 
@@ -280,6 +283,42 @@ port = 161
 
 SNMP samples store the extra device data (name, uptime, interfaces) in a JSON `extra` column;
 the dashboard card shows uptime and how many ports are up.
+
+---
+
+## HPE iLO monitoring
+
+The `ilo` target reads HPE iLO through **Redfish over HTTPS**. It uses an iLO account with
+read-only access and never creates a Redfish session: polling sends Basic-auth credentials only
+after TLS verification, then uses **GET requests only**. It cannot power off/on, reset hardware,
+change BIOS/iLO settings, or invoke Redfish Actions.
+
+### Add an iLO target
+
+1. Open **Manage → Targets → Add target** and choose `ilo`.
+2. Keep **Redfish (real iLO)**, enter the management hostname/IP and HTTPS port (normally `443`).
+3. Click **Inspect certificate**. This performs a TLS handshake without receiving or sending
+   iLO credentials. The inspected SHA-256 fingerprint is saved as the target's TLS pin.
+4. Enter a read-only iLO username and password, then add the target. The password is write-only:
+   API responses expose only `password_set`, and leaving the field blank on edit keeps it.
+5. Watch the next collection cycle. The card shows power draw (or peak temperature), while the
+   history panel charts temperature and power and lists identity, firmware, CPU/memory, fans and
+   power capacity.
+
+For a publicly trusted iLO certificate, clear the pin to use the system CA store instead. A
+self-signed or private-CA certificate should be inspected and pinned. Redirects are bounded and
+must stay on the same origin; cross-origin redirects and links outside `/redfish/v1/` are rejected.
+
+**Fake first:** choose `mock` transport to exercise the complete target/card/chart/facts workflow
+without network access. The fake models an HPE ProLiant and never uses the address or credentials.
+
+**Status meaning:** `up` means the iLO management API is reachable. Server power state and
+hardware health are separate facts; critical hardware health is shown prominently even while iLO
+remains reachable. Missing optional thermal/power resources appear as warnings instead of hiding
+all otherwise valid telemetry.
+
+References: [HPE iLO 5 Redfish API](https://hewlettpackard.github.io/ilo-rest-api-docs/ilo5/)
+and [HPE Redfish services](https://servermanagementportal.ext.hpe.com/docs/redfishservices/).
 
 ---
 
@@ -581,6 +620,7 @@ network-monitor/
 | `DELETE /api/targets/{name}` | Delete a target and its samples/alerts (204) |
 | `GET /api/targets/{name}/history?minutes=60` | Time-series samples |
 | `GET /api/targets/{name}/bandwidth?minutes=60` | Per-interface in/out throughput (bps) from SNMP counters |
+| `POST /api/targets/ilo/certificate` | Inspect an iLO TLS certificate without credentials; returns its SHA-256 pin |
 | `GET /api/settings` | Current runtime settings (env defaults + DB overrides) |
 | `PUT /api/settings` | Update collection/alerting/SLA knobs live |
 | `GET /api/alerts` | Active + recent alerts |

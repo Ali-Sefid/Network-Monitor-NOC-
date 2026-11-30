@@ -1580,6 +1580,50 @@ def test_restore_puts_back_the_connection_and_its_targets(monkeypatch):
     assert vmware.restore() == {"restored": 0, "targets": 0}   # the tombstone is used once
 
 
+def test_disconnect_undo_restores_history_and_inventory(monkeypatch):
+    connect_live(monkeypatch)
+    vmware.monitor_vms(["vm-101"])
+    inventory = vmware.stored_inventory()
+    db.insert_sample("DC-01", True, latency_ms=12, cpu=44, mem=61)
+    db.open_alert("DC-01", "down", "test outage")
+    bucket = int(time.time()) // 3600 * 3600
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO uptime_rollup(target,bucket,samples,up_samples,down_seconds,outages,"
+            "longest_outage_s,ends_down,open_run_s) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("DC-01", bucket, 2, 1, 30, 1, 30, 0, 0),
+        )
+    history = db.history("DC-01", 60)
+
+    vmware.disconnect()
+    assert db.history("DC-01", 60) == [] and db.active_alerts() == []
+    assert vmware.stored_inventory() is None
+    assert vmware.restore() == {"restored": 1, "targets": 1}
+
+    assert db.history("DC-01", 60) == history
+    assert db.active_alerts()[0]["message"] == "test outage"
+    assert vmware.stored_inventory() == inventory
+    with db.get_conn() as conn:
+        rollup = conn.execute(
+            "SELECT samples,up_samples,down_seconds,outages,longest_outage_s,ends_down,open_run_s "
+            "FROM uptime_rollup WHERE target=? AND bucket=?", ("DC-01", bucket),
+        ).fetchone()
+    assert tuple(rollup) == (2, 1, 30, 1, 30, 0, 0)
+
+
+def test_disconnect_undo_does_not_overwrite_a_newer_target(monkeypatch):
+    connect_live(monkeypatch)
+    vmware.monitor_vms(["vm-101"])
+    db.insert_sample("DC-01", True, latency_ms=12)
+    vmware.disconnect()
+    db.upsert_target({"name": "DC-01", "type": "ping", "address": "127.0.0.9"})
+
+    assert vmware.restore() == {"restored": 1, "targets": 0}
+    assert db.get_target("DC-01")["type"] == "ping"
+    assert db.get_target("DC-01")["address"] == "127.0.0.9"
+    assert db.history("DC-01", 60) == []
+
+
 def test_disconnect_can_leave_the_targets_alone(monkeypatch):
     connect_live(monkeypatch)
     vmware.monitor_vms(["vm-101"])
@@ -1839,7 +1883,7 @@ def test_api_history_clear_keeps_the_device_and_undoes():
         db.insert_sample("DC-01", up, latency_ms=3)
     db.open_alert("DC-01", "down", "vm unreachable")
 
-    cleared = c.delete("/api/targets/DC-01/history").json()
+    cleared = c.post("/api/targets/DC-01/history/clear").json()
     assert cleared == {"target": "DC-01", "samples": 3, "alerts": 1, "rollups": 0}
     assert db.get_target("DC-01") is not None            # the device stays monitored
     assert db.history("DC-01", 60) == [] and db.active_alerts() == []
@@ -1849,7 +1893,7 @@ def test_api_history_clear_keeps_the_device_and_undoes():
     assert len(db.history("DC-01", 60)) == 3
     assert [a["target"] for a in db.active_alerts()] == ["DC-01"]
     assert c.post("/api/targets/DC-01/history/restore").status_code == 404
-    assert c.delete("/api/targets/ghost/history").status_code == 404
+    assert c.post("/api/targets/ghost/history/clear").status_code == 404
 
 
 def test_api_deleting_a_target_carries_its_history_into_undo():

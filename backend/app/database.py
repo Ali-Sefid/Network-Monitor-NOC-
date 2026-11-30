@@ -1108,13 +1108,37 @@ def get_topology_graph() -> dict | None:
         return None
 
 
-def set_topology_graph(graph: dict) -> None:
+def get_topology_revision() -> int:
     with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings WHERE key='topology_revision'").fetchone()
+    try:
+        return max(0, int(row[0])) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def set_topology_graph(graph: dict, *, expected_revision: int | None = None) -> bool:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT value FROM settings WHERE key='topology_revision'").fetchone()
+        try:
+            current = max(0, int(row[0])) if row else 0
+        except (TypeError, ValueError):
+            current = 0
+        if expected_revision is not None and current != expected_revision:
+            return False
+        revision = current + 1
         conn.execute(
             "INSERT INTO settings(key, value) VALUES('topology_graph',?) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (json.dumps(graph),),
         )
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES('topology_revision',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(revision),),
+        )
+    return True
 
 
 def insert_topology_baseline(name: str, graph: dict) -> dict:

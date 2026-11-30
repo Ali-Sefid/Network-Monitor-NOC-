@@ -13,8 +13,8 @@ feature tour; this file is the working contract.
 A self-hosted network-operations dashboard:
 
 - **Backend:** FastAPI + uvicorn (Python), SQLite (WAL) persistence, asyncio
-  background collectors. Polls `ping` / `http` / `host` / `snmp` targets, raises
-  alerts, pushes notifications, rolls up uptime/SLA.
+  background collectors. Polls `ping` / `http` / `host` / `snmp` / `service` /
+  `vmware` / `ilo` targets, raises alerts, pushes notifications, rolls up uptime/SLA.
 - **Discovery:** gentle ICMP ping-sweep, opt-in nmap deep scan (ports/services/OS),
   read-only CDP (Cisco) and LLDP (802.1AB) neighbor queries over SNMP, and a
   topology map built from targets + imported neighbors.
@@ -86,12 +86,13 @@ claiming done.
 | `main.py` | FastAPI app + lifespan: init DB, seed targets from TOML if empty, start `collection_loop`, clean shutdown of all background tasks. |
 | `config.py` | `pydantic-settings`, env prefix `MONITOR_`, optional `.env`. All tunables + notification secrets live here. |
 | `database.py` | SQLite schema + helpers (WAL). Tables: `targets`, `settings`, `samples`, `alerts`, `uptime_rollup`, `notification_log`, `scans`, `discovered_hosts`, `cdp_neighbors`, `lldp_neighbors`. |
-| `targets.py` | Target validation/normalisation, TOML load. Types: `ping`, `http`, `host`, `snmp`, `service`, `vmware`. |
-| `collector.py` | Per-type probe: ICMP ping, HTTP status, local CPU/mem (psutil), SNMP dispatch. Blocking work runs in threads. |
+| `targets.py` | Target validation/normalisation, TOML load. Types: `ping`, `http`, `host`, `snmp`, `service`, `vmware`, `ilo`. |
+| `collector.py` | Per-type probe: ICMP ping, HTTP status, local CPU/mem (psutil), SNMP, TCP service, vSphere and iLO dispatch. Blocking work runs in threads. |
 | `scheduler.py` | `collection_loop`: poll every `interval_seconds`, write samples, evaluate alerts, roll up uptime. |
 | `alerts.py` | Down/latency/recovery alert state machine (`down_after_samples`, `latency_threshold_ms`). |
 | `notifications.py` | Delivery channels: `telegram`, `slack`, `ntfy`, `email` (SMTP), `webhook`. Thread-pool delivery; secrets write-only (`_redact`). |
 | `snmp.py` | SNMP client. `transport="mock"` (simulated) or `"pysnmp"` (real). v1/v2c/v3. `PysnmpClient.poll()` is **synchronous** (calls `asyncio.run` internally); the OID explorer `query()` is async. CPU from `hrProcessorLoad`, memory from the `hrStorageTable` RAM row. |
+| `ilo.py` | HPE iLO Redfish client. HTTPS + Basic auth, system-CA verification or an explicit SHA-256 certificate pin; credentials are sent only after TLS verification. GET-only, bounded same-origin redirects, no Redfish sessions/actions. `transport="mock"` uses an in-process fake. Parses health, power state, firmware, CPU/memory inventory, temperatures, fans and power draw into sample `extra`; management reachability (`up`) is separate from hardware health/power. |
 | `vmware.py` | vSphere client (pyvmomi, **read-only** `RetrieveContent`/property-collector calls; never a Reconfigure/Power task). Auto-detects standalone ESXi vs vCenter, fans a vCenter login out to every host, pins the appliance certificate (trust-on-first-use) and only sends credentials after the operator approves that pin. Stores one connection + the last inventory snapshot in `settings`; `poll_target()` reads the pinned endpoint by `moid` so a hand-edited target cannot redirect stored credentials. Inventory size is capped (`MAX_VMS=1024`, `MAX_HOSTS=64`) — refused, never truncated. `transport/mode="mock"` gives a simulated inventory for tests and demos. |
 | `discovery.py` | Ping-sweep. Range/CIDR parsing (`parse_network`, `spec_label`, `spec_is_private`, `spec_contains`), authorization gate, `MAX_HOSTS=1024`, cancelable background task, sweep history archive. |
 | `nmap_scan.py` | Opt-in deep scan. Safe command builder, batched execution (`HOSTS_PER_BATCH=8`) with per-batch persistence, XML parsing, mock mode, time budget. |
@@ -114,8 +115,10 @@ probe awaited so a straggler never mutates the next run.
   charts), polls targets/history; opens modals (Manage, Discover, Topology, Reports,
   War Room, Notifications).
 - `components/TargetCard.tsx` — per-target gauge/status; SNMP failure chip.
-- `components/TargetManager.tsx` — create/edit targets incl. SNMP v1/v2c/v3 form.
-- `components/HistoryChart.tsx` — CPU/mem (host/snmp) or latency area chart.
+- `components/TargetManager.tsx` — create/edit targets incl. SNMP v1/v2c/v3 and
+  read-only iLO Redfish forms; iLO certificate inspection sends no credentials.
+- `components/HistoryChart.tsx` — CPU/mem (host/snmp/vmware), iLO temperature/power,
+  or latency area chart.
 - `components/BandwidthChart.tsx` — per-interface throughput.
 - `components/Discovery.tsx` — sweep + deep scan + CDP/LLDP + results table + history.
 - `components/Hypervisor.tsx` — vSphere section inside Discover: connect form (with
@@ -124,6 +127,9 @@ probe awaited so a straggler never mutates the next run.
 - `components/HypervisorFacts.tsx` — the `vmware` target's fact grid in the dashboard
   detail panel (host capacity vs. VM power/tools/pressure); renders the poll error
   block instead when the read failed.
+- `components/IloFacts.tsx` — iLO identity, firmware, CPU/memory, thermal/fan/power
+  facts plus poll errors, optional-resource warnings and critical-hardware-health
+  messaging without falsely marking a reachable iLO as down.
 - `components/SavedRanges.tsx` — editable/reorderable saved-range chips.
 - `components/SweepHistory.tsx` — archived sweeps, rerun / load-settings / delete.
 - `components/SnmpExplorer.tsx` — read-only OID GET/walk with typed values + copy.
@@ -141,8 +147,9 @@ actions offer Undo; layout must not overflow at mobile widths (`.layout > * { mi
 
 - `GET /health`
 - Targets: `GET/POST /targets`, `PUT/DELETE /targets/{name}`, `POST /targets/{name}/restore`,
-  `GET /targets/{name}/history`, `GET /targets/{name}/bandwidth`,
-  `POST /targets/{name}/snmp/query` (read-only OID explorer).
+  `GET /targets/{name}/history`, `POST /targets/{name}/history/clear`, `GET /targets/{name}/bandwidth`,
+  `POST /targets/{name}/snmp/query` (read-only OID explorer),
+  `POST /targets/ilo/certificate` (credential-free TLS certificate inspection).
 - Discovery: `GET /discovery` (live state + hosts + deep/cdp/lldp), `POST /discovery`,
   `POST /discovery/cancel`, `DELETE /discovery/hosts[/{ip}]`, `POST /discovery/hosts/restore`,
   `GET /discovery/scans[/{id}]`, `DELETE /discovery/scans[/{id}]`, `POST /discovery/scans/restore`.
@@ -253,12 +260,17 @@ This tool touches real networks. Agents must preserve every guard:
   proved alive. **Never** add `-sC`, `--script`, `-A`, `-T4`, `-T5`, or SYN scans.
 - **SNMP is read-only:** GET / GETNEXT (walk) only. **Never SET.** CDP/LLDP and the OID
   explorer are opt-in and authorization-gated. Keep communities read-only.
+- **iLO Redfish is read-only:** GET only, never POST/PUT/PATCH/DELETE, session creation,
+  reset, power control, BIOS/iLO configuration or any Redfish Action. Verify HTTPS with
+  the system CA or an explicit SHA-256 pin before sending Basic-auth credentials. Follow
+  only bounded same-origin redirects and only links under `/redfish/v1/`; never forward
+  credentials cross-origin. Ask for a read-only iLO account and validate mock/fakes first.
 - **vSphere is read-only:** property-collector reads only — never a Power/Reconfigure
   task, and never the ESXi host's management settings. Ask for a **read-only vSphere
   role user**. The saved login is only ever sent to the endpoint whose certificate pin
   the operator approved (`approve` must echo that pin), so a renamed or hand-made
   `vmware` target cannot redirect the credential to another host.
-- **Secrets never leak:** SNMP `community`, `v3_auth_key`, `v3_priv_key`, the vSphere
+- **Secrets never leak:** SNMP `community`, `v3_auth_key`, `v3_priv_key`, the vSphere/iLO
   `password` and notification secrets are write-only; API responses mask them to `""`
   plus a `*_set` boolean. Partial `PUT` merges stored credentials. Never echo secrets to
   the browser, logs, tests, or the repo. Use placeholder values in tests.

@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AlertsPanel from "@/components/AlertsPanel";
 import BandwidthChart from "@/components/BandwidthChart";
 import Discovery from "@/components/Discovery";
 import HistoryChart from "@/components/HistoryChart";
 import HypervisorFacts from "@/components/HypervisorFacts";
+import IloFacts from "@/components/IloFacts";
 import Notifications from "@/components/Notifications";
 import SnmpExplorer from "@/components/SnmpExplorer";
 import TargetCard from "@/components/TargetCard";
@@ -22,7 +23,7 @@ import {
 } from "@/lib/api";
 
 const POLL_MS = 5000;
-const FILTERS: ("all" | TargetType)[] = ["all", "ping", "http", "host", "snmp", "service", "vmware"];
+const FILTERS: ("all" | TargetType)[] = ["all", "ping", "http", "host", "snmp", "service", "vmware", "ilo"];
 const WINDOWS = [15, 60, 360] as const;
 type SortKey = "name" | "status" | "latency";
 
@@ -49,10 +50,13 @@ export default function Dashboard() {
   const [clock, setClock] = useState<string | null>(null);
   const { toasts, notify, dismiss } = useToasts();
   const browser = useBrowserNotifications(active);
+  const refreshSeq = useRef(0);
 
   const refresh = useCallback(async () => {
+    const mine = ++refreshSeq.current;
     try {
       const [t, a] = await Promise.all([fetchTargets(), fetchAlerts()]);
+      if (mine !== refreshSeq.current) return;
       setTargets(t);
       setActive(a.active);
       setRecent(a.recent);
@@ -60,16 +64,18 @@ export default function Dashboard() {
       setConnected(true);
       setSelected((cur) => (cur && t.some((x) => x.name === cur) ? cur : t[0]?.name ?? null));
     } catch (e) {
+      if (mine !== refreshSeq.current) return;
       setConnected(false);
       setError(e instanceof Error ? e.message : "Cannot reach the backend API");
     } finally {
-      setLoaded(true);
+      if (mine === refreshSeq.current) setLoaded(true);
     }
   }, []);
 
   // A delete or rename has to leave local state immediately: waiting for the next
   // poll lets the history interval fire once at a name the backend no longer knows.
   const retarget = useCallback((oldName: string, newName?: string) => {
+    refreshSeq.current += 1;
     setTargets((prev) => prev.filter((t) => t.name !== oldName));
     setSelected((cur) => (cur === oldName ? newName ?? null : cur));
   }, []);
@@ -85,21 +91,24 @@ export default function Dashboard() {
   useEffect(() => {
     if (!selected) { setHistory([]); setBandwidth(null); return; }
     let cancelled = false;
+    let seq = 0;
+    setHistory([]); setBandwidth(null);
     const load = async () => {
+      const mine = ++seq;
       try {
         const h = await fetchHistory(selected, windowMin);
-        if (!cancelled) setHistory(h.samples);
+        if (!cancelled && mine === seq) setHistory(h.samples);
       } catch {
-        if (!cancelled) setHistory([]);
+        if (!cancelled && mine === seq) setHistory([]);
       }
       if (selectedType === "snmp") {
         try {
           const b = await fetchBandwidth(selected, windowMin);
-          if (!cancelled) setBandwidth(b);
+          if (!cancelled && mine === seq) setBandwidth(b);
         } catch {
-          if (!cancelled) setBandwidth(null);
+          if (!cancelled && mine === seq) setBandwidth(null);
         }
-      } else if (!cancelled) {
+      } else if (!cancelled && mine === seq) {
         setBandwidth(null);
       }
     };
@@ -262,7 +271,7 @@ export default function Dashboard() {
               <span className="p-ico"><Icon name="activity" size={17} /></span>
               <div>
                 <h2>{selectedTarget ? selectedTarget.name : "History"}</h2>
-                <span className="hint">last {windowLabel} · {isHostChart ? "CPU / memory %" : "latency (ms)"}</span>
+                <span className="hint">last {windowLabel} · {selectedTarget?.type === "ilo" ? "temperature / power" : isHostChart ? "CPU / memory %" : "latency (ms)"}</span>
               </div>
             </div>
             <div className="hist-tools">
@@ -285,6 +294,7 @@ export default function Dashboard() {
           )}
           <HistoryChart samples={history} type={selectedTarget?.type ?? "ping"} />
           {selectedTarget?.type === "vmware" && <HypervisorFacts target={selectedTarget} />}
+          {selectedTarget?.type === "ilo" && <IloFacts target={selectedTarget} />}
           {!isHostChart && latencyStats && (
             <div className="lat-stats">
               <span><em>min</em>{latencyStats.min.toFixed(1)} ms</span>

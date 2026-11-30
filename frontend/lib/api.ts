@@ -1,6 +1,6 @@
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
-export type TargetType = "ping" | "http" | "host" | "snmp" | "service" | "vmware";
+export type TargetType = "ping" | "http" | "host" | "snmp" | "service" | "vmware" | "ilo";
 
 export interface SnmpInterface {
   index: number;
@@ -78,6 +78,37 @@ export interface VmwareExtra {
   hint?: string;
 }
 
+export interface IloExtra {
+  kind: "ilo";
+  mode?: "mock" | "redfish";
+  health?: string;
+  health_rollup?: string;
+  power_state?: string;
+  hostname?: string;
+  system_model?: string;
+  serial_number?: string;
+  sku?: string;
+  ilo_model?: string;
+  ilo_firmware?: string;
+  cpu_model?: string;
+  cpu_count?: number | null;
+  cpu_core_count?: number | null;
+  cpu_thread_count?: number | null;
+  memory_total_gib?: number | null;
+  max_temperature_c?: number | null;
+  inlet_temperature_c?: number | null;
+  fan_count?: number | null;
+  healthy_fan_count?: number | null;
+  max_fan_percent?: number | null;
+  power_watts?: number | null;
+  power_capacity_watts?: number | null;
+  redfish_version?: string;
+  warnings?: string[];
+  error?: string;
+  error_kind?: string;
+  hint?: string;
+}
+
 export interface Sample {
   ts: number;
   up: number;
@@ -85,7 +116,7 @@ export interface Sample {
   status_code: number | null;
   cpu: number | null;
   mem: number | null;
-  extra?: SnmpExtra | ServiceExtra | VmwareExtra | null;
+  extra?: SnmpExtra | ServiceExtra | VmwareExtra | IloExtra | null;
 }
 
 export interface SnmpConfig {
@@ -113,20 +144,32 @@ export interface VmwareConfig {
   vm_name?: string;
 }
 
-export interface Target extends SnmpConfig, VmwareConfig {
+export interface IloConfig {
+  transport?: "mock" | "redfish";
+  username?: string;
+  password?: string;
+  port?: number;
+  tls_pin?: string;
+  timeout?: number;
+}
+
+export interface Target extends Omit<SnmpConfig, "transport">, VmwareConfig, Omit<IloConfig, "transport"> {
   name: string;
   type: TargetType;
   address: string;
+  transport?: "mock" | "pysnmp" | "redfish";
   community_set?: boolean;
   v3_auth_key_set?: boolean;
   v3_priv_key_set?: boolean;
+  password_set?: boolean;
   latest: Sample | null;
 }
 
-export interface TargetInput extends SnmpConfig, VmwareConfig {
+export interface TargetInput extends Omit<SnmpConfig, "transport">, VmwareConfig, Omit<IloConfig, "transport"> {
   name: string;
   type: TargetType;
   address: string;
+  transport?: "mock" | "pysnmp" | "redfish";
 }
 
 export interface RuntimeSettings {
@@ -228,6 +271,21 @@ export const snmpQuery = (name: string, oid: string, mode: "get" | "walk", maxRo
   send<SnmpQueryResult>("POST", `/api/targets/${encodeURIComponent(name)}/snmp/query`,
     { oid, mode, max_rows: maxRows });
 
+export interface IloCertificate {
+  ok: boolean;
+  address: string;
+  port: number;
+  sha256: string;
+  display: string;
+  algorithm: string;
+  bytes: number;
+  pem: string;
+  tls_version: string;
+}
+
+export const inspectIloCertificate = (address: string, port = 443, timeout = 5) =>
+  send<IloCertificate>("POST", "/api/targets/ilo/certificate", { address, port, timeout });
+
 export const createTarget = (t: TargetInput) => send<Target>("POST", "/api/targets", t);
 export const updateTarget = (name: string, t: TargetInput) =>
   send<Target>("PUT", `/api/targets/${encodeURIComponent(name)}`, t);
@@ -247,7 +305,7 @@ export interface TargetHistoryResult {
 
 /** Clear one device's record and keep the device itself. */
 export const clearTargetHistory = (name: string) =>
-  send<TargetHistoryResult>("DELETE", `/api/targets/${encodeURIComponent(name)}/history`);
+  send<TargetHistoryResult>("POST", `/api/targets/${encodeURIComponent(name)}/history/clear`);
 export const restoreTargetHistory = (name: string) =>
   send<{ target: string; restored: number }>(
     "POST", `/api/targets/${encodeURIComponent(name)}/history/restore`);
@@ -766,7 +824,7 @@ export interface TopoLink {
   speed?: string;
 }
 
-export interface TopoGraph { nodes: TopoNode[]; links: TopoLink[] }
+export interface TopoGraph { nodes: TopoNode[]; links: TopoLink[]; revision?: number }
 
 export interface TopologyBaseline { id: number; name: string; created_at: number }
 export interface TopologyChange {

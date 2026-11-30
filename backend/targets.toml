@@ -1,11 +1,16 @@
 # Monitoring targets. Edit this file to watch your own network.
-# type = "ping" | "http" | "host" | "snmp"
-#   ping -> ICMP reachability + latency (address = IP or hostname)
-#   http -> HTTP(S) status + latency (address = full URL)
-#   host -> local machine CPU/memory (address ignored)
-#   snmp -> device health via SNMP (name/uptime/CPU/interfaces)
-#          transport = "mock" for the simulated device, or "pysnmp" for real gear.
-#          For real gear: address = device IP, optional community/port (read-only!).
+# type = "ping" | "http" | "host" | "snmp" | "service" | "vmware" | "ilo"
+#   ping    -> ICMP reachability + latency (address = IP or hostname)
+#   http    -> HTTP(S) status + latency (address = full URL)
+#   host    -> local machine CPU/memory (address ignored)
+#   snmp    -> device health via SNMP (name/uptime/CPU/interfaces)
+#             transport = "mock" for the simulated device, or "pysnmp" for real gear.
+#             For real gear: address = device IP, optional community/port (read-only!).
+#   service -> TCP port reachability (address = host/IP, port = 1-65535)
+#   vmware  -> inventory-derived ESXi/vCenter object; promote it from Discover > Hypervisor
+#   ilo     -> read-only HPE iLO Redfish health/inventory over HTTPS
+#             transport = "mock" for the simulated server, or "redfish" for real iLO.
+#             Inspect and pin the certificate in Manage before using real credentials.
 #
 # Real-world ideas for your company/lab:
 #   - your default gateway / router LAN IP
@@ -47,3 +52,15 @@ transport = "mock"
 # transport = "pysnmp"
 # community = "public"
 # port = 161
+
+# Read-only HPE iLO — prefer Manage > Targets so certificate inspection can save the pin.
+# [[targets]]
+# name = "Office iLO"
+# type = "ilo"
+# address = "ilo.corp.local"
+# transport = "redfish"
+# port = 443
+# username = "noc-monitor"
+# password = "replace-with-read-only-password"
+# tls_pin = ""             # blank = system CA trust; otherwise the inspected SHA-256 hex
+# timeout = 5

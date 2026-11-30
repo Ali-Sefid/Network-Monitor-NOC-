@@ -9,11 +9,12 @@ import tomllib
 from pathlib import Path
 
 from .config import settings
+from .ilo import ALLOWED_TRANSPORTS, clean_pin, clean_timeout, normalize_host
 from .snmp import AUTH_PROTOCOLS, PRIV_PROTOCOLS, SNMP_PROTOCOLS, normalize_oid
 
 log = logging.getLogger("targets")
 
-ALLOWED_TYPES = ("ping", "http", "host", "snmp", "service", "vmware")
+ALLOWED_TYPES = ("ping", "http", "host", "snmp", "service", "vmware", "ilo")
 ALLOWED_SNMP_TRANSPORTS = ("mock", "pysnmp")
 ALLOWED_VMWARE_KINDS = ("vm", "host")
 
@@ -34,6 +35,10 @@ DEFAULT_TARGETS = [
 
 def validate_target(raw: dict) -> dict:
     """Normalize + validate a target payload (from API or TOML). Raises ValueError."""
+    if raw.get("name") is None:
+        raise ValueError("Target 'name' is required.")
+    if "address" in raw and raw.get("address") is None:
+        raise ValueError("Target 'address' cannot be null.")
     name = str(raw.get("name", "")).strip()
     kind = raw.get("type")
     address = str(raw.get("address", "")).strip()
@@ -108,6 +113,26 @@ def validate_target(raw: dict) -> dict:
         if not 1 <= port <= 65535:
             raise ValueError("Service port must be between 1 and 65535.")
         cleaned["port"] = port
+    if kind == "ilo":
+        transport = raw.get("transport") or "redfish"
+        if transport not in ALLOWED_TRANSPORTS:
+            raise ValueError(f"iLO transport must be one of: {', '.join(ALLOWED_TRANSPORTS)}.")
+        host, port = normalize_host(address, raw.get("port"))
+        username = str(raw.get("username") or "").strip()
+        password = str(raw.get("password") or "")
+        if len(username) > 200:
+            raise ValueError("iLO username must be at most 200 characters.")
+        if len(password) > 1024:
+            raise ValueError("iLO password must be at most 1024 characters.")
+        if transport == "redfish" and not username:
+            raise ValueError("iLO Redfish needs a username with read-only access.")
+        if transport == "redfish" and not password:
+            raise ValueError("iLO Redfish needs a password.")
+        cleaned.update(
+            address=host, transport=transport, port=port, username=username,
+            password=password, tls_pin=clean_pin(raw.get("tls_pin")),
+            timeout=clean_timeout(raw.get("timeout", 5)),
+        )
     if kind == "vmware":
         # A hypervisor object has no address the poller can reach on its own: `address`
         # is the ESXi/vCenter endpoint that owns it, and the object is read through that

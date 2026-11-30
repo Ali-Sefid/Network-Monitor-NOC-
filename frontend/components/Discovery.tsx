@@ -10,7 +10,7 @@ import {
   cancelCDP, cancelDeepScan, cancelDiscovery, cancelLLDP, clearCDP, clearDiscovered, clearLLDP, createTarget,
   deleteDiscovered, fetchDiscovery, fetchTopology, importNeighbors, restoreCDP, restoreDiscovered, restoreLLDP,
   startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
-  type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanRecord, type ScanState, type TopoNode,
+  type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanRecord, type ScanState, type TopoGraph,
 } from "@/lib/api";
 import { MAX_NEIGHBOR_DEVICES, addresses, cidrProblem, containsAddress, isPrivateCidr, parseCidr } from "@/lib/cidr";
 import { download } from "@/lib/topology";
@@ -138,7 +138,7 @@ export default function Discovery({
   const [lldpSelected, setLldpSelected] = useState<Set<number>>(new Set());
   const [confirmClearCdp, setConfirmClearCdp] = useState(false);
   const [confirmClearLldp, setConfirmClearLldp] = useState(false);
-  const [mapNodes, setMapNodes] = useState<TopoNode[]>([]);
+  const [mapGraph, setMapGraph] = useState<TopoGraph>({ nodes: [], links: [] });
   const [mapBusy, setMapBusy] = useState<Protocol | null>(null);
   const [historyKey, setHistoryKey] = useState(0);
   const [flashId, setFlashId] = useState<number | null>(null);
@@ -148,24 +148,29 @@ export default function Discovery({
   // Which neighbors are already drawn on the topology map, so a row can show
   // "On map" instead of offering to add a duplicate.
   const loadMap = useCallback(async () => {
-    try { setMapNodes((await fetchTopology()).nodes); } catch { /* the map is optional context */ }
+    try { setMapGraph(await fetchTopology()); } catch { /* the map is optional context */ }
   }, []);
 
   useEffect(() => { if (open) loadMap(); }, [open, loadMap]);
 
-  const mappedKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const n of mapNodes) {
-      if (n.address) keys.add(`ip:${n.address.trim().toLowerCase()}`);
-      keys.add(`name:${n.label.trim().toLowerCase()}`);
-    }
-    return keys;
-  }, [mapNodes]);
+  const neighborNode = useCallback((n: Neighbor) => {
+    const ip = (n.neighbor_ip || "").trim().toLowerCase();
+    const name = n.neighbor_device.trim().toLowerCase();
+    return mapGraph.nodes.find((node) =>
+      (!!ip && (node.address ?? "").trim().toLowerCase() === ip) || node.label.trim().toLowerCase() === name) ?? null;
+  }, [mapGraph.nodes]);
 
   const isMapped = useCallback((n: Neighbor) => {
-    const ip = (n.neighbor_ip || "").trim().toLowerCase();
-    return (!!ip && mappedKeys.has(`ip:${ip}`)) || mappedKeys.has(`name:${n.neighbor_device.trim().toLowerCase()}`);
-  }, [mappedKeys]);
+    const neighbor = neighborNode(n);
+    if (!neighbor) return false;
+    const device = n.device.trim().toLowerCase();
+    const hub = mapGraph.nodes.find((node) =>
+      (node.address ?? "").trim().toLowerCase() === device || node.label.trim().toLowerCase() === device);
+    if (!hub) return false;
+    return mapGraph.links.some((link) =>
+      (link.source === hub.id && link.target === neighbor.id)
+      || (link.source === neighbor.id && link.target === hub.id));
+  }, [mapGraph, neighborNode]);
 
   const load = useCallback(async () => {
     try {
@@ -235,7 +240,7 @@ export default function Discovery({
 
   // Authorization and target selection are per-range: never let a stale opt-in
   // or a host list belonging to another network carry over.
-  useEffect(() => { setAllowPublic(false); setError(null); setDeepScope("range"); }, [cidr]);
+  useEffect(() => { setAllowPublic(false); setAuthorized(false); setError(null); setDeepScope("range"); }, [cidr]);
 
   const running = scan?.status === "running";
   const deepRunning = deepScan?.status === "running";
@@ -249,8 +254,8 @@ export default function Discovery({
   const lldpGroups = useMemo(() => groupByDevice(lldpNeighbors), [lldpNeighbors]);
 
   // A public opt-in belongs to one range only — never carry it to the next.
-  useEffect(() => { setCdpAllowPublic(false); }, [cdpDevice]);
-  useEffect(() => { setLldpAllowPublic(false); }, [lldpDevice]);
+  useEffect(() => { setCdpAllowPublic(false); setCdpAuthorized(false); }, [cdpDevice]);
+  useEffect(() => { setLldpAllowPublic(false); setLldpAuthorized(false); }, [lldpDevice]);
 
   const start = async () => {
     setBusy(true); setError(null);
@@ -316,7 +321,11 @@ export default function Discovery({
   };
 
   const cancelDeep = async () => {
-    try { await cancelDeepScan(); await load(); notify("Deep scan cancelled", "info"); }
+    try {
+      const s = await cancelDeepScan();
+      await load();
+      notify(s ? "Deep scan cancelled" : "No deep scan was running to cancel", "info");
+    }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 
@@ -335,7 +344,11 @@ export default function Discovery({
   };
 
   const cancelCdp = async () => {
-    try { await cancelCDP(); await load(); notify("CDP query cancelled", "info"); }
+    try {
+      const s = await cancelCDP();
+      await load();
+      notify(s ? "CDP query cancelled" : "No CDP query was running to cancel", "info");
+    }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 
@@ -354,7 +367,11 @@ export default function Discovery({
   };
 
   const cancelLldp = async () => {
-    try { await cancelLLDP(); await load(); notify("LLDP query cancelled", "info"); }
+    try {
+      const s = await cancelLLDP();
+      await load();
+      notify(s ? "LLDP query cancelled" : "No LLDP query was running to cancel", "info");
+    }
     catch (e) { setError(e instanceof Error ? e.message : "Cancel failed"); }
   };
 
@@ -435,12 +452,13 @@ export default function Discovery({
     const label = protocol.toUpperCase();
     try {
       const res = await importNeighbors(protocol, rows.map((r) => r.id));
-      setMapNodes(res.graph.nodes);
+      setMapGraph(res.graph);
       if (protocol === "cdp") setCdpSelected(new Set()); else setLldpSelected(new Set());
-      const msg = res.nodes_added
+      const changed = res.nodes_added > 0 || res.links_added > 0;
+      const msg = changed
         ? `${label}: ${plural(res.nodes_added, "device")} and ${plural(res.links_added, "link")} added to the map`
         : `${label}: already on the map — ${plural(res.already_present, "neighbor")} matched`;
-      notify(msg, res.nodes_added ? "success" : "info", { label: "View map", onClick: openMap });
+      notify(msg, changed ? "success" : "info", { label: "View map", onClick: openMap });
     } catch (e) {
       notify(e instanceof Error ? e.message : `Could not add the ${label} neighbors to the map`, "error");
     } finally { setMapBusy(null); }
@@ -855,8 +873,9 @@ export default function Discovery({
                               </button>
                             ) : (
                               <button className="btn small ghost nb-add" onClick={() => addToMap("cdp", [n])} disabled={mapBusy !== null}
-                                title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
-                                <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
+                                title={neighborNode(n) ? `Add the missing link to ${n.neighbor_device}` : `Add ${n.neighbor_device} to the topology map`}
+                                aria-label={neighborNode(n) ? `Add link to ${n.neighbor_device}` : `Add ${n.neighbor_device} to the topology map`}>
+                                <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">{neighborNode(n) ? "Add " : "Add to "}</span>{neighborNode(n) ? "link" : "Map"}</span>
                               </button>
                             )}
                           </span>
@@ -1016,8 +1035,9 @@ export default function Discovery({
                               </button>
                             ) : (
                               <button className="btn small ghost nb-add" onClick={() => addToMap("lldp", [n])} disabled={mapBusy !== null}
-                                title={`Add ${n.neighbor_device} to the topology map`} aria-label={`Add ${n.neighbor_device} to the topology map`}>
-                                <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">Add to </span>Map</span>
+                                title={neighborNode(n) ? `Add the missing link to ${n.neighbor_device}` : `Add ${n.neighbor_device} to the topology map`}
+                                aria-label={neighborNode(n) ? `Add link to ${n.neighbor_device}` : `Add ${n.neighbor_device} to the topology map`}>
+                                <Icon name="plus" size={14} /><span className="nb-label"><span className="nb-pre">{neighborNode(n) ? "Add " : "Add to "}</span>{neighborNode(n) ? "link" : "Map"}</span>
                               </button>
                             )}
                           </span>
