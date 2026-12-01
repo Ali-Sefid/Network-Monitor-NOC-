@@ -33,6 +33,41 @@ DEFAULT_TARGETS = [
 ]
 
 
+def _clean_snmp_credentials(raw: dict, cleaned: dict) -> None:
+    """Protocol + read-only credentials, shared by snmp targets and iLO-over-SNMP."""
+    protocol = raw.get("protocol") or "v2c"
+    if protocol not in SNMP_PROTOCOLS:
+        raise ValueError(f"SNMP protocol must be one of: {', '.join(SNMP_PROTOCOLS)}.")
+    cleaned["protocol"] = protocol
+
+    if protocol == "v3":
+        user = str(raw.get("v3_user") or "").strip()
+        if not user:
+            raise ValueError("SNMPv3 needs a security username (v3_user).")
+        cleaned["v3_user"] = user
+        auth = raw.get("v3_auth_protocol") or "none"
+        priv = raw.get("v3_priv_protocol") or "none"
+        if auth not in AUTH_PROTOCOLS:
+            raise ValueError(f"SNMPv3 auth protocol must be one of: {', '.join(AUTH_PROTOCOLS)}.")
+        if priv not in PRIV_PROTOCOLS:
+            raise ValueError(f"SNMPv3 privacy protocol must be one of: {', '.join(PRIV_PROTOCOLS)}.")
+        if priv != "none" and auth == "none":
+            raise ValueError("SNMPv3 privacy requires authentication — pick an auth protocol first.")
+        cleaned["v3_auth_protocol"] = auth
+        cleaned["v3_priv_protocol"] = priv
+        for field, label, needed in (
+            ("v3_auth_key", "authentication", auth != "none"),
+            ("v3_priv_key", "privacy", priv != "none"),
+        ):
+            value = str(raw.get(field) or "")
+            if needed:
+                if len(value) < 8:
+                    raise ValueError(f"SNMPv3 {label} key must be at least 8 characters.")
+                cleaned[field] = value
+    elif raw.get("community"):
+        cleaned["community"] = str(raw["community"])
+
+
 def validate_target(raw: dict) -> dict:
     """Normalize + validate a target payload (from API or TOML). Raises ValueError."""
     if raw.get("name") is None:
@@ -58,37 +93,7 @@ def validate_target(raw: dict) -> dict:
             raise ValueError(f"SNMP transport must be one of: {', '.join(ALLOWED_SNMP_TRANSPORTS)}.")
         cleaned["transport"] = transport
 
-        protocol = raw.get("protocol") or "v2c"
-        if protocol not in SNMP_PROTOCOLS:
-            raise ValueError(f"SNMP protocol must be one of: {', '.join(SNMP_PROTOCOLS)}.")
-        cleaned["protocol"] = protocol
-
-        if protocol == "v3":
-            user = str(raw.get("v3_user") or "").strip()
-            if not user:
-                raise ValueError("SNMPv3 needs a security username (v3_user).")
-            cleaned["v3_user"] = user
-            auth = raw.get("v3_auth_protocol") or "none"
-            priv = raw.get("v3_priv_protocol") or "none"
-            if auth not in AUTH_PROTOCOLS:
-                raise ValueError(f"SNMPv3 auth protocol must be one of: {', '.join(AUTH_PROTOCOLS)}.")
-            if priv not in PRIV_PROTOCOLS:
-                raise ValueError(f"SNMPv3 privacy protocol must be one of: {', '.join(PRIV_PROTOCOLS)}.")
-            if priv != "none" and auth == "none":
-                raise ValueError("SNMPv3 privacy requires authentication — pick an auth protocol first.")
-            cleaned["v3_auth_protocol"] = auth
-            cleaned["v3_priv_protocol"] = priv
-            for field, label, needed in (
-                ("v3_auth_key", "authentication", auth != "none"),
-                ("v3_priv_key", "privacy", priv != "none"),
-            ):
-                value = str(raw.get(field) or "")
-                if needed:
-                    if len(value) < 8:
-                        raise ValueError(f"SNMPv3 {label} key must be at least 8 characters.")
-                    cleaned[field] = value
-        elif raw.get("community"):
-            cleaned["community"] = str(raw["community"])
+        _clean_snmp_credentials(raw, cleaned)
 
         port_raw = raw.get("port")
         if port_raw not in (None, ""):
@@ -117,7 +122,10 @@ def validate_target(raw: dict) -> dict:
         transport = raw.get("transport") or "redfish"
         if transport not in ALLOWED_TRANSPORTS:
             raise ValueError(f"iLO transport must be one of: {', '.join(ALLOWED_TRANSPORTS)}.")
-        host, port = normalize_host(address, raw.get("port"))
+        port_raw = raw.get("port")
+        if port_raw in (None, ""):
+            port_raw = 161 if transport == "snmp" else None
+        host, port = normalize_host(address, port_raw)
         username = str(raw.get("username") or "").strip()
         password = str(raw.get("password") or "")
         if len(username) > 200:
@@ -133,6 +141,9 @@ def validate_target(raw: dict) -> dict:
             password=password, tls_pin=clean_pin(raw.get("tls_pin")),
             timeout=clean_timeout(raw.get("timeout", 5)),
         )
+        if transport == "snmp":
+            # Read-only SNMP credentials, exactly as a snmp target stores them.
+            _clean_snmp_credentials(raw, cleaned)
     if kind == "vmware":
         # A hypervisor object has no address the poller can reach on its own: `address`
         # is the ESXi/vCenter endpoint that owns it, and the object is read through that

@@ -1122,6 +1122,19 @@ button { font-family: inherit; }
 .dis-deep-auth { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
 .dis-deep-auth input { width: 15px; height: 15px; accent-color: var(--green); cursor: pointer; }
 
+/* --- HPE iLO discovery (read-only SNMP HPE MIBs / Redfish REST) --- */
+.dis-ilo { background: linear-gradient(158deg, rgba(52,211,153,0.07), rgba(251,191,36,0.04)); border-color: rgba(52,211,153,0.22); }
+.ilo-ico { color: var(--green); background: rgba(52,211,153,0.14); border-color: rgba(52,211,153,0.3); }
+.ilo-badge { color: var(--green); background: rgba(52,211,153,0.14); border-color: rgba(52,211,153,0.3); }
+.dis-ilo-approach { display: flex; gap: 6px; flex-shrink: 0; }
+.ilo-opts { grid-template-columns: 1fr 1fr; }
+.ilo-cert-field { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 7px; align-items: flex-start; }
+.ilo-cert-field .input { width: 100%; }
+.dis-mode.redfish { color: var(--green); background: rgba(52,211,153,0.12); border: 1px solid rgba(52,211,153,0.28); }
+.dis-ilo-result { margin-top: 14px; }
+.dis-ilo-result .dis-results-head { margin-bottom: 10px; }
+.dis-ilo-result .ilo-facts { margin-top: 0; }
+
 /* --- CDP neighbor discovery (read-only SNMP CISCO-CDP-MIB) --- */
 .dis-cdp { background: linear-gradient(158deg, rgba(34,211,238,0.07), rgba(52,211,153,0.04)); border-color: rgba(34,211,238,0.22); }
 .cdp-ico { color: var(--cyan); background: rgba(34,211,238,0.14); border-color: rgba(34,211,238,0.3); }

@@ -12,46 +12,18 @@
 #             transport = "mock" for the simulated server, or "redfish" for real iLO.
 #             Inspect and pin the certificate in Manage before using real credentials.
 #
-# Real-world ideas for your company/lab:
-#   - your default gateway / router LAN IP
-#   - a managed switch management IP
-#   - an internal server (web app, file server, AD controller)
+# This project starts with an empty board: targets are added in the dashboard
+# (Manage > Targets), which writes them to the database.
+#
+# Keep the `targets = []` line below. Without the key present, app/targets.py falls
+# back to its built-in demo defaults and re-seeds them the first time the database is
+# empty, so the sample devices would come back on the next clean install.
+targets = []
 
-[[targets]]
-name = "Cloudflare DNS"
-type = "ping"
-address = "1.1.1.1"
-
-[[targets]]
-name = "Google DNS"
-type = "ping"
-address = "8.8.8.8"
-
-[[targets]]
-name = "Example HTTPS"
-type = "http"
-address = "https://example.com"
-
-[[targets]]
-name = "This machine"
-type = "host"
-address = "localhost"
-
-# Simulated SNMP switch — practice without hardware.
-[[targets]]
-name = "Core Switch (SNMP)"
-type = "snmp"
-address = "mock-core-sw"
-transport = "mock"
-
-# Real SNMP device — uncomment, set the IP and a READ-ONLY community string.
-# [[targets]]
-# name = "Office Switch"
-# type = "snmp"
-# address = "192.168.1.2"
-# transport = "pysnmp"
-# community = "public"
-# port = 161
+# --- Adding targets by hand ---
+# To seed a fresh install from this file instead, delete the `targets = []` line and
+# use [[targets]] blocks. The file only seeds while the database has no targets;
+# afterwards the database is the source of truth and edits here are ignored.
 
 # Read-only HPE iLO — prefer Manage > Targets so certificate inspection can save the pin.
 # [[targets]]

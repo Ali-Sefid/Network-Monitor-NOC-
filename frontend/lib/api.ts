@@ -80,7 +80,7 @@ export interface VmwareExtra {
 
 export interface IloExtra {
   kind: "ilo";
-  mode?: "mock" | "redfish";
+  mode?: "mock" | "redfish" | "snmp";
   health?: string;
   health_rollup?: string;
   power_state?: string;
@@ -94,14 +94,23 @@ export interface IloExtra {
   cpu_count?: number | null;
   cpu_core_count?: number | null;
   cpu_thread_count?: number | null;
+  cpu_max_speed_mhz?: number | null;
+  cpu_status?: string[];
   memory_total_gib?: number | null;
   max_temperature_c?: number | null;
   inlet_temperature_c?: number | null;
+  temperatures?: { locale: string; location: string; celsius: number; condition: string }[];
   fan_count?: number | null;
   healthy_fan_count?: number | null;
   max_fan_percent?: number | null;
+  fans?: { location: string; condition: string; rpm: number | null }[];
   power_watts?: number | null;
   power_capacity_watts?: number | null;
+  power_supplies?: { condition: string; capacity_watts: number | null; used_watts: number | null }[];
+  host_os?: string;
+  host_os_version?: string;
+  sys_descr?: string;
+  uptime_seconds?: number | null;
   redfish_version?: string;
   warnings?: string[];
   error?: string;
@@ -145,7 +154,7 @@ export interface VmwareConfig {
 }
 
 export interface IloConfig {
-  transport?: "mock" | "redfish";
+  transport?: "mock" | "redfish" | "snmp";
   username?: string;
   password?: string;
   port?: number;
@@ -157,7 +166,7 @@ export interface Target extends Omit<SnmpConfig, "transport">, VmwareConfig, Omi
   name: string;
   type: TargetType;
   address: string;
-  transport?: "mock" | "pysnmp" | "redfish";
+  transport?: "mock" | "pysnmp" | "redfish" | "snmp";
   community_set?: boolean;
   v3_auth_key_set?: boolean;
   v3_priv_key_set?: boolean;
@@ -169,7 +178,7 @@ export interface TargetInput extends Omit<SnmpConfig, "transport">, VmwareConfig
   name: string;
   type: TargetType;
   address: string;
-  transport?: "mock" | "pysnmp" | "redfish";
+  transport?: "mock" | "pysnmp" | "redfish" | "snmp";
 }
 
 export interface RuntimeSettings {
@@ -285,6 +294,40 @@ export interface IloCertificate {
 
 export const inspectIloCertificate = (address: string, port = 443, timeout = 5) =>
   send<IloCertificate>("POST", "/api/targets/ilo/certificate", { address, port, timeout });
+
+export interface IloProbeInput {
+  device: string;
+  approach: "snmp" | "redfish";
+  community?: string;
+  protocol?: SnmpProtocol;
+  v3_user?: string;
+  v3_auth_protocol?: SnmpAuthProtocol;
+  v3_auth_key?: string;
+  v3_priv_protocol?: SnmpPrivProtocol;
+  v3_priv_key?: string;
+  port?: number;
+  username?: string;
+  password?: string;
+  tls_pin?: string;
+  mock?: boolean;
+  timeout?: number;
+  allow_public?: boolean;
+}
+
+export interface IloProbeResult {
+  device: string;
+  approach: "snmp" | "redfish";
+  mock: boolean;
+  up: boolean;
+  latency_ms: number | null;
+  cpu: number | null;
+  mem: number | null;
+  extra: IloExtra | null;
+}
+
+/** Read one iLO without saving anything; promote with createTarget afterwards. */
+export const probeIlo = (p: IloProbeInput) =>
+  send<IloProbeResult>("POST", "/api/discovery/ilo", p);
 
 export const createTarget = (t: TargetInput) => send<Target>("POST", "/api/targets", t);
 export const updateTarget = (name: string, t: TargetInput) =>

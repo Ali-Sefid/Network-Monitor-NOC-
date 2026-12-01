@@ -16,7 +16,7 @@ DEFAULT_PORT = 443
 MAX_TIMEOUT = 30
 MAX_REDIRECTS = 3
 REDIRECTS = {301, 302, 303, 307, 308}
-ALLOWED_TRANSPORTS = ("redfish", "mock")
+ALLOWED_TRANSPORTS = ("redfish", "mock", "snmp")
 
 
 class ILOError(Exception):
@@ -443,7 +443,11 @@ async def collect(target: dict, *, transport: httpx.AsyncBaseTransport | None = 
     try:
         if mode not in ALLOWED_TRANSPORTS:
             raise ILOError("config", f"Unknown iLO transport '{mode}'.",
-                           "Use the Redfish or mock transport.")
+                           "Use the Redfish, SNMP or mock transport.")
+        if mode == "snmp":
+            # Local import: ilo_snmp imports this module's helpers.
+            from . import ilo_snmp
+            return await ilo_snmp.collect(target)
         host, port = normalize_host(target.get("address"), target.get("port"))
         timeout = clean_timeout(target.get("timeout", 5))
         deadline = start + timeout

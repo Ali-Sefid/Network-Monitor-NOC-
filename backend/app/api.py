@@ -3,6 +3,7 @@
 Targets and settings are stored in the database and editable at runtime, so the
 monitor can be reconfigured for any company from the UI without a restart.
 """
+import asyncio
 import json
 import math
 import threading
@@ -210,6 +211,10 @@ def update_target(name: str, payload: dict):
         # A blank password keeps the stored credential; an empty pin still clears it.
         if body.get("password") in (None, "") and existing.get("password"):
             body["password"] = existing["password"]
+        if (body.get("transport") or existing.get("transport")) == "snmp":
+            for field in SNMP_CONFIG:
+                if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
+                    body[field] = existing[field]
     try:
         target = validate_target(body)
     except (ValueError, TypeError) as exc:
@@ -517,6 +522,67 @@ def cancel_deep_scan():
 @router.get("/discovery/deepscan")
 def get_deep_scan():
     return {"deep_scan": nmap_scan.status(), "nmap_available": nmap_scan.nmap_available()}
+
+
+# --- iLO device discovery (one management controller, read only) ---
+# Two approaches: HPE enterprise MIBs over SNMP, or Redfish over HTTPS. Both are
+# GET-only; nothing is saved until the operator promotes the device to a target.
+
+class IloProbePayload(BaseModel):
+    device: str
+    approach: str = "snmp"
+    community: str | None = None
+    protocol: str | None = None
+    v3_user: str | None = None
+    v3_auth_protocol: str | None = None
+    v3_auth_key: str | None = None
+    v3_priv_protocol: str | None = None
+    v3_priv_key: str | None = None
+    port: int | None = None
+    username: str | None = None
+    password: str | None = None
+    tls_pin: str | None = None
+    mock: bool = False
+    timeout: int | None = None
+    allow_public: bool = False
+
+
+@router.post("/discovery/ilo")
+async def probe_ilo(payload: IloProbePayload):
+    approach = (payload.approach or "snmp").strip().lower()
+    if approach not in ("snmp", "redfish"):
+        raise HTTPException(status_code=422, detail="iLO approach must be 'snmp' or 'redfish'.")
+    spec = (payload.device or "").strip()
+    try:
+        hosts = discovery.parse_network(spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if len(hosts) != 1:
+        raise HTTPException(status_code=422,
+                            detail="iLO discovery reads one management address at a time.")
+    if not payload.allow_public and not discovery.spec_is_private(spec):
+        raise HTTPException(
+            status_code=422,
+            detail=f"{discovery.spec_label(spec)} is not a private range. Only query devices you "
+                   "manage — tick 'allow public range' if you are authorized to query it.")
+    target = {
+        "name": f"ilo-probe-{spec}", "type": "ilo", "address": spec,
+        "transport": "mock" if payload.mock else approach,
+        "port": payload.port, "timeout": payload.timeout or 8,
+        "community": payload.community or "", "protocol": payload.protocol or "v2c",
+        "v3_user": payload.v3_user or "", "v3_auth_protocol": payload.v3_auth_protocol or "none",
+        "v3_auth_key": payload.v3_auth_key or "", "v3_priv_protocol": payload.v3_priv_protocol or "none",
+        "v3_priv_key": payload.v3_priv_key or "",
+        "username": payload.username or "", "password": payload.password or "",
+        "tls_pin": payload.tls_pin or "",
+    }
+    try:
+        target = validate_target(target)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    # poll_target owns an asyncio.run, so it must not run on the API's loop.
+    result = await asyncio.to_thread(ilo.poll_target, target)
+    return {"device": spec, "approach": approach, "mock": payload.mock, **result}
 
 
 # --- CDP neighbor discovery (read-only SNMP CISCO-CDP-MIB query of a device or range) ---

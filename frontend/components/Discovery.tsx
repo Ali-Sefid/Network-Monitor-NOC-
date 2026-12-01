@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/components/Icon";
 import Hypervisor from "@/components/Hypervisor";
+import IloDiscovery from "@/components/IloDiscovery";
 import SavedRanges from "@/components/SavedRanges";
 import SweepHistory from "@/components/SweepHistory";
 import type { Notify } from "@/components/Toast";
@@ -1169,6 +1170,7 @@ export default function Discovery({
           )}
 
           <Hypervisor notify={notify} onChanged={onChanged} />
+          <IloDiscovery notify={notify} onChanged={onChanged} />
         </div>
       </div>
     </div>

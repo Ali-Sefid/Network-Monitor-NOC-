@@ -10,7 +10,9 @@ import {
 import Icon, { TYPE_ICON } from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 
-const TYPES: TargetType[] = ["ping", "http", "host", "snmp", "service", "ilo"];
+// iLO and hypervisor devices are added from Discover, not here; they stay editable
+// once they exist so credentials and the TLS pin can still be changed.
+const TYPES: TargetType[] = ["ping", "http", "host", "snmp", "service"];
 const BLANK: TargetInput = { name: "", type: "ping", address: "", transport: "pysnmp", protocol: "v2c" };
 
 const PROTOCOL_HINT: Record<SnmpProtocol, string> = {
@@ -157,6 +159,8 @@ export default function TargetManager({
   const oidFields = customOn || Boolean(form.cpu_oid?.trim() || form.mem_oid?.trim());
   // A hypervisor target is inventory-derived: its vSphere identity is not typed by hand.
   const isHv = form.type === "vmware";
+  // An iLO target is added from Discover; here it is only ever edited.
+  const isIlo = form.type === "ilo";
 
   const startEdit = (t: Target) => {
     setEditing(t.name);
@@ -321,7 +325,7 @@ export default function TargetManager({
               <div className="form-grid">
                 <div className="field">
                   <label htmlFor="tm-type">Type</label>
-                  <select id="tm-type" className="select" value={form.type} disabled={isHv}
+                  <select id="tm-type" className="select" value={form.type} disabled={isHv || isIlo}
                     onChange={(e) => {
                     const type = e.target.value as TargetType;
                     set({
@@ -333,6 +337,7 @@ export default function TargetManager({
                   }}>
                     {TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
                     {isHv && <option value="vmware">vmware (hypervisor)</option>}
+                    {isIlo && <option value="ilo">ilo (management controller)</option>}
                   </select>
                 </div>
                 <div className="field">
@@ -370,22 +375,26 @@ export default function TargetManager({
                   <div className="form-grid">
                     <div className="field">
                       <label htmlFor="tm-ilo-transport">Transport</label>
-                      <select id="tm-ilo-transport" className="select" value={form.transport === "mock" ? "mock" : "redfish"}
-                        onChange={(e) => set({ transport: e.target.value as "mock" | "redfish" })}>
+                      <select id="tm-ilo-transport" className="select" value={form.transport === "mock" ? "mock" : form.transport === "snmp" ? "snmp" : "redfish"}
+                        onChange={(e) => set({ transport: e.target.value as "mock" | "redfish" | "snmp", port: e.target.value === "snmp" ? 161 : 443 })}>
                         <option value="redfish">Redfish (real iLO)</option>
+                        <option value="snmp">SNMP (HPE MIBs)</option>
                         <option value="mock">mock (simulated)</option>
                       </select>
                     </div>
                     <div className="field">
-                      <label htmlFor="tm-ilo-port">HTTPS port</label>
-                      <input id="tm-ilo-port" className="input" type="number" min={1} max={65535} value={form.port ?? 443}
+                      <label htmlFor="tm-ilo-port">{form.transport === "snmp" ? "SNMP UDP port" : "HTTPS port"}</label>
+                      <input id="tm-ilo-port" className="input" type="number" min={1} max={65535} value={form.port ?? (form.transport === "snmp" ? 161 : 443)}
                         onChange={(e) => set({ port: Number(e.target.value) })} />
                     </div>
+                    {form.transport !== "snmp" && (
                     <div className="field">
                       <label htmlFor="tm-ilo-user">iLO username</label>
                       <input id="tm-ilo-user" className="input" value={form.username ?? ""} onChange={(e) => set({ username: e.target.value })}
                         placeholder="e.g. noc-monitor" autoComplete="off" />
                     </div>
+                    )}
+                    {form.transport !== "snmp" && (
                     <div className="field">
                       <label htmlFor="tm-ilo-password">iLO password</label>
                       <input id="tm-ilo-password" className="input" type="password" value={form.password ?? ""}
@@ -393,6 +402,7 @@ export default function TargetManager({
                         placeholder={passwordStored ? "stored — leave blank to keep" : "read-only account password"} />
                       {passwordStored && <p className="hint-text"><Icon name="shield-check" size={14} />Stored, never sent back. Blank keeps it.</p>}
                     </div>
+                    )}
                     <div className="field">
                       <label htmlFor="tm-ilo-timeout">Timeout (seconds)</label>
                       <input id="tm-ilo-timeout" className="input" type="number" min={1} max={30} value={form.timeout ?? 5}
@@ -402,7 +412,63 @@ export default function TargetManager({
                   {form.transport === "mock" && (
                     <p className="hint-text"><Icon name="info" size={14} />The mock transport simulates an HPE server. Address, credentials and TLS pin are stored but no network connection is made.</p>
                   )}
-                  {form.transport !== "mock" && (
+                  {form.transport === "snmp" && (
+                    <div className="snmp-form ilo-snmp">
+                      <div className="field full">
+                        <label htmlFor="tm-ilo-snmp-protocol">Protocol version</label>
+                        <select id="tm-ilo-snmp-protocol" className="select" value={protocol} onChange={(e) => set({ protocol: e.target.value as SnmpProtocol })}>
+                          {SNMP_PROTOCOLS.map((p) => <option key={p} value={p}>{p === "v2c" ? "v2c — recommended" : p}</option>)}
+                        </select>
+                        <p className="hint-text"><Icon name="info" size={14} />iLO does not implement HOST-RESOURCES-MIB; CPU/memory are read from the HPE enterprise MIBs (read-only GET/walk).</p>
+                      </div>
+                      {protocol !== "v3" ? (
+                        <div className="field">
+                          <label htmlFor="tm-ilo-snmp-community">Community (read-only)</label>
+                          <input id="tm-ilo-snmp-community" className="input" type="password" value={form.community ?? ""} onChange={(e) => set({ community: e.target.value })}
+                            placeholder={communityStored ? "stored — leave blank to keep" : "public"} autoComplete="new-password" />
+                          {communityStored && <p className="hint-text"><Icon name="info" size={14} />Stored, never sent back. Blank keeps it.</p>}
+                        </div>
+                      ) : (
+                        <div className="snmp-v3">
+                          <div className="field">
+                            <label htmlFor="tm-ilo-snmp-v3-user">Security username</label>
+                            <input id="tm-ilo-snmp-v3-user" className="input" value={form.v3_user ?? ""} onChange={(e) => set({ v3_user: e.target.value })} autoComplete="off" />
+                          </div>
+                          <div className="form-grid">
+                            <div className="field">
+                              <label htmlFor="tm-ilo-snmp-v3-auth">Authentication</label>
+                              <select id="tm-ilo-snmp-v3-auth" className="select" value={authProtocol} onChange={(e) => set({ v3_auth_protocol: e.target.value as SnmpAuthProtocol })}>
+                                {SNMP_AUTH_PROTOCOLS.map((p) => <option key={p} value={p}>{AUTH_LABEL[p]}</option>)}
+                              </select>
+                            </div>
+                            <div className="field">
+                              <label htmlFor="tm-ilo-snmp-v3-priv">Privacy (encryption)</label>
+                              <select id="tm-ilo-snmp-v3-priv" className="select" value={privProtocol} onChange={(e) => set({ v3_priv_protocol: e.target.value as SnmpPrivProtocol })}>
+                                {SNMP_PRIV_PROTOCOLS.map((p) => <option key={p} value={p}>{PRIV_LABEL[p]}</option>)}
+                              </select>
+                            </div>
+                            {authProtocol !== "none" && (
+                              <div className="field">
+                                <label htmlFor="tm-ilo-snmp-v3-auth-key">Auth key</label>
+                                <input id="tm-ilo-snmp-v3-auth-key" className="input" type="password" value={form.v3_auth_key ?? ""}
+                                  onChange={(e) => set({ v3_auth_key: e.target.value })} autoComplete="new-password"
+                                  placeholder={authKeyStored ? "stored — leave blank to keep" : "at least 8 characters"} />
+                              </div>
+                            )}
+                            {privProtocol !== "none" && (
+                              <div className="field">
+                                <label htmlFor="tm-ilo-snmp-v3-priv-key">Privacy key</label>
+                                <input id="tm-ilo-snmp-v3-priv-key" className="input" type="password" value={form.v3_priv_key ?? ""}
+                                  onChange={(e) => set({ v3_priv_key: e.target.value })} autoComplete="new-password"
+                                  placeholder={privKeyStored ? "stored — leave blank to keep" : "at least 8 characters"} />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {form.transport === "redfish" && (
                     <div className="ilo-tls">
                       <div className="ilo-tls-head">
                         <span className="f-ico"><Icon name="shield-check" size={16} /></span>
@@ -432,7 +498,7 @@ export default function TargetManager({
                       {certificateError && <p className="form-problem ilo-form-error"><Icon name="alert-triangle" size={14} />{certificateError}</p>}
                     </div>
                   )}
-                  <p className="hint-text"><Icon name="shield" size={14} />Read-only Redfish GETs only. This monitor never changes power state, resets hardware, or edits iLO/server configuration.</p>
+                  <p className="hint-text"><Icon name="shield" size={14} />{form.transport === "snmp" ? "Read-only SNMP GET/walk only (never SET). This monitor never changes power state, resets hardware, or edits iLO/server configuration." : "Read-only Redfish GETs only. This monitor never changes power state, resets hardware, or edits iLO/server configuration."}</p>
                 </div>
               )}
               {form.type === "snmp" && (

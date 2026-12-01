@@ -34,7 +34,9 @@ function rowsFor(x: IloExtra): Row[] {
   add("iLO firmware", x.ilo_firmware, true);
   add("CPU", x.cpu_model);
   add("CPU inventory", cpu);
+  add("CPU speed", x.cpu_max_speed_mhz != null ? `${(x.cpu_max_speed_mhz / 1000).toFixed(1)} GHz max` : null);
   add("Memory", x.memory_total_gib != null ? `${x.memory_total_gib.toFixed(0)} GiB` : null);
+  add("Host OS", [x.host_os, x.host_os_version].filter(Boolean).join(" ") || null);
   add("Max temperature", x.max_temperature_c != null ? `${x.max_temperature_c.toFixed(0)} °C` : null);
   add("Inlet temperature", x.inlet_temperature_c != null ? `${x.inlet_temperature_c.toFixed(0)} °C` : null);
   add("Fans", fans);
@@ -72,7 +74,7 @@ export default function IloFacts({ target }: { target: Target }) {
       <div className="ilo-facts-head">
         <Icon name="server" size={14} />
         HPE iLO
-        <span className="ilo-facts-src">{x.mode === "mock" ? "simulated Redfish" : target.address}</span>
+        <span className="ilo-facts-src">{x.mode === "mock" ? "simulated" : x.mode === "snmp" ? `SNMP · ${target.address}` : target.address}</span>
       </div>
       {critical}
       {problem}
