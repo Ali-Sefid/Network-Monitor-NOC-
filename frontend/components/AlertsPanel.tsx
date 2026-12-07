@@ -17,7 +17,7 @@ function kindIcon(kind: string): IconName {
 }
 
 export default function AlertsPanel({ active, recent }: { active: Alert[]; recent: Alert[] }) {
-  const [view, setView] = useState<"active" | "recent">(active.length > 0 ? "active" : "recent");
+  const [view, setView] = useState<"active" | "recent">("active");
   const items = view === "active" ? active : recent;
 
   return (
@@ -29,11 +29,11 @@ export default function AlertsPanel({ active, recent }: { active: Alert[]; recen
           </span>
           <h2>Alerts</h2>
         </div>
-        <div className="seg">
-          <button className={view === "active" ? "active" : ""} onClick={() => setView("active")}>
+        <div className="seg" role="group" aria-label="Alert view">
+          <button className={view === "active" ? "active" : ""} aria-pressed={view === "active"} onClick={() => setView("active")}>
             Active<span className="cnt">{active.length}</span>
           </button>
-          <button className={view === "recent" ? "active" : ""} onClick={() => setView("recent")}>
+          <button className={view === "recent" ? "active" : ""} aria-pressed={view === "recent"} onClick={() => setView("recent")}>
             Recent<span className="cnt">{recent.length}</span>
           </button>
         </div>

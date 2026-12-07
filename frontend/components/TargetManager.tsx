@@ -55,22 +55,22 @@ function targetProblem(f: TargetInput): string | null {
 /** Mirrors the backend rules so a bad credential is caught before the round trip. */
 function iloProblem(f: TargetInput, stored?: Target): string | null {
   if (f.type !== "ilo") return null;
-  const port = f.port ?? 443;
+  const port = f.port ?? (f.transport === "snmp" ? 161 : 443);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return "iLO port must be between 1 and 65535.";
   const timeout = f.timeout ?? 5;
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 30) return "iLO timeout must be between 1 and 30 seconds.";
   const pin = (f.tls_pin ?? "").trim().toLowerCase().replace(/^sha256:/, "").replace(/[:\s]/g, "");
   if (pin && !/^[0-9a-f]{64}$/.test(pin)) return "A TLS pin must be a SHA-256 fingerprint (64 hex digits).";
-  if (f.transport === "mock") return null;
+  if (f.transport === "mock" || f.transport === "snmp") return null;
   if (!f.username?.trim()) return "iLO Redfish needs a username with read-only access.";
   if (!f.password && !stored?.password_set) return "iLO Redfish needs a password.";
   return null;
 }
 
 function snmpProblem(f: TargetInput, stored?: Target): string | null {
-  if (f.type !== "snmp") return null;
+  if (f.type !== "snmp" && !(f.type === "ilo" && f.transport === "snmp")) return null;
   // The OIDs are stored (and normalized) even while the toggle is off.
-  for (const [label, value] of [["CPU", f.cpu_oid], ["Memory", f.mem_oid]] as const) {
+  for (const [label, value] of (f.type === "snmp" ? [["CPU", f.cpu_oid], ["Memory", f.mem_oid]] as const : [])) {
     const problem = oidProblem(value ?? "");
     if (problem) return `${label} monitoring OID — ${problem}`;
   }
@@ -79,10 +79,10 @@ function snmpProblem(f: TargetInput, stored?: Target): string | null {
   const auth = f.v3_auth_protocol ?? "none";
   const priv = f.v3_priv_protocol ?? "none";
   if (priv !== "none" && auth === "none") return "SNMPv3 privacy requires authentication — pick an auth protocol first.";
-  if (auth !== "none" && (f.v3_auth_key ?? "").length < 8 && !stored?.v3_auth_key_set) {
+  if (auth !== "none" && (f.v3_auth_key ? f.v3_auth_key.length < 8 : !stored?.v3_auth_key_set)) {
     return "The SNMPv3 authentication key must be at least 8 characters.";
   }
-  if (priv !== "none" && (f.v3_priv_key ?? "").length < 8 && !stored?.v3_priv_key_set) {
+  if (priv !== "none" && (f.v3_priv_key ? f.v3_priv_key.length < 8 : !stored?.v3_priv_key_set)) {
     return "The SNMPv3 privacy key must be at least 8 characters.";
   }
   return null;
@@ -94,6 +94,7 @@ export default function TargetManager({
      onRetarget: (oldName: string, newName?: string) => void; notify: Notify }) {
   const [tab, setTab] = useState<"targets" | "settings">("targets");
   const [form, setForm] = useState<TargetInput>(BLANK);
+  const [submitted, setSubmitted] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -120,7 +121,7 @@ export default function TargetManager({
     if (open) { setTab("targets"); setError(null); }
     else {
       certificateRequest.current += 1;
-      setForm(BLANK); setEditing(null); setConfirmDelete(null); setError(null);
+      setForm(BLANK); setEditing(null); setConfirmDelete(null); setError(null); setSubmitted(false);
       setCertificate(null); setCertificateError(null); setCertificateBusy(false);
     }
   }, [open]);
@@ -163,6 +164,7 @@ export default function TargetManager({
   const isIlo = form.type === "ilo";
 
   const startEdit = (t: Target) => {
+    setSubmitted(false);
     setEditing(t.name);
     setForm({
       name: t.name, type: t.type, address: t.address,
@@ -206,7 +208,10 @@ export default function TargetManager({
   };
 
   const save = async () => {
-    if (problem) { setError(problem); return; }
+    if (busy) return;
+    setSubmitted(true);
+    setError(null);
+    if (problem) return;
     setBusy(true); setError(null);
     try {
       const payload = { ...form, name: form.name.trim(), address: form.address.trim() };
@@ -216,7 +221,7 @@ export default function TargetManager({
         notify(`Updated “${payload.name}”`);
       }
       else { await createTarget(payload); notify(`Added “${payload.name}”`); }
-      setForm(BLANK); setEditing(null);
+      setForm(BLANK); setEditing(null); setSubmitted(false);
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
@@ -229,7 +234,7 @@ export default function TargetManager({
       await deleteTarget(name);
       onRetarget(name);
       setConfirmDelete(null);
-      if (editing === name) { setEditing(null); setForm(BLANK); }
+      if (editing === name) { setEditing(null); setForm(BLANK); setSubmitted(false); }
       onChanged();
       // The server keeps the deleted row and its samples, alerts and uptime hours for a
       // short while, so Restore gives the device back with its chart — no credentials have
@@ -316,7 +321,7 @@ export default function TargetManager({
               )}
             </div>
 
-            <div className="mgr-form">
+            <form className="mgr-form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
               <h3><span className="f-ico"><Icon name={editing ? "pencil" : "plus"} size={16} /></span>{editing ? `Edit: ${editing}` : "Add target"}</h3>
               <div className="field">
                 <label htmlFor="tm-name">Name</label>
@@ -621,14 +626,14 @@ export default function TargetManager({
                   </div>
                 </div>
               )}
-              {problem && <p className="form-problem"><Icon name="alert-triangle" size={14} />{problem}</p>}
+              {submitted && problem && <p className="form-problem" role="alert"><Icon name="alert-triangle" size={14} />{problem}</p>}
               <div className="form-actions">
-                <button className="btn" disabled={busy || !form.name || Boolean(problem)} onClick={save}>
+                <button type="submit" className="btn" disabled={busy}>
                   <Icon name={editing ? "check" : "plus"} size={16} />{editing ? "Save changes" : "Add target"}
                 </button>
-                {editing && <button className="btn ghost" onClick={() => { setEditing(null); setForm(BLANK); }}>Cancel</button>}
+                {editing && <button type="button" className="btn ghost" onClick={() => { setEditing(null); setForm(BLANK); setSubmitted(false); setError(null); }}>Cancel</button>}
               </div>
-            </div>
+            </form>
           </div>
         )}
 

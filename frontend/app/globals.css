@@ -817,7 +817,63 @@ button { font-family: inherit; }
    SHARED UTILITIES
    ============================================================ */
 .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.nav-right { flex-wrap: wrap; justify-content: flex-end; }
+/* Dashboard header and responsive controls */
+.dashboard-header {
+  position: relative; top: auto; display: grid; gap: 12px;
+  margin-bottom: 20px; padding: 14px 16px;
+  background: var(--bg-1); box-shadow: var(--shadow-sm);
+}
+.dashboard-identity, .dashboard-connection {
+  display: flex; align-items: center; gap: 12px; min-width: 0;
+}
+.dashboard-identity { justify-content: space-between; }
+.dashboard-header h1 { font-size: 23px; line-height: 1.15; }
+.dashboard-connection .live-pill { white-space: nowrap; }
+.dashboard-actions {
+  width: 100%; display: grid; gap: 8px; grid-template-columns: repeat(6, minmax(0, 1fr));
+  padding-top: 12px; border-top: 1px solid var(--stroke-2);
+}
+.dashboard-actions .btn { min-height: 44px; padding: 7px 8px; }
+.dashboard-shell .stat {
+  background: var(--bg-1); border-radius: var(--radius-sm); padding: 14px 16px;
+}
+.dashboard-shell .stat:hover { transform: none; }
+.dashboard-shell .stat .glow { opacity: 0.13; }
+.dashboard-shell .stat .foot, .dashboard-shell .search input::placeholder { color: var(--muted); }
+.dashboard-section-heading {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px;
+}
+.dashboard-section-heading h2, .dashboard-onboarding h2 { font-size: 19px; line-height: 1.25; }
+.dashboard-section-heading > span { color: var(--muted); font-variant-numeric: tabular-nums; }
+.dashboard-shell .search { min-height: 44px; min-width: min(100%, 220px); }
+.dashboard-shell .search input { min-width: 0; }
+.dashboard-shell .chip, .dashboard-shell .select-wrap select { min-height: 44px; }
+.dashboard-shell :is(button, select):focus-visible {
+  outline: 2px solid var(--cyan); outline-offset: 3px;
+}
+.dashboard-onboarding {
+  display: flex; gap: 16px; align-items: flex-start; padding: clamp(18px, 4vw, 36px);
+}
+.dashboard-onboarding .p-ico {
+  display: grid; place-items: center; flex-shrink: 0; width: 40px; height: 40px;
+  border: 1px solid var(--stroke); border-radius: 12px; color: var(--cyan); background: var(--glass);
+}
+.dashboard-onboarding p { color: var(--muted); margin: 8px 0 16px; max-width: 56ch; }
+.dashboard-onboarding-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.dashboard-onboarding-actions .btn { min-height: 44px; }
+@media (max-width: 760px) {
+  .dashboard-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .dashboard-shell .stats { gap: 8px; }
+}
+@media (max-width: 380px) {
+  .dashboard-header { padding-inline: 12px; }
+  .dashboard-header .brand { gap: 8px; }
+  .dashboard-header h1 { font-size: 20px; }
+  .dashboard-actions .btn { padding-inline: 4px; font-size: 12px; gap: 4px; }
+  .dashboard-actions .btn svg { display: none; }
+  .dashboard-onboarding { display: block; }
+  .dashboard-onboarding .p-ico { margin-bottom: 12px; }
+}
 
 /* ============================================================
    SUBNET DISCOVERY
