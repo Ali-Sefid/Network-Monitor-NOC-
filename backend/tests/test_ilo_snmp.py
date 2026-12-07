@@ -1,5 +1,6 @@
 """Read-only iLO SNMP (HPE MIB) tests: parsing is pure, the network is always fake."""
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -103,6 +104,65 @@ def test_parse_best_effort_utilization_when_host_mib_answers():
     reads["host_mem_free"] = 250
     out = ilo_snmp._parse(reads, "n", "", 0.0)
     assert out["cpu"] == 50.0 and out["mem"] == 75.0
+
+
+@pytest.mark.parametrize(("meter", "second_supply", "watts", "source"), [
+    (0, 50, 142, "power_supplies"),
+    (165, 50, 165, None),
+    (0, 0, 92, "power_supplies"),
+    (0, -1, None, None),
+])
+def test_power_uses_complete_supply_readings_when_meter_zero_disagrees(meter, second_supply, watts, source):
+    reads = _reads()
+    reads["power_meter"] = meter
+    prefix = ilo_snmp.OID_PSU_TABLE
+    reads["psu"] = {
+        f"{prefix}.3.1": 3, f"{prefix}.7.1": 92,
+        f"{prefix}.3.2": 3, f"{prefix}.7.2": second_supply,
+    }
+    extra = ilo_snmp._parse(reads, "iLO", "", 0)["extra"]
+    assert extra.get("power_watts") == watts
+    assert extra.get("power_source") == source
+
+
+@pytest.mark.parametrize("identity_replies", [True, False])
+def test_deadline_preserves_completed_hw_readings_and_requires_identity(monkeypatch, identity_replies):
+    from pysnmp.hlapi.v3arch import asyncio as hlapi
+
+    async def transport(*args, **kwargs):
+        return object()
+
+    async def get(*args):
+        if not identity_replies:
+            await asyncio.Event().wait()
+        oid = args[-1]
+        value = "mock-ilo" if oid in {ilo_snmp.OID_SYS_NAME, ilo_snmp.OID_SYS_DESCR} else 0
+        return None, None, 0, [(oid, value)]
+
+    async def walk(*args, **kwargs):
+        oid = args[-1]
+        if oid == ilo_snmp.OID_FAN_TABLE:
+            await asyncio.Event().wait()
+        table = {
+            ilo_snmp.OID_TEMP_TABLE: [(f"{oid}.4.1", 59)],
+            ilo_snmp.OID_PSU_TABLE: [(f"{oid}.3.1", 3), (f"{oid}.7.1", 142)],
+        }
+        yield None, None, 0, table.get(oid, [])
+
+    monkeypatch.setattr(ilo_snmp, "asyncio", SimpleNamespace(timeout=lambda _: asyncio.timeout(0.02)))
+    monkeypatch.setattr(hlapi, "SnmpEngine", lambda: SimpleNamespace(close_dispatcher=lambda: None))
+    monkeypatch.setattr(hlapi, "UdpTransportTarget", SimpleNamespace(create=transport))
+    monkeypatch.setattr(hlapi, "ObjectIdentity", lambda oid: oid)
+    monkeypatch.setattr(hlapi, "ObjectType", lambda identity: identity)
+    monkeypatch.setattr(hlapi, "get_cmd", get)
+    monkeypatch.setattr(hlapi, "walk_cmd", walk)
+    sample = asyncio.run(ilo_snmp.collect({"address": "127.0.0.1", "community": "mock"}))
+    assert sample["up"] is identity_replies
+    extra = sample["extra"]
+    if identity_replies:
+        assert extra["partial"] and extra["max_temperature_c"] == 59 and extra["power_watts"] == 142
+    else:
+        assert extra["error_kind"] == "timeout"
 
 
 def test_collect_wraps_ilo_error(monkeypatch):

@@ -30,6 +30,38 @@ _latency_opened_at: dict[str, float] = {}
 # re-opening after a flap.
 LATENCY_HYSTERESIS = 0.8
 LATENCY_COOLDOWN_SECONDS = 300.0
+ILO_UNHEALTHY = {"warning", "critical", "degraded", "failed"}
+
+
+def _evaluate_ilo(sample: dict, active: set[tuple[str, str]]) -> None:
+    extra = sample.get("extra") or {}
+    if not sample["up"] or extra.get("kind") != "ilo":
+        return
+    target = sample["target"]
+    components = [
+        ("General health", extra.get("health")),
+        ("Health rollup", extra.get("health_rollup")),
+        *[(reading.get("location") or "Fan", reading.get("condition")) for reading in extra.get("fans", [])],
+        *[(reading.get("location") or "Power supply", reading.get("condition")) for reading in extra.get("power_supplies", [])],
+    ]
+    sensors = [(row.get("location") or row.get("locale") or "Temperature sensor", row.get("condition"))
+               for row in extra.get("temperatures", [])]
+    for kind, label, readings in (("hardware", "hardware", components), ("thermal", "temperature", sensors)):
+        problems = [f"{name} ({condition})" for name, condition in readings if condition in ILO_UNHEALTHY]
+        key = (target, kind)
+        if problems and key not in active:
+            message = f"{target} iLO {label}: {', '.join(problems[:5])}"
+            if len(problems) > 5:
+                message += f" (+{len(problems) - 5} more)"
+            db.open_alert(target, kind, message)
+            active.add(key)
+            notifications.notify(message, kind, target)
+        elif not problems and key in active and not extra.get("partial"):
+            known = [condition for _, condition in readings if condition]
+            if known and all(condition == "ok" for condition in known) and (kind != "thermal" or len(known) == len(readings)):
+                db.resolve_alerts(target, kind)
+                active.discard(key)
+                notifications.notify(f"{target} iLO {label} back to normal", "recovery", target)
 
 
 def prune(names: set[str]) -> None:
@@ -56,6 +88,7 @@ def evaluate(sample: dict, *, active: set[tuple[str, str]] | None = None,
     latency_threshold = knobs["latency_threshold_ms"]
     if active is None:
         active = {(a["target"], a["kind"]) for a in db.active_alerts()}
+    _evaluate_ilo(sample, active)
 
     # --- reachability ---
     if up:

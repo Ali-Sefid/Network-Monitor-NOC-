@@ -170,7 +170,7 @@ defaults** used only to seed a brand-new database or set deployment defaults.
 Click **Manage** in the dashboard's top bar:
 
 - **Targets tab** — add, edit (including rename), or delete targets. Pick `ping`, `http`,
-  `host`, `snmp`, `service`, or `ilo`; `vmware` targets are promoted from the Hypervisor
+  `host`, `snmp`, `service`, or `ilo`; `vmware` targets come from the Hypervisor
   inventory. SNMP supports `mock`/`pysnmp`, versions and read-only credentials. iLO supports
   certificate inspection/pinning and `mock`/`redfish`. Stored passwords and keys are write-only;
   leaving a secret field blank keeps its saved value. Delete offers a short-lived Restore action.
@@ -534,10 +534,70 @@ truth and every edit is live — no restart.
 - **Style controls** — node size, link width/curve, glow, label size, grid size, and toggles
   for labels, grid, and animated traffic flow along links.
 - **Export** the current map as standalone **SVG**, **PNG**, or **JSON**.
+- **Switch port inventory** combines the latest saved LLDP/CDP neighbor snapshots with
+  SNMP interface status, device-reported speed, and timestamps where available. Open a
+  port to record cabling or patch-panel notes.
+- **Site handover report** downloads printable HTML with the saved map, device inventory,
+  active and recent alerts, and changes against an optional baseline. Assign devices a
+  **Site** in inventory to produce a site-specific report.
 
 Concepts worth stealing: screen-space vs. world-space coordinates for pan/zoom
 (`translate(x y) scale(k)`), pointer capture for smooth dragging, force-directed graph layout,
 and keeping *live* fields out of persisted state (status is merged on read, never saved).
+
+---
+
+## Day-to-day operations
+
+- **Virtual machines:** connecting ESXi or vCenter automatically adds discovered
+  VMs inside their ESXi host cards and checks for new inventory every five minutes.
+  Templates are skipped. Expand **Virtual machines** in a host card to see CPU,
+  memory, and power state, then select a VM for its history and condition. **Edit VM monitor** lets
+  you rename the dashboard entry or stop monitoring it. Use **Manage VMs** to read
+  the inventory now or resume an excluded VM.
+
+- **Discover → Sweep history:** expand a completed sweep, select an earlier complete
+  sweep of the same addresses, and compare hosts under **New**, **Seen again**, and
+  **Not seen this run**. A missing reply is a discovery observation.
+- **Alerts → Maintenance:** schedule a window for one target or for all targets.
+  Maintenance mutes browser and configured channel notifications. Collection, uptime
+  accounting, and alert history continue. Use **Acknowledge** on an active alert to
+  record who is handling it while keeping the incident open.
+- **iLO health alerts:** by default, reported hardware warnings and reported thermal
+  issues create alerts even while the management endpoint is reachable. For Redfish,
+  thermal alerts also use the sensor thresholds supplied by the device when available.
+
+## Multi-location monitoring
+
+Configure targets on both the central NOC and the reporting machine. A reporter runs only
+its local configured checks. The central dashboard shows the latest status and timing for
+each location under **Monitoring locations** in the selected target. Reports older than
+three minutes are marked stale. Central uptime and incident rules use the central checks.
+
+1. Generate a separate random token for each location, for example with
+   `python -c "import secrets; print(secrets.token_urlsafe(32))"`. In the central backend's
+   `.env`, set `MONITOR_PROBE_TOKENS='{"Office":"<office-token>","Wi-Fi":"<wifi-token>"}'`
+   and restart the backend.
+2. If the reporter runs on another machine, expose only `POST /api/probe-observations`
+   through an HTTPS reverse proxy on the authorized company network. Forward the original
+   scheme from the trusted proxy so the backend sees HTTPS. Keep the dashboard and other
+   API routes on their existing trusted network. Loopback HTTP also works for a local test.
+3. On each reporting machine, configure its read-only targets in the local Aurora database.
+   Use a separate TOML file like the one below. The key is the central target name and the
+   value is its local name.
+
+   ```toml
+   server = "https://noc.example.internal"
+   location = "Wi-Fi"
+
+   [targets]
+   "Core switch" = "Core switch from Wi-Fi"
+   ```
+
+4. Set `AURORA_PROBE_TOKEN` in the reporter process environment to that location's token.
+   From `backend/`, run `python -m app.probe /path/to/probe.toml --once` using the project's
+   Python environment. After receiving a report, omit `--once` to check every 30 seconds.
+   Use `MONITOR_DB_PATH` when the reporter uses a different local database.
 
 ---
 

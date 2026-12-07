@@ -93,8 +93,16 @@ function groupByDevice<T extends { device: string }>(rows: T[]): { device: strin
 }
 
 export default function Discovery({
-  open, onClose, notify, onChanged, onOpenTopology,
-}: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void; onOpenTopology: () => void }) {
+  open, onClose, notify, onChanged, onOpenTopology, focusHypervisor,
+}: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void;
+  onOpenTopology: () => void; focusHypervisor?: boolean }) {
+  const hypervisorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (open && focusHypervisor) {
+      hypervisorRef.current?.scrollIntoView({ block: "start" });
+      hypervisorRef.current?.focus({ preventScroll: true });
+    }
+  }, [open, focusHypervisor]);
   const [cidr, setCidr] = useState("192.168.1.0/24");
   const [allowPublic, setAllowPublic] = useState(false);
   const [concurrency, setConcurrency] = useState(24);
@@ -1169,7 +1177,9 @@ export default function Discovery({
             </div>
           )}
 
-          <Hypervisor notify={notify} onChanged={onChanged} />
+          <div ref={hypervisorRef} tabIndex={-1}>
+            <Hypervisor notify={notify} onChanged={onChanged} />
+          </div>
           <IloDiscovery notify={notify} onChanged={onChanged} />
         </div>
       </div>

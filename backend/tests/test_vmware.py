@@ -16,7 +16,7 @@ import pytest
 from pyVmomi import vim
 
 from app import database as db
-from app import vmware
+from app import scheduler, vmware
 from app.collector import collect_target
 from app.config import settings
 from app.targets import validate_target
@@ -981,10 +981,10 @@ def test_validate_target_hypervisor_rules():
                              "kind": "vm", "moid": bad_moid})
 
 
-def test_monitor_vms_creates_targets_once_and_reruns_cleanly(monkeypatch):
+def test_connect_auto_enrolls_vms_and_manual_monitoring_is_idempotent(monkeypatch):
     connect_live(monkeypatch)
     out = vmware.monitor_vms(["vm-101", "vm-103"])
-    assert out["created"] == ["DC-01", "MONITOR-01"] and out["updated"] == []
+    assert out["created"] == [] and out["updated"] == ["DC-01", "MONITOR-01"]
     assert out["refused"] == [] and sorted(out["targets"]) == ["DC-01", "MONITOR-01"]
     dc = db.get_target("DC-01")
     assert dc["type"] == "vmware" and dc["moid"] == "vm-101" and dc["address"] == "10.0.0.5"
@@ -992,8 +992,7 @@ def test_monitor_vms_creates_targets_once_and_reruns_cleanly(monkeypatch):
     assert dc["instance_uuid"].startswith("564d")
     again = vmware.monitor_vms(["vm-101", "vm-103"])
     assert again["created"] == [] and again["updated"] == ["DC-01", "MONITOR-01"]
-    assert len(vmware.hypervisor_targets()) == 2
-    assert vmware.monitored_map() == {"vm-101": "DC-01", "vm-103": "MONITOR-01"}
+    assert vmware.monitored_map() == {"vm-101": "DC-01", "vm-102": "FILE-01", "vm-103": "MONITOR-01"}
 
 
 def test_live_vm_poll_names_the_datastore_the_inventory_already_shows(monkeypatch):
@@ -1021,11 +1020,11 @@ def test_a_standalone_esxi_numbers_its_vms_and_they_are_still_monitorable(monkey
     connect_live(monkeypatch, host="172.16.100.1", rows=rows)
     assert vmware.stored_inventory()["vms"][0]["moid"] == "10"
     out = vmware.monitor_vms(["10"])
-    assert out["created"] == ["DC-01"] and out["refused"] == []
+    assert out["updated"] == ["DC-01"] and out["refused"] == []
     assert db.get_target("DC-01")["moid"] == "10"
     sample = vmware.poll_target(db.get_target("DC-01"))
     assert sample["up"] is True and sample["cpu"] == 6.4
-    assert vmware.monitored_map() == {"10": "DC-01"}
+    assert vmware.monitored_map()["10"] == "DC-01"
 
 
 def test_monitor_vms_refuses_templates_and_unknown_objects(monkeypatch):
@@ -1041,7 +1040,7 @@ def test_monitor_vms_will_not_hijack_an_existing_target_name(monkeypatch):
     connect_live(monkeypatch)
     out = vmware.monitor_vms(["vm-101"])
     assert out["created"] == []
-    assert any("already covers something else" in r for r in out["refused"])
+    assert out["updated"] == ["DC-01 (vm-101)"] and out["refused"] == []
     assert db.get_target("DC-01")["type"] == "ping"
 
 
@@ -1096,7 +1095,7 @@ def test_monitor_hosts_promotes_one_host_from_the_stored_inventory(monkeypatch):
     out = vmware.monitor_hosts(["host-11"])
     assert out["created"] == ["ESXi esx01.corp.local"]
     assert db.get_target("ESXi esx01.corp.local")["kind"] == "host"
-    assert vmware.monitored_map() == {"host-11": "ESXi esx01.corp.local"}
+    assert vmware.monitored_map()["host-11"] == "ESXi esx01.corp.local"
 
 
 def test_monitor_hosts_input_guards(monkeypatch):
@@ -1560,7 +1559,7 @@ def test_disconnect_removes_targets_and_keeps_a_server_side_tombstone(monkeypatc
     vmware.monitor_vms(["vm-101", "vm-103"])
     result = vmware.disconnect()
     assert result["remove_targets"] is True
-    assert {t["name"] for t in result["targets"]} == {"DC-01", "MONITOR-01"}
+    assert {t["name"] for t in result["targets"]} == {"DC-01", "FILE-01", "MONITOR-01"}
     assert result["connection"]["password"] == "" and result["connection"]["password_set"]
     assert SECRET not in json.dumps(result, default=str)
     assert vmware.get_connection() is None and db.get_target("DC-01") is None
@@ -1572,7 +1571,7 @@ def test_restore_puts_back_the_connection_and_its_targets(monkeypatch):
     connect_live(monkeypatch)
     vmware.monitor_vms(["vm-101"])
     vmware.disconnect()
-    assert vmware.restore() == {"restored": 1, "targets": 1}
+    assert vmware.restore() == {"restored": 1, "targets": 3}
     conn = vmware.get_connection(redact=False)
     assert conn["password"] == SECRET and conn["pin"]
     target = db.get_target("DC-01")
@@ -1598,7 +1597,7 @@ def test_disconnect_undo_restores_history_and_inventory(monkeypatch):
     vmware.disconnect()
     assert db.history("DC-01", 60) == [] and db.active_alerts() == []
     assert vmware.stored_inventory() is None
-    assert vmware.restore() == {"restored": 1, "targets": 1}
+    assert vmware.restore() == {"restored": 1, "targets": 3}
 
     assert db.history("DC-01", 60) == history
     assert db.active_alerts()[0]["message"] == "test outage"
@@ -1618,7 +1617,7 @@ def test_disconnect_undo_does_not_overwrite_a_newer_target(monkeypatch):
     vmware.disconnect()
     db.upsert_target({"name": "DC-01", "type": "ping", "address": "127.0.0.9"})
 
-    assert vmware.restore() == {"restored": 1, "targets": 0}
+    assert vmware.restore() == {"restored": 1, "targets": 2}
     assert db.get_target("DC-01")["type"] == "ping"
     assert db.get_target("DC-01")["address"] == "127.0.0.9"
     assert db.history("DC-01", 60) == []
@@ -1673,15 +1672,78 @@ def test_api_connect_mock_and_monitor_flow():
     assert SECRET not in c.get("/api/vmware").text
 
     picked = c.post("/api/vmware/vms/monitor", json={"moids": ["vm-101", "vm-104"]}).json()
-    assert picked["created"] == ["DC-01"]
+    assert picked["updated"] == ["DC-01"]
     assert any("template" in r for r in picked["refused"])
-    assert c.get("/api/vmware").json()["monitored"] == {"vm-101": "DC-01"}
+    assert c.get("/api/vmware").json()["monitored"] == {
+        "vm-101": "DC-01", "vm-102": "FILE-01", "vm-103": "MONITOR-01",
+    }
     rows = {t["name"]: t for t in c.get("/api/targets").json()}
     assert rows["DC-01"]["type"] == "vmware" and rows["DC-01"]["moid"] == "vm-101"
 
     assert c.delete("/api/vmware").json()["targets"]
     assert c.post("/api/vmware/restore").json()["restored"] == 1
     assert c.get("/api/targets").json()
+
+
+def test_removed_vms_stay_excluded_and_can_be_resumed():
+    c = make_client()
+    c.post("/api/vmware/connect", json={"host": "10.0.0.5", "user": "r",
+                                       "password": SECRET, "mock": True})
+    db.insert_sample("DC-01", True, cpu=10, mem=20)
+    assert c.delete("/api/targets/DC-01").status_code == 204
+    assert c.post("/api/vmware/unmonitor", json={"moids": ["vm-102"]}).json()["removed"] == ["FILE-01"]
+    c.post("/api/vmware/refresh", json={"mock": True})
+    wait_for_refresh(c)
+    vmware.enroll_saved_inventory()
+    assert vmware.monitored_map() == {"vm-103": "MONITOR-01"}
+    assert c.post("/api/targets/DC-01/restore").json()["history"] == 1
+    assert c.post("/api/vmware/vms/monitor", json={"moids": ["vm-102"]}).json()["created"] == ["FILE-01"]
+    assert len(vmware.monitored_map()) == 3
+    conn = vmware.get_connection(redact=False)
+    assert db.vmware_exclusions(vmware.endpoint_key(conn)) == set()
+
+
+def test_existing_esxi_inventory_and_new_vms_are_enrolled_without_reconnect(monkeypatch):
+    configured()
+    vmware.save_connection({"mock": True, "connected": time.time()})
+    cached = vmware.mock_inventory(collected_at=time.time() - 301)
+    db.write_json_key(vmware.INVENTORY_KEY, cached)
+    vmware.enroll_saved_inventory()
+    # Existing installs may cache a VM inventory before there are any VM targets.
+    assert len(vmware.monitored_map()) == 3
+    next_vm = {**cached["vms"][0], "moid": "vm-777", "name": "New guest", "template": False}
+    monkeypatch.setattr(vmware, "mock_inventory", lambda: {**cached, "vms": [*cached["vms"], next_vm]})
+
+    async def refresh():
+        await vmware.refresh_if_due()
+        await vmware._task
+
+    asyncio.run(refresh())
+    assert vmware.monitored_map()["vm-777"] == "New guest"
+
+
+def test_vm_scheduler_batches_reads_and_records_separate_history(monkeypatch):
+    rows = live_rows()
+    rows["VirtualMachine"][1]["runtime.powerState"] = "poweredOff"
+    connect_live(monkeypatch, rows=rows)
+    read = vmware._rows_from_content
+    requests = []
+
+    def count_reads(content, types):
+        requests.append([kind for kind, _ in types])
+        return read(content, types)
+
+    monkeypatch.setattr(vmware, "_rows_from_content", count_reads)
+    asyncio.run(scheduler.run_once(vmware.hypervisor_targets()))
+    assert requests == [[vim.VirtualMachine]]
+    dc = db.history("DC-01", 15)[0]
+    monitor = db.history("MONITOR-01", 15)[0]
+    dc_vm = json.loads(dc["extra"])
+    assert dc_vm["moid"] == "vm-101" and dc_vm["host_moid"] == "host-11"
+    assert json.loads(monitor["extra"])["moid"] == "vm-103"
+    assert dc["cpu"] != monitor["cpu"] and dc["mem"] != monitor["mem"]
+    file_server = json.loads(db.history("FILE-01", 15)[0]["extra"])
+    assert file_server["power_state"] == "poweredOff"
 
 
 def test_api_connect_needs_approval_then_approves(monkeypatch):
@@ -1782,7 +1844,7 @@ def test_renaming_a_hypervisor_target_keeps_its_vsphere_identity():
                                        "password": SECRET, "mock": True})
     c.post("/api/vmware/refresh", json={"mock": True})
     wait_for_refresh(c)
-    name = c.post("/api/vmware/vms/monitor", json={"moids": ["vm-101"]}).json()["created"][0]
+    name = c.get("/api/vmware").json()["monitored"]["vm-101"]
     before = db.get_target(name)
 
     renamed = f"{name} core"
@@ -1794,6 +1856,9 @@ def test_renaming_a_hypervisor_target_keeps_its_vsphere_identity():
     assert after["kind"] == before["kind"]
     assert after["vm_name"] == before["vm_name"]
     assert after["hypervisor"] == before["hypervisor"]
+    vmware.enroll_saved_inventory()
+    assert db.get_target(name) is None
+    assert vmware.monitored_map()["vm-101"] == renamed
 
 
 def test_a_hypervisor_target_cannot_be_forged_without_an_object_id():
@@ -1816,13 +1881,13 @@ def test_api_host_monitor_and_unmonitor_round_trip():
                                        "password": SECRET, "mock": True})
     out = c.post("/api/vmware/hosts/monitor", json={"moids": ["host-11"]}).json()
     assert out["created"] == ["ESXi esx01.corp.local"] and out["refused"] == []
-    assert c.get("/api/vmware").json()["monitored"] == {"host-11": "ESXi esx01.corp.local"}
+    assert c.get("/api/vmware").json()["monitored"]["host-11"] == "ESXi esx01.corp.local"
 
     stopped = c.post("/api/vmware/unmonitor", json={"moids": ["host-11"]})
     assert stopped.json() == {"removed": ["ESXi esx01.corp.local"], "refused": [],
                               "targets": ["ESXi esx01.corp.local"]}
     assert db.get_target("ESXi esx01.corp.local") is None
-    assert c.get("/api/vmware").json()["monitored"] == {}
+    assert "host-11" not in c.get("/api/vmware").json()["monitored"]
     # the card falls back to "Monitor host", not a badge for a target that is gone
     assert c.post("/api/vmware/hosts/monitor", json={"moids": ["host-11"]}).json()["created"]
     assert c.post("/api/vmware/hosts/monitor", json={"moids": ["host-999"]}).json()["refused"]

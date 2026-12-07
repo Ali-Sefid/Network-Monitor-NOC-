@@ -4,6 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as
 import Icon from "@/components/Icon";
 import DeviceInventoryPanel from "@/components/DeviceInventoryPanel";
 import TopologyBaselines from "@/components/TopologyBaselines";
+import SwitchPortInventory from "@/components/SwitchPortInventory";
+import HandoverReport from "@/components/HandoverReport";
 import type { Notify } from "@/components/Toast";
 import {
   autoTopology, clearTopology, fetchTopology, saveTopology,
@@ -641,6 +643,8 @@ export default function Topology({
               <button className="btn small ghost" onClick={exportPng} disabled={!graph.nodes.length}><Icon name="image" size={14} />PNG</button>
               <button className="btn small ghost" onClick={exportJson} disabled={!graph.nodes.length}><Icon name="braces" size={14} />JSON</button>
             </div>
+            <HandoverReport dirty={dirty} notify={notify}
+              sites={[...new Set(graph.nodes.flatMap((node) => node.inventory?.site || []))].sort()} />
           </section>
 
           <DeviceInventoryPanel graph={graph} selected={selNode} busy={busy}
@@ -657,6 +661,7 @@ export default function Topology({
             }} />
 
           <TopologyBaselines canSave={loaded && !!graph.nodes.length} dirty={dirty} busy={busy} notify={notify} />
+          <SwitchPortInventory notify={notify} />
 
           <section className="ts-sec ts-inspector">
             <div className="ts-head"><Icon name="pencil" size={15} />Inspector</div>

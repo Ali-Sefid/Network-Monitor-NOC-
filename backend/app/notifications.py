@@ -275,6 +275,8 @@ def notify(message: str, kind: str = "info", target: str = "") -> None:
         return
     if not any(cfg[ch].get("enabled") for ch in CHANNELS):
         return
+    if target and db.in_maintenance(target):
+        return
     _executor.submit(_safe_deliver, message, kind, target)
 
 

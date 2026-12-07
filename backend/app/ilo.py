@@ -377,20 +377,42 @@ def parse_documents(root: dict, system: dict, chassis: dict | None = None,
     temperatures = []
     for sensor in _items(thermal.get("Temperatures"), "Temperatures"):
         reading = _number(sensor.get("ReadingCelsius"))
+        status = _object(sensor.get("Status"), "Temperature Status")
+        if _text(status.get("State")).lower() in {"absent", "disabled", "unavailableoffline"}:
+            continue
+        condition = _health(status.get("Health"))
         if reading is not None:
-            temperatures.append((_text(sensor.get("Name")).lower(), float(reading)))
-    inlet = next((value for name, value in temperatures
-                  if any(word in name for word in ("inlet", "intake", "ambient"))), None)
+            for threshold, level in (("UpperThresholdNonCritical", "warning"),
+                                     ("UpperThresholdCritical", "critical"),
+                                     ("UpperThresholdFatal", "critical")):
+                limit = _number(sensor.get(threshold))
+                if limit is not None:
+                    condition = _worst_health([condition, level if reading >= limit else "ok"])
+        if reading is not None or condition:
+            temperatures.append({"location": _text(sensor.get("Name")), "celsius": reading,
+                                 "condition": condition})
+    readings = [sensor for sensor in temperatures if sensor["celsius"] is not None]
+    inlet = next((sensor["celsius"] for sensor in readings
+                  if any(word in sensor["location"].lower() for word in ("inlet", "intake", "ambient"))), None)
 
     fans = _items(thermal.get("Fans"), "Fans")
     fan_percentages = [float(fan["Reading"]) for fan in fans
                        if _number(fan.get("Reading")) is not None
                        and _text(fan.get("ReadingUnits")).lower().startswith("percent")]
     healthy_fans = 0
+    fan_health = []
     for fan in fans:
         status = _object(fan.get("Status"), "Fan Status")
+        if _text(status.get("State")).lower() != "absent":
+            fan_health.append({"location": _text(fan.get("Name")), "condition": _health(status.get("Health"))})
         healthy_fans += (_health(status.get("Health")) in ("", "ok")
                          and _text(status.get("State")).lower() in ("", "enabled"))
+
+    supplies = []
+    for supply in _items(power.get("PowerSupplies"), "PowerSupplies"):
+        status = _object(supply.get("Status"), "Power Supply Status")
+        if _text(status.get("State")).lower() != "absent":
+            supplies.append({"location": _text(supply.get("Name")), "condition": _health(status.get("Health"))})
 
     consumed = []
     capacity = []
@@ -422,8 +444,11 @@ def parse_documents(root: dict, system: dict, chassis: dict | None = None,
         "cpu_core_count": _number(processors.get("CoreCount")),
         "cpu_thread_count": _number(processors.get("ThreadCount")),
         "memory_total_gib": _number(memory.get("TotalSystemMemoryGiB")),
-        "max_temperature_c": max((value for _, value in temperatures), default=None),
+        "max_temperature_c": max((sensor["celsius"] for sensor in readings), default=None),
         "inlet_temperature_c": inlet,
+        "temperatures": temperatures,
+        "fans": fan_health,
+        "power_supplies": supplies,
         "fan_count": len(fans),
         "healthy_fan_count": healthy_fans,
         "max_fan_percent": max(fan_percentages, default=None),

@@ -1,8 +1,13 @@
+import time
+
 import pytest
+from fastapi.testclient import TestClient
 
 from app import alerts
 from app import database as db
 from app.config import settings
+from app.main import app
+from app import ilo, notifications
 
 
 @pytest.fixture()
@@ -21,6 +26,54 @@ def temp_db(tmp_path, monkeypatch):
 def _sample(target="r1", up=True, latency=10.0):
     return {"target": target, "up": up, "latency_ms": latency,
             "status_code": None, "cpu": None, "mem": None}
+
+
+def test_maintenance_mutes_delivery_and_acknowledgement_keeps_incident_active(temp_db, monkeypatch):
+    db.upsert_target({"name": "r1", "type": "ping", "address": "127.0.0.1"})
+    client = TestClient(app)
+    now = time.time()
+    response = client.post("/api/maintenance", json={
+        "target": "r1", "starts_at": now - 5, "ends_at": now + 60, "reason": "Switch upgrade",
+    })
+    assert response.status_code == 201
+    window_id = response.json()["id"]
+    cfg = {channel: {"enabled": channel == "webhook"} for channel in notifications.CHANNELS}
+    sent = []
+    monkeypatch.setattr(notifications, "_effective_config", lambda: cfg)
+    monkeypatch.setattr(notifications._executor, "submit", lambda *args: sent.append(args))
+    alerts.evaluate(_sample(latency=900))
+    row = client.get("/api/alerts").json()["active"][0]
+    assert row["notification_muted"] and not sent
+    notifications.notify("Unrelated target", "down", "other")
+    assert len(sent) == 1
+    endpoint = f"/api/alerts/{row['id']}/acknowledge"
+    assert client.post(endpoint, json={"operator": " Alice "}).json()["acknowledged_by"] == "Alice"
+    assert client.post(endpoint, json={"operator": "Bob"}).json()["acknowledged_by"] == "Alice"
+    assert client.delete(f"/api/maintenance/{window_id}").status_code == 204
+    assert client.get("/api/maintenance").json() == []
+    row = db.active_alerts()[0]
+    assert row["notification_muted"] and row["acknowledged_at"]
+    db.restore_target_history("r1", db.clear_target_history("r1"))
+    assert db.active_alerts()[0]["acknowledged_by"] == "Alice"
+
+
+def test_ilo_hardware_and_thermal_alerts_do_not_depend_on_reachability(temp_db):
+    thermal = {
+        "Fans": [{"Name": "Fan 2", "Status": {"Health": "Critical"}}],
+        "Temperatures": [{"Name": "CPU 1", "ReadingCelsius": 83, "UpperThresholdCritical": 80}],
+    }
+    system = {"Status": {"Health": "OK"}}
+    sample = {**_sample(latency=None), "extra": ilo.parse_documents({}, system, thermal=thermal)}
+    alerts.evaluate(sample)
+    active = {row["kind"]: row["message"] for row in db.active_alerts()}
+    assert set(active) == {"hardware", "thermal"}
+    assert "Fan 2" in active["hardware"] and "CPU 1" in active["thermal"]
+    alerts.evaluate({**sample, "up": False, "extra": None})
+    assert len(db.active_alerts()) == 2
+    thermal["Fans"][0]["Status"]["Health"] = "OK"
+    thermal["Temperatures"][0]["ReadingCelsius"] = 72
+    alerts.evaluate({**sample, "extra": ilo.parse_documents({}, system, thermal=thermal)})
+    assert db.active_alerts() == []
 
 
 def test_down_alert_after_threshold(temp_db):

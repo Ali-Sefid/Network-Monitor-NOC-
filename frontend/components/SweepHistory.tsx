@@ -4,10 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/components/Icon";
 import type { Notify } from "@/components/Toast";
 import {
-  clearScanHistory, deleteScan, fetchScanDetail, fetchScanHistory, restoreScanHistory,
-  type ScanDetail, type ScanRecord, type ScanStatus,
+  clearScanHistory, compareSweeps, deleteScan, fetchScanDetail, fetchScanHistory, restoreScanHistory,
+  type ScanDetail, type ScanRecord, type ScanStatus, type SweepComparison,
 } from "@/lib/api";
 import { download } from "@/lib/topology";
+import { sweepAddressKey } from "@/lib/cidr";
 
 const PREVIEW = 5;
 type Filter = "all" | "done" | "issues";
@@ -316,6 +317,9 @@ export default function SweepHistory({
                             {detail.error && (
                               <div className="sh-note error"><Icon name="alert-triangle" size={14} />{detail.error}</div>
                             )}
+                            {detail.status === "done" && (
+                              <CompareSweep key={r.id} current={r} runs={archived} />
+                            )}
 
                             <div className="sh-hosts-head">
                               <h4><Icon name="server" size={14} />Hosts found<span className="sh-count">{detail.hosts.length}</span></h4>
@@ -366,6 +370,60 @@ export default function SweepHistory({
               {showAll ? "Show fewer" : `Show all ${visible.length} sweeps`}
             </button>
           )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CompareSweep({ current, runs }: { current: ScanRecord; runs: ScanRecord[] }) {
+  const probed = sweepAddressKey(current.cidr);
+  const earlier = runs.filter((run) =>
+    run.status === "done" && (run.started_at < current.started_at ||
+      (run.started_at === current.started_at && run.id < current.id)) &&
+    probed && sweepAddressKey(run.cidr) === probed && run.scanned === run.total && run.host_count === run.found);
+  const [selected, setSelected] = useState("");
+  const [result, setResult] = useState<SweepComparison | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  if (!earlier.length || current.scanned !== current.total || current.host_count !== current.found) return null;
+
+  async function compare() {
+    setBusy(true);
+    setError("");
+    setResult(null);
+    try {
+      setResult(await compareSweeps(Number(selected), current.id));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not compare these sweeps.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="sh-comparison" aria-label="Sweep comparison">
+      <div className="field">
+        <label htmlFor="sweep-earlier">Compare with an earlier sweep</label>
+        <select className="select" id="sweep-earlier" value={selected} disabled={busy}
+          onChange={(event) => { setSelected(event.target.value); setResult(null); setError(""); }}>
+          <option value="">Select a sweep</option>
+          {earlier.map((run) => <option key={run.id} value={run.id}>
+            {new Date(run.started_at * 1000).toLocaleString()}
+          </option>)}
+        </select>
+      </div>
+      <button type="button" className="btn small ghost" disabled={busy || !selected} onClick={compare}>Compare sweeps</button>
+      {error && <p role="alert">{error}</p>}
+      {result && (
+        <div className="sh-change-groups" aria-live="polite">
+          {([["new", "New"], ["seen_again", "Seen again"], ["not_seen", "Not seen this run"]] as const).map(([key, label]) => (
+            <details key={key}>
+              <summary>{label} ({result[key].length})</summary>
+              <ul>{result[key].map((host) => <li key={host.ip}>{host.ip}{host.hostname ? ` · ${host.hostname}` : ""}</li>)}</ul>
+            </details>
+          ))}
         </div>
       )}
     </section>

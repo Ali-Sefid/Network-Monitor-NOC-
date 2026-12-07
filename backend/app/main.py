@@ -31,6 +31,7 @@ async def lifespan(app: FastAPI):
     db.init_db()
     # TOML is only a first-run seed; afterwards the DB (edited in-app) is the source of truth.
     db.seed_targets_if_empty(load_targets())
+    await asyncio.to_thread(vmware.enroll_saved_inventory)
     stop = asyncio.Event()
     task = asyncio.create_task(collection_loop(stop))
     try:

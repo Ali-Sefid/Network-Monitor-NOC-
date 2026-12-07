@@ -23,6 +23,7 @@ from .snmp import (
     OID_SYS_UPTIME,
     POLL_RETRIES,
     POLL_TIMEOUT,
+    SNMPError,
     _auth_data,
     _classify,
     _int,
@@ -195,7 +196,7 @@ def _parse(reads: dict, sys_name: str, sys_descr: str, uptime_seconds: float) ->
         psus.append({
             "condition": _condition(row.get(4)),
             "capacity_watts": _num(row.get(8), absent=(0, -1)),
-            "used_watts": _num(row.get(7), absent=(0, -1)),
+            "used_watts": _num(row.get(7), absent=(-1,)),
         })
     if psus:
         extra["power_supplies"] = psus
@@ -203,12 +204,15 @@ def _parse(reads: dict, sys_name: str, sys_descr: str, uptime_seconds: float) ->
         if capacities:
             extra["power_capacity_watts"] = sum(capacities)
     meter = _num(reads.get("power_meter"), absent=(-1,))
-    if meter is not None:
+    used = [supply["used_watts"] for supply in psus]
+    has_draw = any(watts is not None and watts > 0 for watts in used)
+    if meter == 0 and has_draw:
+        meter = None  # The zero aggregate disagrees with measured supply output.
+    if meter is not None and meter >= 0:
         extra["power_watts"] = meter
-    elif psus:
-        used = [p["used_watts"] for p in psus if p["used_watts"]]
-        if used:
-            extra["power_watts"] = sum(used)
+    elif used and all(watts is not None and watts >= 0 for watts in used):
+        extra["power_watts"] = sum(used)
+        extra["power_source"] = "power_supplies"
     if "power_watts" not in extra:
         warnings.append("power: neither cpqHePowerMeter nor supply readings are available")
 
@@ -252,24 +256,16 @@ async def _read(target: dict) -> dict:
 
     host, port = normalize_host(target.get("address"), target.get("port") or 161)
     timeout = clean_timeout(target.get("timeout", 5))
-    deadline = time.perf_counter() + timeout
     engine = SnmpEngine()
-    transport = await UdpTransportTarget.create(
-        (host, port), timeout=min(POLL_TIMEOUT, timeout), retries=POLL_RETRIES)
-    auth, context = _auth_data(target), ContextData()
-
-    def left() -> float:
-        remaining = deadline - time.perf_counter()
-        if remaining <= 0:
-            raise ILOError("timeout", "The iLO SNMP read exceeded its configured timeout.",
-                           "Increase the timeout or check the management endpoint.")
-        return remaining
 
     async def get(oid: str):
         error_indication, error_status, _, var_binds = await get_cmd(
             engine, auth, transport, context, ObjectType(ObjectIdentity(oid)))
         if error_indication or error_status:
-            raise _classify(error_indication, error_status, oid)
+            problem = _classify(error_indication, error_status, oid)
+            if problem.kind == "no-such-oid":
+                return None
+            raise problem
         value = var_binds[0][1]
         missing = _missing(value, oid)
         if missing:
@@ -283,40 +279,63 @@ async def _read(target: dict) -> dict:
             lexicographicMode=False,
         ):
             if error_indication or error_status:
-                break  # an absent optional subtree is not a failed read
+                problem = _classify(error_indication, error_status, oid)
+                if problem.kind == "no-such-oid":
+                    break
+                raise problem
             for var in var_binds:
                 out[str(var[0])] = var[1]
                 if len(out) >= MAX_TABLE_ROWS:
                     return out
-            left()
         return out
 
     reads: dict = {}
+    sys_name, sys_descr, uptime = "", "", 0
+    incomplete: list[str] = []
     try:
-        sys_name = str(await get(OID_SYS_NAME) or "")
-        sys_descr = str(await get(OID_SYS_DESCR) or "")
-        uptime = _int(await get(OID_SYS_UPTIME)) or 0
-        if not sys_name and not sys_descr:
-            raise ILOError("no-response", f"No SNMP response from {host}:{port}.",
-                           "Confirm the iLO SNMP agent is enabled and the community is read-only.")
-        reads["mib_condition"] = await get(OID_MIB_CONDITION)
-        reads["cpu_condition"] = await get(OID_CPU_CONDITION)
-        reads["thermal_condition"] = await get(OID_THERMAL_CONDITION)
-        reads["mem_kb"] = await get(OID_MEM_TOTAL_KB)
-        reads["mem_mb"] = await get(OID_MEM_TOTAL_MB)
-        reads["power_meter"] = await get(OID_POWER_METER)
-        reads["host_name"] = await get(OID_HOST_NAME)
-        reads["host_version"] = await get(OID_HOST_VERSION)
-        reads["host_mem_size"] = await get(OID_HOST_MEM_SIZE)
-        reads["host_mem_free"] = await get(OID_HOST_MEM_FREE)
-        reads["cpu"] = await walk(OID_CPU_TABLE)
-        reads["temp"] = await walk(OID_TEMP_TABLE)
-        reads["fan"] = await walk(OID_FAN_TABLE)
-        reads["psu"] = await walk(OID_PSU_TABLE)
-        reads["host_cpu"] = await walk(OID_HOST_CPU_UTIL)
+        async with asyncio.timeout(timeout):
+            transport = await UdpTransportTarget.create(
+                (host, port), timeout=min(POLL_TIMEOUT, timeout), retries=POLL_RETRIES)
+            auth, context = _auth_data(target), ContextData()
+            sys_name = str(await get(OID_SYS_NAME) or "")
+            sys_descr = str(await get(OID_SYS_DESCR) or "")
+            if not sys_name and not sys_descr:
+                raise ILOError("no-response", f"No SNMP response from {host}:{port}.",
+                               "Confirm the iLO SNMP agent is enabled and the community is read-only.")
+            uptime = _int(await get(OID_SYS_UPTIME)) or 0
+            # Read thermal and power data before the larger inventory tables.
+            for key, oid, read in (
+                ("mib_condition", OID_MIB_CONDITION, get),
+                ("thermal_condition", OID_THERMAL_CONDITION, get),
+                ("temp", OID_TEMP_TABLE, walk),
+                ("power_meter", OID_POWER_METER, get), ("psu", OID_PSU_TABLE, walk),
+                ("fan", OID_FAN_TABLE, walk), ("cpu_condition", OID_CPU_CONDITION, get),
+                ("mem_kb", OID_MEM_TOTAL_KB, get), ("mem_mb", OID_MEM_TOTAL_MB, get),
+                ("host_name", OID_HOST_NAME, get), ("host_version", OID_HOST_VERSION, get),
+                ("host_mem_size", OID_HOST_MEM_SIZE, get), ("host_mem_free", OID_HOST_MEM_FREE, get),
+                ("cpu", OID_CPU_TABLE, walk), ("host_cpu", OID_HOST_CPU_UTIL, walk),
+            ):
+                try:
+                    reads[key] = await read(oid)
+                except SNMPError as exc:
+                    incomplete.append(exc.message)
+    except TimeoutError as exc:
+        if not (sys_name or sys_descr):
+            raise ILOError("timeout", "iLO did not return its SNMP identity within the polling timeout.",
+                           "Check the management endpoint, SNMP credentials and network path.") from exc
+        incomplete.append("SNMP polling reached its time limit. Some hardware readings are unavailable for this sample.")
+    except SNMPError as exc:
+        if not (sys_name or sys_descr):
+            raise
+        incomplete.append(exc.message)
     finally:
         engine.close_dispatcher()
-    return _parse(reads, sys_name, sys_descr, uptime / 100.0)
+    parsed = _parse(reads, sys_name, sys_descr, uptime / 100.0)
+    if incomplete:
+        extra = parsed["extra"]
+        extra["partial"] = True
+        extra["warnings"] = [*incomplete, *extra.get("warnings", [])]
+    return parsed
 
 
 async def collect(target: dict) -> dict:
@@ -327,7 +346,7 @@ async def collect(target: dict) -> dict:
     try:
         parsed = await _read(target)
         out.update(up=True, cpu=parsed["cpu"], mem=parsed["mem"], extra=parsed["extra"])
-    except ILOError as exc:
+    except (ILOError, SNMPError) as exc:
         out["extra"] = {**base_extra, **exc.as_dict()}
     except Exception as exc:  # pysnmp/transport failures must not kill the collector
         out["extra"] = {**base_extra, **ILOError(

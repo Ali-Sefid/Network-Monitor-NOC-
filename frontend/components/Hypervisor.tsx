@@ -362,13 +362,13 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
         .toLowerCase().includes(q);
     });
   }, [vms, query, shownHostFilter]);
-  const selectable = useMemo(() => filtered.filter((v) => !v.template), [filtered]);
+  const selectable = useMemo(() => filtered.filter((v) => !v.template && !monitored[v.moid]), [filtered, monitored]);
   // A refresh or a reconnect retires machines: a tick on a VM that is gone would inflate
   // the counter and then be refused by the backend when it is submitted.
   const kept = useMemo(() => {
-    const live = new Set(vms.filter((v) => !v.template).map((v) => v.moid));
+    const live = new Set(vms.filter((v) => !v.template && !monitored[v.moid]).map((v) => v.moid));
     return new Set([...selected].filter((moid) => live.has(moid)));
-  }, [selected, vms]);
+  }, [selected, vms, monitored]);
   const allSelected = selectable.length > 0 && selectable.every((v) => kept.has(v.moid));
   const chosen = useMemo(() => [...kept], [kept]);
 
@@ -685,7 +685,7 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
               Select all in view
             </label>
             <span className="hv-hint">
-              <Icon name="info" size={13} />Ticked VMs become targets — alerts, uptime, history and the map work on them.
+              <Icon name="info" size={13} />Discovered VMs appear on the dashboard automatically. Select an excluded VM to resume monitoring.
             </span>
             <div className="dis-progress-spacer" />
             {chosen.length > 0 && (
@@ -833,7 +833,7 @@ function VmRow({ vm: v, target, picked, busy, onToggle, onMonitor, onStop, onCle
   return (
     <div className={`hv-row ${picked ? "sel" : ""} ${v.template ? "tpl" : ""}`} role="row">
       <span className="hv-cell dis-check">
-        <input type="checkbox" checked={picked} onChange={onToggle} disabled={v.template || busy}
+        <input type="checkbox" checked={picked && !target} onChange={onToggle} disabled={v.template || Boolean(target) || busy}
           aria-label={`Select ${v.name}`}
           title={v.template ? "A template has no running state to monitor" : undefined} />
       </span>

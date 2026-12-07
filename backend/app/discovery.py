@@ -284,6 +284,23 @@ def scan_detail(scan_id: int) -> dict | None:
     return db.get_scan(scan_id)
 
 
+def compare_sweeps(earlier: dict, later: dict) -> dict:
+    for run in (earlier, later):
+        if run["status"] != "done" or run["scanned"] != run["total"] or len(run["hosts"]) != run["found"]:
+            raise ValueError("Choose two complete sweeps with archived host results.")
+    if (earlier["started_at"], earlier["id"]) >= (later["started_at"], later["id"]):
+        raise ValueError("Choose an earlier sweep and a later sweep.")
+    if parse_network(earlier["cidr"]) != parse_network(later["cidr"]):
+        raise ValueError("Compare sweeps that probed the same addresses.")
+    before = {host["ip"] for host in earlier["hosts"]}
+    after = {host["ip"] for host in later["hosts"]}
+    return {
+        "new": [host for host in later["hosts"] if host["ip"] not in before],
+        "seen_again": [host for host in later["hosts"] if host["ip"] in before],
+        "not_seen": [host for host in earlier["hosts"] if host["ip"] not in after],
+    }
+
+
 def delete_scan(scan_id: int) -> dict | None:
     """Remove one archived sweep. The live sweep is not archived yet."""
     if _state and _state["status"] == "running" and _state["id"] == scan_id:

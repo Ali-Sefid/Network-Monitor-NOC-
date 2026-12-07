@@ -48,6 +48,7 @@ export function useBrowserNotifications(active: Alert[]) {
     active.forEach((a) => {
       if (seen.current.has(a.id)) return;
       seen.current.add(a.id);
+      if (a.notification_muted || a.acknowledged_at) return;
       try {
         new Notification(`Aurora NOC · ${a.kind}`, { body: a.message, tag: `alert-${a.id}` });
       } catch { /* some browsers require a service worker; ignore */ }

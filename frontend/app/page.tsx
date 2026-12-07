@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AlertsPanel from "@/components/AlertsPanel";
+import ProbeLocations from "@/components/ProbeLocations";
 import BandwidthChart from "@/components/BandwidthChart";
 import Discovery from "@/components/Discovery";
 import HistoryChart from "@/components/HistoryChart";
@@ -17,13 +18,15 @@ import WarRoom from "@/components/WarRoom";
 import Icon from "@/components/Icon";
 import { Toasts, useToasts } from "@/components/Toast";
 import { useBrowserNotifications } from "@/lib/useBrowserNotifications";
+import { groupTargets, isVm, vmwareSample } from "@/lib/target-groups";
 import {
   fetchAlerts, fetchBandwidth, fetchHistory, fetchTargets,
   type Alert, type BandwidthResponse, type Sample, type Target, type TargetType,
 } from "@/lib/api";
 
 const POLL_MS = 5000;
-const FILTERS: ("all" | TargetType)[] = ["all", "ping", "http", "host", "snmp", "service", "vmware", "ilo"];
+type TargetFilter = "all" | "vms" | TargetType;
+const FILTERS: TargetFilter[] = ["all", "ping", "http", "host", "snmp", "service", "vmware", "vms", "ilo"];
 const WINDOWS = [15, 60, 360] as const;
 type SortKey = "name" | "status" | "latency";
 
@@ -42,14 +45,19 @@ export default function Dashboard() {
   const [showReport, setShowReport] = useState(false);
   const [showNotify, setShowNotify] = useState(false);
   const [showDiscovery, setShowDiscovery] = useState(false);
+  const [focusHypervisor, setFocusHypervisor] = useState(false);
+  const [editVm, setEditVm] = useState<string | null>(null);
   const [showTopology, setShowTopology] = useState(false);
   const [warRoom, setWarRoom] = useState(false);
   const [query, setQuery] = useState("");
-  const [typeFilter, setTypeFilter] = useState<"all" | TargetType>("all");
+  const [typeFilter, setTypeFilter] = useState<TargetFilter>("all");
   const [sortBy, setSortBy] = useState<SortKey>("status");
   const { toasts, notify, dismiss } = useToasts();
   const browser = useBrowserNotifications(active);
   const refreshSeq = useRef(0);
+  const detailsRef = useRef<HTMLDivElement>(null);
+  const historyHeading = useRef<HTMLHeadingElement>(null);
+  const focusDetails = useRef(false);
 
   const refresh = useCallback(async () => {
     const mine = ++refreshSeq.current;
@@ -114,7 +122,15 @@ export default function Dashboard() {
   const downCount = targets.filter((t) => t.latest && t.latest.up === 0).length;
   const typeCount = new Set(targets.map((t) => t.type)).size;
   const selectedTarget = targets.find((t) => t.name === selected);
+  const hasHypervisorTargets = targets.some((target) => target.type === "vmware");
   const isHostChart = selectedTarget?.type === "host" || selectedTarget?.type === "snmp" || selectedTarget?.type === "vmware";
+
+  useEffect(() => {
+    if (!focusDetails.current) return;
+    focusDetails.current = false;
+    detailsRef.current?.scrollIntoView({ block: "start" });
+    historyHeading.current?.focus({ preventScroll: true });
+  }, [selected]);
 
   const latencyStats = useMemo(() => {
     const vals = history.map((s) => s.latency_ms).filter((v): v is number => v != null);
@@ -125,13 +141,17 @@ export default function Dashboard() {
 
   const windowLabel = windowMin >= 60 ? `${windowMin / 60}h` : `${windowMin}m`;
 
+  const groups = useMemo(() => groupTargets(targets), [targets]);
   const visibleTargets = useMemo(() => {
     const q = query.trim().toLowerCase();
     const rank = (t: Target) => (!t.latest ? 1 : t.latest.up ? 2 : 0);
+    const vmHosts = new Map(groups.flatMap((group) => group.vms.map((vm) => [vm.name, group.name] as const)));
     return targets
       .filter((t) => {
-        if (typeFilter !== "all" && t.type !== typeFilter) return false;
-        if (q && !`${t.name} ${t.address}`.toLowerCase().includes(q)) return false;
+        if (typeFilter === "vms" ? !isVm(t) : typeFilter !== "all" && t.type !== typeFilter) return false;
+        const vm = isVm(t) ? vmwareSample(t) : undefined;
+        if (q && ![t.name, t.address, t.vm_name, t.hypervisor, vmHosts.get(t.name), vm?.guest_hostname, vm?.host, vm?.ip]
+          .filter(Boolean).join(" ").toLowerCase().includes(q)) return false;
         return true;
       })
       .sort((a, b) => {
@@ -139,7 +159,31 @@ export default function Dashboard() {
         if (sortBy === "status") return rank(a) - rank(b) || a.name.localeCompare(b.name);
         return (b.latest?.latency_ms ?? -1) - (a.latest?.latency_ms ?? -1) || a.name.localeCompare(b.name);
       });
-  }, [targets, query, typeFilter, sortBy]);
+  }, [targets, groups, query, typeFilter, sortBy]);
+
+  const visibleGroups = useMemo(() => {
+    const position = new Map(visibleTargets.map((target, index) => [target.name, index]));
+    const order = (target: Target) => position.get(target.name) ?? Infinity;
+    return groups.flatMap((group) => {
+      const vms = group.vms.filter((vm) => position.has(vm.name)).sort((a, b) => order(a) - order(b));
+      const rank = Math.min(group.target ? order(group.target) : Infinity, vms.length ? order(vms[0]) : Infinity);
+      return Number.isFinite(rank) ? [{ group, vms, rank }] : [];
+    }).sort((a, b) => a.rank - b.rank);
+  }, [groups, visibleTargets]);
+
+  function selectTarget(target: Target) {
+    if (target.name === selected) {
+      if (isVm(target)) {
+        detailsRef.current?.scrollIntoView({ block: "start" });
+        historyHeading.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    focusDetails.current = isVm(target);
+    setHistory([]);
+    setBandwidth(null);
+    setSelected(target.name);
+  }
 
   return (
     <main className="shell dashboard-shell">
@@ -212,6 +256,11 @@ export default function Dashboard() {
           <div className="dashboard-section-heading">
             <h2 id="dashboard-targets">Monitored targets</h2>
             <span>{visibleTargets.length} of {targets.length}</span>
+            {hasHypervisorTargets && (
+              <button className="btn ghost small" onClick={() => { setFocusHypervisor(true); setShowDiscovery(true); }}>
+                <Icon name="server" size={15} />Manage VMs
+              </button>
+            )}
           </div>
           <div className="toolbar reveal" style={{ animationDelay: "120ms" }}>
             <label className="search">
@@ -219,11 +268,11 @@ export default function Dashboard() {
               <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search targets by name or address…" aria-label="Search targets" />
             </label>
             <div className="chips" role="group" aria-label="Target type">
-              {FILTERS.map((f) => {
-                const n = f === "all" ? targets.length : targets.filter((t) => t.type === f).length;
+              {FILTERS.filter((filter) => filter !== "vms" || hasHypervisorTargets || typeFilter === "vms").map((f) => {
+                const n = f === "all" ? targets.length : targets.filter((t) => f === "vms" ? isVm(t) : t.type === f).length;
                 return (
                   <button key={f} className={`chip ${typeFilter === f ? "active" : ""}`} aria-pressed={typeFilter === f} onClick={() => setTypeFilter(f)}>
-                    {f === "all" ? "All" : f}<span style={{ opacity: 0.6, marginLeft: 6, fontFamily: "var(--mono)" }}>{n}</span>
+                    {f === "all" ? "All" : f === "vms" ? "VMs" : f}<span style={{ opacity: 0.6, marginLeft: 6, fontFamily: "var(--mono)" }}>{n}</span>
                   </button>
                 );
               })}
@@ -238,9 +287,10 @@ export default function Dashboard() {
             </div>
           </div>
 
-          <div className="grid">
-            {visibleTargets.map((t, i) => (
-              <TargetCard key={t.name} target={t} index={i} selected={t.name === selected} onSelect={() => setSelected(t.name)} />
+          <div className="grid dashboard-target-grid">
+            {visibleGroups.map(({ group, vms }, i) => (
+              <TargetCard key={group.key} group={group} vms={vms} index={i} selected={selected} onSelect={selectTarget}
+                expandVms={typeFilter === "vms" || Boolean(query.trim())} />
             ))}
             {visibleTargets.length === 0 && (
               <div className="empty" style={{ gridColumn: "1 / -1" }}>
@@ -268,15 +318,15 @@ export default function Dashboard() {
         </section>
       )}
 
-      {(selectedTarget || active.length > 0 || recent.length > 0) && (
+      {loaded && (
         <div className={selectedTarget ? "layout" : undefined}>
           {selectedTarget && (
-            <div className="panel reveal" style={{ animationDelay: "80ms" }}>
+            <div className="panel reveal target-details" id="selected-target-details" ref={detailsRef} style={{ animationDelay: "80ms" }}>
               <div className="panel-head">
                 <div className="left">
                   <span className="p-ico"><Icon name="activity" size={17} /></span>
                   <div>
-                    <h2>{selectedTarget.name}</h2>
+                    <h2 tabIndex={-1} ref={historyHeading}>{selectedTarget.name}</h2>
                     <span className="hint">last {windowLabel} · {selectedTarget.type === "ilo" ? "temperature / power" : isHostChart ? "CPU / memory %" : "latency (ms)"}</span>
                   </div>
                 </div>
@@ -288,7 +338,11 @@ export default function Dashboard() {
                       </button>
                     ))}
                   </div>
-                  <span className="type-tag"><Icon name="clock" size={12} />{selectedTarget.type}</span>
+                  {isVm(selectedTarget) ? (
+                    <button className="btn ghost small" onClick={() => { setEditVm(selectedTarget.name); setShowManager(true); }}>
+                      <Icon name="pencil" size={14} />Edit VM monitor
+                    </button>
+                  ) : <span className="type-tag"><Icon name="clock" size={12} />{selectedTarget.type}</span>}
                 </div>
               </div>
               {selectedType === "snmp" && (
@@ -299,6 +353,7 @@ export default function Dashboard() {
                 </>
               )}
               <HistoryChart samples={history} type={selectedTarget.type} />
+              <ProbeLocations key={selectedTarget.name} target={selectedTarget} />
               {selectedTarget.type === "vmware" && <HypervisorFacts target={selectedTarget} />}
               {selectedTarget.type === "ilo" && <IloFacts target={selectedTarget} />}
               {!isHostChart && latencyStats && (
@@ -313,17 +368,19 @@ export default function Dashboard() {
               )}
             </div>
           )}
-          <AlertsPanel active={active} recent={recent} />
+          <AlertsPanel active={active} recent={recent} targets={targets} onChanged={refresh} />
         </div>
       )}
 
       {warRoom && <WarRoom targets={targets} active={active} connected={connected} onExit={() => setWarRoom(false)} />}
       {showTopology && <Topology open={showTopology} onClose={() => setShowTopology(false)} notify={notify} targets={targets} />}
-      <Discovery open={showDiscovery} onClose={() => setShowDiscovery(false)} notify={notify} onChanged={refresh}
+      <Discovery open={showDiscovery} onClose={() => { setShowDiscovery(false); setFocusHypervisor(false); }}
+        focusHypervisor={focusHypervisor} notify={notify} onChanged={refresh}
         onOpenTopology={() => setShowTopology(true)} />
       <UptimeReport open={showReport} onClose={() => setShowReport(false)} />
       <Notifications open={showNotify} onClose={() => setShowNotify(false)} notify={notify} browser={browser} />
-      <TargetManager open={showManager} onClose={() => setShowManager(false)} targets={targets} onChanged={refresh} onRetarget={retarget} notify={notify} />
+      <TargetManager open={showManager} onClose={() => { setShowManager(false); setEditVm(null); }}
+        editTarget={editVm} targets={targets} onChanged={refresh} onRetarget={retarget} notify={notify} />
       <Toasts toasts={toasts} onDismiss={dismiss} />
     </main>
   );

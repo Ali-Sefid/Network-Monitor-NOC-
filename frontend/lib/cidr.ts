@@ -151,3 +151,14 @@ export function containsAddress(spec: string, ip: string): boolean {
 export const isPrivateCidr = (raw: string) => parseCidr(raw)?.private ?? true;
 
 export const addresses = (n: number) => `${n} ${n === 1 ? "address" : "addresses"}`;
+
+// The sweep omits the network and broadcast addresses through /30.
+export function sweepAddressKey(spec: string): string | null {
+  const parsed = parseCidr(spec);
+  if (!parsed) return null;
+  const range = rangeBounds(parsed.network);
+  if (range) return `${range.start}-${range.end}`;
+  const [base, bits] = parsed.network.split("/");
+  const start = toInt(base) + (Number(bits) < 31 ? 1 : 0);
+  return `${start}-${start + parsed.hosts - 1}`;
+}

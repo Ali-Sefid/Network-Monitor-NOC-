@@ -43,6 +43,7 @@ export interface VmwareExtra {
   hypervisor?: string;
   vm_name?: string;
   host?: string;
+  host_moid?: string;
   connection_state?: string;
   maintenance?: boolean;
   power_state?: string;
@@ -99,14 +100,15 @@ export interface IloExtra {
   memory_total_gib?: number | null;
   max_temperature_c?: number | null;
   inlet_temperature_c?: number | null;
-  temperatures?: { locale: string; location: string; celsius: number; condition: string }[];
+  temperatures?: { locale?: string; location: string; celsius: number | null; condition: string }[];
   fan_count?: number | null;
   healthy_fan_count?: number | null;
   max_fan_percent?: number | null;
-  fans?: { location: string; condition: string; rpm: number | null }[];
+  fans?: { location: string; condition: string; rpm?: number | null }[];
   power_watts?: number | null;
+  power_source?: "power_supplies";
   power_capacity_watts?: number | null;
-  power_supplies?: { condition: string; capacity_watts: number | null; used_watts: number | null }[];
+  power_supplies?: { location?: string; condition: string; capacity_watts?: number | null; used_watts?: number | null }[];
   host_os?: string;
   host_os_version?: string;
   sys_descr?: string;
@@ -195,6 +197,9 @@ export interface Alert {
   kind: string;
   message: string;
   active: number;
+  acknowledged_by?: string | null;
+  acknowledged_at?: number | null;
+  notification_muted?: number;
 }
 
 async function get<T>(path: string): Promise<T> {
@@ -221,12 +226,66 @@ async function send<T>(method: string, path: string, body?: unknown): Promise<T>
   return res.json() as Promise<T>;
 }
 
-export const fetchTargets = () => get<Target[]>("/api/targets");
+// Older SNMP samples can contain a zero aggregate alongside valid per-supply
+// measurements. Interpret those readings on display without rewriting history.
+function normalizeIloSample(sample: Sample): Sample {
+  const extra = sample.extra as IloExtra | null | undefined;
+  if (extra?.kind !== "ilo" || extra.mode !== "snmp" || extra.power_source || extra.power_watts !== 0) return sample;
+  const watts = extra.power_supplies?.map((supply) => supply.used_watts) ?? [];
+  if (!watts.some((value) => typeof value === "number" && value > 0)) return sample;
+  if (!watts.every((value): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0)) {
+    return { ...sample, extra: { ...extra, power_watts: null } };
+  }
+  return { ...sample, extra: { ...extra, power_watts: watts.reduce((total, value) => total + value, 0), power_source: "power_supplies" } };
+}
+
+export const fetchTargets = () => get<Target[]>("/api/targets").then((targets) => targets.map((target) =>
+  target.type === "ilo" && target.latest ? { ...target, latest: normalizeIloSample(target.latest) } : target));
 export const fetchAlerts = () => get<{ active: Alert[]; recent: Alert[] }>("/api/alerts");
+export const acknowledgeAlert = (id: number, operator: string) =>
+  send<Alert>("POST", `/api/alerts/${id}/acknowledge`, { operator });
+
+export interface MaintenanceWindow {
+  id: number;
+  target: string | null;
+  starts_at: number;
+  ends_at: number;
+  reason: string;
+}
+export const fetchMaintenance = () => get<MaintenanceWindow[]>("/api/maintenance");
+export const createMaintenance = (window: Omit<MaintenanceWindow, "id">) =>
+  send<{ id: number }>("POST", "/api/maintenance", window);
+export const endMaintenance = (id: number) => send<void>("DELETE", `/api/maintenance/${id}`);
+
+export interface ProbeObservation {
+  location: string;
+  observed_at: number | null;
+  up: number | null;
+  latency_ms: number | null;
+  stale: boolean;
+}
+export const fetchProbeObservations = (target: string) =>
+  get<ProbeObservation[]>(`/api/probe-observations?target=${encodeURIComponent(target)}`);
+
+export interface SwitchPort {
+  key: string;
+  name: string;
+  note: string;
+  last_seen: number | null;
+  interface_sample_at: number | null;
+  speed_bps: number | null;
+  oper_status: "up" | "down" | null;
+  neighbors: { protocol: string; device: string; port: string; address: string | null; seen_at: number }[];
+}
+export const fetchSwitchDevices = () => get<string[]>("/api/switch-ports/devices");
+export const fetchSwitchPorts = (device: string) =>
+  get<SwitchPort[]>(`/api/switch-ports?device=${encodeURIComponent(device)}`);
+export const saveSwitchPortNote = (device: string, port: string, note: string) =>
+  send<void>("PUT", "/api/switch-ports/note", { device, port, note });
 export const fetchHistory = (name: string, minutes = 60) =>
   get<{ target: string; minutes: number; samples: Sample[] }>(
     `/api/targets/${encodeURIComponent(name)}/history?minutes=${minutes}`,
-  );
+  ).then((history) => ({ ...history, samples: history.samples.map(normalizeIloSample) }));
 
 // --- Bandwidth (SNMP interface throughput, derived from counter deltas) ---
 
@@ -597,6 +656,9 @@ export interface ScanDetail extends ScanRecord { hosts: ScanHost[] }
 export const fetchScanHistory = (limit = 50) =>
   get<{ scans: ScanRecord[]; total: number }>(`/api/discovery/scans?limit=${limit}`);
 export const fetchScanDetail = (id: number) => get<ScanDetail>(`/api/discovery/scans/${id}`);
+export type SweepComparison = Record<"new" | "seen_again" | "not_seen", ScanHost[]>;
+export const compareSweeps = (earlier: number, later: number) =>
+  get<SweepComparison>(`/api/discovery/scans/${later}/compare?earlier=${earlier}`);
 export const deleteScan = (id: number) => send<{ scan: ScanDetail }>("DELETE", `/api/discovery/scans/${id}`);
 export const clearScanHistory = () => send<{ scans: ScanDetail[] }>("DELETE", "/api/discovery/scans");
 export const restoreScanHistory = (scans: ScanDetail[]) =>
@@ -886,8 +948,8 @@ export interface TopologyComparison {
 export const fetchTopologyBaselines = () => get<TopologyBaseline[]>("/api/topology/baselines");
 export const saveTopologyBaseline = (name: string) =>
   send<TopologyBaseline>("POST", "/api/topology/baselines", { name });
-export const compareTopologyBaseline = (id: number) =>
-  get<TopologyComparison>(`/api/topology/baselines/${id}/compare`);
+export const compareTopologyBaseline = (id: number, site?: string) =>
+  get<TopologyComparison>(`/api/topology/baselines/${id}/compare${site ? `?site=${encodeURIComponent(site)}` : ""}`);
 /** A deleted baseline comes back whole so the undo can put the exact map back. */
 export type DeletedTopologyBaseline = TopologyBaseline & { graph: TopoGraph };
 export const deleteTopologyBaseline = (id: number) =>

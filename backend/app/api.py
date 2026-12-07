@@ -4,12 +4,14 @@ Targets and settings are stored in the database and editable at runtime, so the
 monitor can be reconfigured for any company from the UI without a restart.
 """
 import asyncio
+import hmac
 import json
 import math
 import threading
+import time
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
 
 from . import database as db
 from . import bandwidth
@@ -19,11 +21,13 @@ from . import ilo
 from . import lldp
 from . import nmap_scan
 from . import notifications
+from . import ports
 from . import ranges
 from . import runtime
 from . import snmp
 from . import topology
 from . import vmware
+from .config import settings
 from .targets import validate_target
 
 router = APIRouter(prefix="/api")
@@ -80,6 +84,11 @@ def _remember_target(target: dict) -> None:
     while len(_deleted_targets) > DELETED_TARGET_KEEP:
         _deleted_targets.pop(next(iter(_deleted_targets)))
     _remember_history(name, db.clear_target_history(name))
+
+
+def _remove_target(target: dict) -> None:
+    _remember_target(target)
+    db.delete_target(target["name"], vm_exclusion=vmware.vm_exclusion(target))
 
 
 def _history_counts(snapshot: dict) -> dict:
@@ -203,10 +212,11 @@ def update_target(name: str, payload: dict):
         for field in SNMP_CONFIG:
             if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
                 body[field] = existing[field]
-    if (body.get("type") or existing.get("type")) == "vmware":
+    if existing.get("type") == "vmware":
+        if body["type"] != "vmware" or body["address"] != existing["address"]:
+            raise HTTPException(422, "Only the monitoring display name can be edited for a VMware target.")
         for field in VMWARE_CONFIG:
-            if body.get(field) in (None, "") and existing.get(field) not in (None, ""):
-                body[field] = existing[field]
+            body[field] = existing.get(field)
     if (body.get("type") or existing.get("type")) == "ilo":
         # A blank password keeps the stored credential; an empty pin still clears it.
         if body.get("password") in (None, "") and existing.get("password"):
@@ -250,29 +260,31 @@ def restore_target_history(name: str):
 
 @router.delete("/targets/{name:path}", status_code=204)
 def delete_target(name: str):
-    existing = db.get_target(name)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="Unknown target")
-    # Undo must not need the credentials back from the browser (they are never
-    # sent there), so the full row — and the record that goes with it — is kept
-    # server-side for a short while.
-    _remember_target(existing)
-    db.delete_target(name)
+    with vmware.target_changes:
+        existing = db.get_target(name)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Unknown target")
+        _remove_target(existing)
     return None
 
 
 @router.post("/targets/{name:path}/restore")
 def restore_target(name: str):
-    if db.get_target(name) is not None:
-        raise HTTPException(status_code=409, detail=f"Target '{name}' already exists.")
-    snapshot = _deleted_targets.pop(name, None)
-    if snapshot is None:
-        raise HTTPException(status_code=404, detail="Nothing to restore for this target — add it again.")
-    db.upsert_target(snapshot)
-    history = _forget_history(name)
-    # The count travels back so the panel can say what it actually did: the buffer is
-    # short-lived and in memory, so a restore after a restart brings the device alone.
-    restored = db.restore_target_history(name, history) if history else 0
+    with vmware.target_changes:
+        if db.get_target(name) is not None:
+            raise HTTPException(status_code=409, detail=f"Target '{name}' already exists.")
+        snapshot = _deleted_targets.get(name)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="Nothing to restore for this target — add it again.")
+        exclusion = vmware.vm_exclusion(snapshot)
+        if exclusion and snapshot["moid"] in vmware.monitored_map():
+            raise HTTPException(status_code=409, detail="This virtual machine is already monitored.")
+        db.upsert_target(snapshot)
+        if exclusion:
+            db.resume_vm(*exclusion)
+        _deleted_targets.pop(name)
+        history = _forget_history(name)
+        restored = db.restore_target_history(name, history) if history else 0
     return {**_redact_target(snapshot), "history": restored}
 
 
@@ -314,6 +326,124 @@ def update_settings(payload: SettingsPayload):
 @router.get("/alerts")
 def list_alerts():
     return {"active": db.active_alerts(), "recent": db.recent_alerts()}
+
+
+class AcknowledgePayload(BaseModel):
+    operator: str = Field(min_length=1, max_length=100)
+
+
+@router.post("/alerts/{alert_id}/acknowledge")
+def acknowledge_alert(alert_id: int, payload: AcknowledgePayload):
+    operator = payload.operator.strip()
+    if not operator:
+        raise HTTPException(422, "Enter an operator name.")
+    row = db.acknowledge_alert(alert_id, operator)
+    if row is None:
+        raise HTTPException(404, "Alert not found.")
+    if row["acknowledged_at"] is None:
+        raise HTTPException(409, "The alert has already resolved.")
+    return row
+
+
+class MaintenancePayload(BaseModel):
+    target: str | None = Field(default=None, max_length=200)
+    starts_at: float = Field(allow_inf_nan=False)
+    ends_at: float = Field(allow_inf_nan=False)
+    reason: str = Field(min_length=1, max_length=300)
+
+
+@router.get("/maintenance")
+def list_maintenance():
+    return db.maintenance_windows()
+
+
+@router.post("/maintenance", status_code=201)
+def create_maintenance(payload: MaintenancePayload):
+    reason = payload.reason.strip()
+    if not reason or payload.ends_at <= max(payload.starts_at, time.time()):
+        raise HTTPException(422, "Enter a reason and an end time after both the start and the current time.")
+    window_id = db.add_maintenance(payload.target, payload.starts_at, payload.ends_at, reason)
+    if window_id is None:
+        raise HTTPException(404, "Target not found.")
+    return {"id": window_id}
+
+
+@router.delete("/maintenance/{window_id}", status_code=204)
+def end_maintenance(window_id: int):
+    db.end_maintenance(window_id)
+
+
+class PortNotePayload(BaseModel):
+    device: str = Field(min_length=1, max_length=255)
+    port: str = Field(min_length=1, max_length=255)
+    note: str = Field(max_length=2000)
+
+
+@router.get("/switch-ports/devices")
+def switch_devices():
+    return db.port_inventory_devices()
+
+
+@router.get("/switch-ports")
+def switch_ports(device: str):
+    return ports.inventory(device) if device.strip() else []
+
+
+@router.put("/switch-ports/note", status_code=204)
+def update_port_note(payload: PortNotePayload):
+    device, key = payload.device.strip(), ports.port_key(payload.port)
+    if not device or not key:
+        raise HTTPException(422, "A device and port are required.")
+    if key not in {row["key"] for row in ports.inventory(device)}:
+        raise HTTPException(404, "Port not found.")
+    db.save_port_note(device, key, payload.note.strip())
+
+
+class ProbeObservation(BaseModel):
+    target: str = Field(min_length=1, max_length=512)
+    observed_at: float = Field(allow_inf_nan=False)
+    up: bool
+    latency_ms: float | None = Field(default=None, ge=0, le=3_600_000, allow_inf_nan=False)
+
+
+class ProbeReport(BaseModel):
+    location: str = Field(min_length=1, max_length=64)
+    observations: list[ProbeObservation] = Field(min_length=1, max_length=64)
+
+
+@router.post("/probe-observations")
+def report_probe_observations(payload: ProbeReport, request: Request):
+    if not settings.probe_tokens:
+        raise HTTPException(404, "Location reporting is disabled.")
+    if request.url.scheme != "https" and (not request.client or request.client.host not in {"127.0.0.1", "::1"}):
+        raise HTTPException(403, "Location reporting requires HTTPS.")
+    expected = settings.probe_tokens.get(payload.location, "")
+    scheme, _, supplied = request.headers.get("Authorization", "").partition(" ")
+    if (len(expected) < 32 or scheme.lower() != "bearer"
+            or not hmac.compare_digest(supplied.encode(), expected.encode())):
+        raise HTTPException(401, "Invalid location credentials.")
+    now = time.time()
+    if any(not now - 300 <= row.observed_at <= now + 30 for row in payload.observations):
+        raise HTTPException(422, "Observation timestamps must be current. Check the reporting machine's clock.")
+    if len({row.target for row in payload.observations}) != len(payload.observations):
+        raise HTTPException(422, "Send one observation per target.")
+    return {"saved": db.save_probe_observations(payload.location, [row.model_dump() for row in payload.observations])}
+
+
+@router.get("/probe-observations")
+def list_probe_observations(target: str):
+    now = time.time()
+    rows = db.probe_observations(target)
+    by_location = {row["location"]: row for row in rows}
+    result = []
+    for location, token in sorted(settings.probe_tokens.items()):
+        if len(token) < 32:
+            continue
+        row = by_location.get(location)
+        result.append({**row, "stale": now - row["observed_at"] > 180} if row else {
+            "location": location, "up": None, "observed_at": None, "latency_ms": None, "stale": False,
+        })
+    return result
 
 
 # --- Uptime / SLA reporting ---
@@ -422,6 +552,16 @@ def get_scan_detail(scan_id: int):
     if scan is None:
         raise HTTPException(status_code=404, detail="That sweep is no longer in the history.")
     return scan
+
+
+@router.get("/discovery/scans/{scan_id}/compare")
+def compare_scan(scan_id: int, earlier: int):
+    previous = get_scan_detail(earlier)
+    current = get_scan_detail(scan_id)
+    try:
+        return discovery.compare_sweeps(previous, current)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.delete("/discovery/scans")
@@ -774,15 +914,15 @@ def monitor_vmware_hosts(payload: VMwareMonitorPayload):
 @router.post("/vmware/unmonitor")
 def unmonitor_vmware(payload: VMwareMonitorPayload):
     """Stop monitoring hypervisor objects. Their targets go, vSphere objects never do."""
-    try:
-        rows, refused = vmware.targets_by_moid(payload.moids)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
-    removed = []
-    for row in rows:
-        _remember_target(row)      # the same undo the Manage panel offers
-        db.delete_target(row["name"])
-        removed.append(row["name"])
+    with vmware.target_changes:
+        try:
+            rows, refused = vmware.targets_by_moid(payload.moids)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        removed = []
+        for row in rows:
+            _remove_target(row)
+            removed.append(row["name"])
     return {"removed": removed, "refused": refused, "targets": removed}
 
 
@@ -790,14 +930,16 @@ def unmonitor_vmware(payload: VMwareMonitorPayload):
 def delete_vmware(remove_targets: bool = True):
     """Forget the endpoint. `remove_targets` also drops the hypervisor targets it owns —
     without a login they can only ever read as down."""
-    return vmware.disconnect(remove_targets=remove_targets)
+    with vmware.target_changes:
+        return vmware.disconnect(remove_targets=remove_targets)
 
 
 @router.post("/vmware/restore")
 def restore_vmware():
     """Undo a disconnect from the server-side tombstone. There is no body on purpose:
     the forgotten row holds the vSphere password, which must never cross the wire."""
-    return vmware.restore()
+    with vmware.target_changes:
+        return vmware.restore()
 
 
 # --- Topology / rack map ---
@@ -860,8 +1002,8 @@ def save_topology_baseline(payload: TopologyBaselinePayload):
 
 
 @router.get("/topology/baselines/{baseline_id}/compare")
-def compare_topology_baseline(baseline_id: int):
-    report = topology.compare_baseline(baseline_id)
+def compare_topology_baseline(baseline_id: int, site: str | None = None):
+    report = topology.compare_baseline(baseline_id, site)
     if report is None:
         raise HTTPException(status_code=404, detail="Unknown topology baseline")
     return report

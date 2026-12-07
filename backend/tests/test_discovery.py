@@ -37,6 +37,23 @@ def test_parse_network_single_host():
     assert discovery.parse_network("10.0.0.5/32") == ["10.0.0.5"]
 
 
+def test_compare_completed_sweeps_uses_the_probed_addresses():
+    earlier = {"id": 1, "cidr": "10.0.0.0/29", "status": "done", "scanned": 6, "total": 6,
+               "found": 2, "started_at": 1, "hosts": [{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}]}
+    later = {**earlier, "id": 2, "cidr": "10.0.0.1-10.0.0.6", "started_at": 2,
+             "hosts": [{"ip": "10.0.0.2"}, {"ip": "10.0.0.3"}]}
+    assert discovery.compare_sweeps(earlier, later) == {
+        "new": [{"ip": "10.0.0.3"}], "seen_again": [{"ip": "10.0.0.2"}],
+        "not_seen": [{"ip": "10.0.0.1"}],
+    }
+    with pytest.raises(ValueError, match="complete"):
+        discovery.compare_sweeps(earlier, {**later, "hosts": []})
+    with pytest.raises(ValueError, match="same addresses"):
+        discovery.compare_sweeps(earlier, {**later, "cidr": "10.0.0.2-10.0.0.7"})
+    with pytest.raises(ValueError, match="earlier sweep"):
+        discovery.compare_sweeps(later, earlier)
+
+
 def test_parse_network_point_to_point():
     assert discovery.parse_network("10.0.0.0/31") == ["10.0.0.0", "10.0.0.1"]
 

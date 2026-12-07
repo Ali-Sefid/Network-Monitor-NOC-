@@ -42,6 +42,7 @@ import logging
 import re
 import socket
 import ssl
+from threading import RLock
 import time
 
 from . import database as db
@@ -319,6 +320,10 @@ def restore_connection(snapshot: dict) -> int:
 # --- Sessions ---
 
 _session: dict = {"si": None, "stamp": ""}
+
+# Share the lock across automatic enrollment, explicit removal and Undo.
+target_changes = RLock()
+INVENTORY_REFRESH_SECONDS = 300
 
 
 def _stamp(conn: dict) -> str:
@@ -1067,6 +1072,17 @@ async def start_refresh(*, mock: bool | None = None) -> dict:
     return _snapshot()
 
 
+async def refresh_if_due() -> None:
+    conn = get_connection(redact=False)
+    if not conn or not conn.get("connected_at") or (_state and _state["status"] == "running"):
+        return
+    snapshot = stored_inventory() or {}
+    last_read = float(snapshot.get("collected_at") or 0)
+    last_attempt = float((_state or {}).get("started_at") or 0)
+    if time.time() - max(last_read, last_attempt) >= INVENTORY_REFRESH_SECONDS:
+        await start_refresh()
+
+
 async def _run(conn: dict, use_mock: bool) -> None:
     global _state
     endpoint = f"{conn['host']}:{conn.get('port') or DEFAULT_PORT}"
@@ -1085,20 +1101,18 @@ async def _run(conn: dict, use_mock: bool) -> None:
         if _cancel.is_set():
             _state["status"] = "cancelled"
             return
-        if get_connection(redact=False) is None:
+        current = get_connection(redact=False)
+        if current is None or endpoint_key(current) != endpoint_key(conn):
             # The endpoint was forgotten while this read was in flight. Storing the
             # snapshot and re-saving the row would resurrect a connection the
             # operator has just deleted, along with its password.
             _state["status"] = "cancelled"
             return
-        inventory["monitored"] = monitored_map()
-        db.write_json_key(INVENTORY_KEY, inventory)
         about = inventory.get("about") or {}
         # A read can outlive an edit: the operator may have rotated the password or
         # re-approved a renewed certificate while it ran. Refresh from the row as it is
         # now and write back only what this read learned, so a stale snapshot cannot
         # clobber a credential with the one captured at start_refresh().
-        current = get_connection(redact=False) or conn
         conn = save_connection({
             "host": current["host"], "port": current.get("port"),
             "mock": current.get("mode") == "mock",
@@ -1111,6 +1125,7 @@ async def _run(conn: dict, use_mock: bool) -> None:
             # whose inventory it is still showing underneath.
             "connected": time.time(),
         }, current=current)
+        store_inventory(inventory, conn, enroll=use_mock == (conn.get("mode") == "mock"))
         # Host targets are registered when the operator opts in, never on every read: a
         # host removed in Manage is a decision, and a refresh that re-created it would
         # put a device back the operator just deleted — history and all. The host card
@@ -1186,6 +1201,19 @@ def target_name_for(kind: str, name: str) -> str:
     return f"ESXi {name}" if kind == "host" else name
 
 
+def endpoint_key(conn: dict) -> str:
+    return f"{conn.get('mode', 'live')}:{conn['host']}:{conn.get('port') or DEFAULT_PORT}"
+
+
+def vm_exclusion(target: dict) -> tuple[str, str] | None:
+    if target.get("type") != "vmware" or target.get("kind") != "vm" or not target.get("moid"):
+        return None
+    conn = get_connection(redact=False)
+    if conn and target["address"] == conn["host"]:
+        return endpoint_key(conn), str(target["moid"])
+    return None
+
+
 def monitored_map() -> dict[str, str]:
     """moid -> target name, for every hypervisor target already in the database."""
     out: dict[str, str] = {}
@@ -1225,50 +1253,95 @@ def _datastore_names() -> dict[str, str]:
             for ds in inv.get("datastores") or [] if isinstance(ds, dict) and ds.get("moid")}
 
 
-def monitor_vms(moids: list[str]) -> dict:
-    """Promote virtual machines to real targets so alerts, uptime, history and the
-    topology map apply to them exactly as they do to a switch."""
-    conn = get_connection(redact=False)
-    if not conn:
-        raise ValueError("No hypervisor is configured yet.")
-    inventory = stored_inventory()
-    if inventory is None:
-        raise ValueError("Read the hypervisor inventory before monitoring VMs.")
+def _vm_target(vm: dict, conn: dict, name: str) -> dict:
+    return validate_target({
+        "name": name, "type": "vmware", "address": conn["host"], "kind": "vm",
+        "moid": vm["moid"], "instance_uuid": vm.get("instance_uuid") or "",
+        "hypervisor": vm.get("host") or conn["host"], "vm_name": vm["name"],
+    })
+
+
+def _register_vms(conn: dict, inventory: dict, wanted: list[str], *, auto: bool) -> dict:
     by_moid = _vm_by_moid(inventory)
-    wanted = [str(m).strip() for m in moids if str(m).strip()]
-    if not wanted:
-        raise ValueError("Pick at least one virtual machine.")
-    if len(wanted) > MAX_VMS:
-        raise ValueError(f"A batch is capped at {MAX_VMS} virtual machines.")
     existing = {t["name"]: t for t in db.list_targets()}
-    created: list[str] = []
-    updated: list[str] = []
-    refused: list[str] = []
+    tracked = {str(t["moid"]): t["name"] for t in existing.values()
+               if t.get("type") == "vmware" and t.get("kind") == "vm" and t.get("moid")
+               and t["address"] == conn["host"]}
+    endpoint = endpoint_key(conn)
+    excluded = db.vmware_exclusions(endpoint) if auto else set()
+    candidates, updated, refused = [], [], []
     for moid in dict.fromkeys(wanted):
+        if moid in excluded:
+            continue
         vm = by_moid.get(moid)
-        if vm is None:
+        if vm is None or not moid or not vm.get("name"):
             refused.append(f"{moid} is not in the current inventory — read it again.")
             continue
         if vm.get("template"):
-            refused.append(f"{vm['name']} is a template, so it has no running state to monitor.")
+            if not auto:
+                refused.append(f"{vm['name']} is a template, so it has no running state to monitor.")
+            continue
+        if moid in tracked:
+            if not auto:
+                db.resume_vm(endpoint, moid)
+                updated.append(tracked[moid])
             continue
         name = target_name_for("vm", vm["name"])
-        clash = existing.get(name)
-        if clash is not None and (clash.get("type") != "vmware"
-                                  or str(clash.get("moid") or "") != moid):
-            refused.append(f"A target named {name} already covers something else — "
-                           "rename it or the virtual machine first.")
-            continue
-        target = validate_target({
-            "name": name, "type": "vmware", "address": conn["host"], "kind": "vm",
-            "moid": moid, "instance_uuid": vm.get("instance_uuid") or "",
-            "hypervisor": vm.get("host") or conn["host"], "vm_name": vm["name"],
-        })
-        db.upsert_target(target)
-        (updated if clash else created).append(name)
+        if name in existing:
+            base = f"{name} ({moid})"
+            name, suffix = base, 2
+            while name in existing:
+                name = f"{base} {suffix}"
+                suffix += 1
+        target = _vm_target(vm, conn, name)
+        candidates.append(target)
         existing[name] = target
-    return {"created": created, "updated": updated, "refused": refused,
-            "targets": created + updated}
+    created = db.insert_targets_if_absent(candidates) if candidates else []
+    created_names = set(created)
+    for target in candidates:
+        if target["name"] not in created_names:
+            refused.append(f"A target named {target['name']} was just added. Read the inventory again.")
+        elif not auto:
+            db.resume_vm(endpoint, target["moid"])
+    return {"created": created, "updated": updated, "refused": refused, "targets": created + updated}
+
+
+def store_inventory(inventory: dict, conn: dict, *, enroll: bool = True) -> None:
+    with target_changes:
+        inventory["source"] = endpoint_key(conn)
+        inventory["simulated"] = not enroll
+        if enroll:
+            _register_vms(conn, inventory, list(_vm_by_moid(inventory)), auto=True)
+        inventory["monitored"] = monitored_map()
+        db.write_json_key(INVENTORY_KEY, inventory)
+
+
+def enroll_saved_inventory() -> None:
+    with target_changes:
+        conn = get_connection(redact=False)
+        inventory = stored_inventory()
+        if (conn and conn.get("connected_at") and inventory and not inventory.get("simulated")
+                and inventory.get("source", endpoint_key(conn)) == endpoint_key(conn)):
+            _register_vms(conn, inventory, list(_vm_by_moid(inventory)), auto=True)
+
+
+def monitor_vms(moids: list[str]) -> dict:
+    """Promote virtual machines to real targets so alerts, uptime, history and the
+    topology map apply to them exactly as they do to a switch."""
+    wanted = [str(m).strip() for m in moids if str(m).strip()]
+    with target_changes:
+        conn = get_connection(redact=False)
+        if not conn:
+            raise ValueError("No hypervisor is configured yet.")
+        inventory = stored_inventory()
+        if (inventory is None or inventory.get("simulated")
+                or inventory.get("source", endpoint_key(conn)) != endpoint_key(conn)):
+            raise ValueError("Read the hypervisor inventory before monitoring VMs.")
+        if not wanted:
+            raise ValueError("Pick at least one virtual machine.")
+        if len(wanted) > MAX_VMS:
+            raise ValueError(f"A batch is capped at {MAX_VMS} virtual machines.")
+        return _register_vms(conn, inventory, wanted, auto=False)
 
 
 def register_hosts(inventory: dict, conn: dict, moids: list[str] | None = None) -> dict:
@@ -1431,12 +1504,17 @@ def _vm_sample(si, row: dict, out: dict, endpoint: str) -> dict:
     host_moid = _text(_attr(row.get("runtime.host"), "_moId")) or _text(row.get("runtime.host"))
     hosts = host_speeds(si, [host_moid], endpoint) if host_moid else {}
     vm = vm_row(row, hosts, _datastore_names())
+    return _apply_vm_sample(vm, out)
+
+
+def _apply_vm_sample(vm: dict, out: dict) -> dict:
     power = vm["power_state"]
     out["up"] = power == "poweredOn"
     out["cpu"] = vm["cpu_pct"]
     out["mem"] = vm["mem_pct"]
     out["extra"] = {
         "kind": "vm", "moid": vm["moid"], "vm_name": vm["name"], "host": vm["host"],
+        "host_moid": vm.get("host_moid", ""),
         "power_state": power, "guest_state": vm["guest_state"],
         "tools_status": vm["tools_status"], "tools_running": vm["tools_running"],
         "ip": vm["ips"][0] if vm["ips"] else "", "ips": vm["ips"],
@@ -1458,6 +1536,60 @@ def _vm_sample(si, row: dict, out: dict, endpoint: str) -> dict:
             f"VMware Tools is {vm['tools_running']}, so the guest CPU and memory "
             "figures may be stale.")
     return out
+
+
+def poll_vms(targets: list[dict]) -> list[dict]:
+    """Read VM properties in one batch and keep each target's sample independent."""
+    if not targets:
+        return []
+    conn = get_connection(redact=False)
+    rows: dict = {}
+    error = None
+    if not conn:
+        error = VMwareError("no-connection", "No hypervisor is configured.", "Reconnect the endpoint.")
+    elif conn.get("mode") == "mock":
+        rows = _vm_by_moid(stored_inventory() or mock_inventory())
+    else:
+        endpoint = f"{conn['host']}:{conn.get('port') or DEFAULT_PORT}"
+        try:
+            vim, _, _, _ = _sdk()
+            si = session_for(conn)
+            raw = _rows_from_content(si.RetrieveContent(), [(vim.VirtualMachine, VM_PROPS)])
+            if len(raw) > MAX_VMS:
+                raise VMwareError("inventory", f"The inventory exceeds {MAX_VMS} virtual machines.",
+                                  "Use a login limited to the inventory you need.")
+            host_ids = sorted({moid for row in raw
+                               if (moid := _text(_attr(row.get("runtime.host"), "_moId")))})
+            if len(host_ids) > MAX_HOSTS:
+                raise VMwareError("inventory", f"The inventory exceeds {MAX_HOSTS} ESXi hosts.",
+                                  "Use a login limited to the inventory you need.")
+            hosts = host_speeds(si, host_ids, endpoint)
+            datastores = _datastore_names()
+            rows = {row["_moid"]: vm_row(row, hosts, datastores) for row in raw}
+        except Exception as exc:
+            error = exc if isinstance(exc, VMwareError) else classify(exc, endpoint, api_type=conn.get("api_type", ""))
+            if error.kind != "inventory":
+                drop_session(logout=False)
+    result = []
+    for target in targets:
+        sample = {"target": target["name"], "up": False, "latency_ms": None,
+                  "status_code": None, "cpu": None, "mem": None}
+        vm = rows.get(str(target.get("moid")))
+        expected = target.get("instance_uuid")
+        if conn and conn["host"] != target["address"]:
+            problem = VMwareError("endpoint-changed", "This VM belongs to a different hypervisor endpoint.",
+                                  "Reconnect its hypervisor or remove this monitoring target.")
+        elif error:
+            problem = error
+        elif vm and not vm["template"] and (not expected or not vm["instance_uuid"] or expected == vm["instance_uuid"]):
+            result.append(_apply_vm_sample(vm, sample))
+            continue
+        else:
+            problem = VMwareError("gone", "This VM is missing or its inventory identity changed.",
+                                  "Check the hypervisor inventory and monitoring target.")
+        sample["extra"] = {"kind": "vm", "moid": target.get("moid"), **problem.as_dict()}
+        result.append(sample)
+    return result
 
 
 def mock_poll(target: dict, kind: str) -> dict:
@@ -1489,6 +1621,7 @@ def mock_poll(target: dict, kind: str) -> dict:
     base["extra"] = {
         "kind": "vm", "mode": "mock", "moid": target.get("moid", ""),
         "vm_name": vm.get("name", ""), "host": vm.get("host", ""),
+        "host_moid": vm.get("host_moid", ""),
         "power_state": power, "guest_state": vm.get("guest_state", ""),
         "tools_status": vm.get("tools_status", ""), "tools_running": vm.get("tools_running", ""),
         "ip": (vm.get("ips") or [""])[0], "ips": vm.get("ips", []),
@@ -1523,8 +1656,7 @@ async def connect(host, port=None, user: str = "", password: str = "", *,
             "password": password or "mock", "pin": clean_pin(approve) or MOCK_PIN,
             "monitor_hosts": monitor_hosts, "mock": True, "connected": time.time()})
         inventory = mock_inventory()
-        inventory["monitored"] = monitored_map()
-        db.write_json_key(INVENTORY_KEY, inventory)
+        store_inventory(inventory, conn)
         if monitor_hosts:
             register_hosts(inventory, conn)
         return {"status": "connected", "detected": "ESXi host (simulated)",
@@ -1572,8 +1704,7 @@ async def connect(host, port=None, user: str = "", password: str = "", *,
             "product": about["name"], "version": about["version"], "build": about["build"],
             "connected": time.time(),
         }, current=merged)
-        inventory["monitored"] = monitored_map()
-        db.write_json_key(INVENTORY_KEY, inventory)
+        store_inventory(inventory, merged)
         if monitor_hosts:
             register_hosts(inventory, merged)
         return {"connected": True, "about": about, "inventory": inventory, "connection": merged}

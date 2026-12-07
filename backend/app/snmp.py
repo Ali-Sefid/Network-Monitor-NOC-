@@ -57,6 +57,8 @@ OID_SYS_DESCR = "1.3.6.1.2.1.1.1.0"
 OID_SYS_UPTIME = "1.3.6.1.2.1.1.3.0"
 OID_SYS_NAME = "1.3.6.1.2.1.1.5.0"
 OID_IF_DESCR = "1.3.6.1.2.1.2.2.1.2"
+OID_IF_SPEED = "1.3.6.1.2.1.2.2.1.5"
+OID_IF_HIGH_SPEED = "1.3.6.1.2.1.31.1.1.1.15"
 OID_IF_OPER_STATUS = "1.3.6.1.2.1.2.2.1.8"
 OID_IF_IN_OCTETS = "1.3.6.1.2.1.2.2.1.10"
 OID_IF_OUT_OCTETS = "1.3.6.1.2.1.2.2.1.16"
@@ -329,6 +331,7 @@ class MockSNMPClient(SNMPClient):
         # Advance counters roughly like a live link (bytes/sec * elapsed).
         for iface in self._interfaces:
             if iface["oper_status"] == "up":
+                iface["speed_bps"] = 1_000_000_000
                 iface["in_octets"] += int(random.uniform(50_000, 500_000) * elapsed)
                 iface["out_octets"] += int(random.uniform(20_000, 200_000) * elapsed)
             # A v2c agent reports the same traffic in the 64-bit ifXTable counters too.
@@ -414,6 +417,13 @@ class PysnmpClient(SNMPClient):
             uptime_ticks = int(await get(OID_SYS_UPTIME))
             descr = await walk(OID_IF_DESCR)
             status = await walk(OID_IF_OPER_STATUS)
+            speeds = await walk(OID_IF_SPEED)
+            up_indexes = [oid.rsplit(".", 1)[-1] for oid, value in status.items() if _int(value) == 1]
+            needs_high_speed = any(
+                not 0 < (_int(speeds.get(f"{OID_IF_SPEED}.{idx}")) or 0) < 2**32 - 1
+                for idx in up_indexes
+            )
+            high_speeds = await walk(OID_IF_HIGH_SPEED) if needs_high_speed else {}
             in_oct = await walk(OID_IF_IN_OCTETS)
             out_oct = await walk(OID_IF_OUT_OCTETS)
             # ifXTable is optional: an agent without it answers nothing and the 32-bit
@@ -434,6 +444,13 @@ class PysnmpClient(SNMPClient):
                 "in_octets": _int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}")),
                 "out_octets": _int(out_oct.get(f"{OID_IF_OUT_OCTETS}.{idx}")),
             }
+            speed = _int(speeds.get(f"{OID_IF_SPEED}.{idx}"))
+            high_speed = _int(high_speeds.get(f"{OID_IF_HIGH_SPEED}.{idx}"))
+            if row["oper_status"] == "up":
+                if speed and 0 < speed < 2**32 - 1:
+                    row["speed_bps"] = speed
+                elif high_speed and high_speed > 0:
+                    row["speed_bps"] = high_speed * 1_000_000
             in64 = _int(hc_in.get(f"{OID_IF_HC_IN_OCTETS}.{idx}"))
             out64 = _int(hc_out.get(f"{OID_IF_HC_OUT_OCTETS}.{idx}"))
             if in64 is not None:

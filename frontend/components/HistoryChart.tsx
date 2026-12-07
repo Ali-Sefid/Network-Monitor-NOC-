@@ -55,6 +55,13 @@ export default function HistoryChart({ samples, type }: { samples: Sample[]; typ
 
   const isHost = type === "host" || type === "snmp" || type === "vmware";
   const isIlo = type === "ilo";
+  const gaps = isIlo && data.some((point) => point.temperature == null || point.power == null);
+  if (isIlo && data.every((point) => point.temperature == null && point.power == null)) {
+    return <div className="empty">
+      <span className="e-ico"><Icon name="activity" size={22} /></span>
+      No temperature or power readings in this time window.
+    </div>;
+  }
   const unit = isHost ? "%" : "ms";
 
   return (
@@ -95,8 +102,8 @@ export default function HistoryChart({ samples, type }: { samples: Sample[]; typ
                 items wrapped in a Fragment when another chart renders in the same pass. */}
             {isHost && <Area type="monotone" dataKey="cpu" name="CPU" stroke={HUES.cpu} fill="url(#gCpu)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
             {isHost && <Area type="monotone" dataKey="mem" name="Memory" stroke={HUES.mem} fill="url(#gMem)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
-            {isIlo && <Area yAxisId="temperature" type="monotone" dataKey="temperature" name="Max temperature" stroke={HUES.temperature} fill="url(#gTemp)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
-            {isIlo && <Area yAxisId="power" type="monotone" dataKey="power" name="Power draw" stroke={HUES.power} fill="url(#gPower)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
+            {isIlo && <Area yAxisId="temperature" type="monotone" dataKey="temperature" name="Max temperature" stroke={HUES.temperature} fill="url(#gTemp)" strokeWidth={2.2} dot={gaps || data.length === 1 ? { r: 2 } : false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
+            {isIlo && <Area yAxisId="power" type="monotone" dataKey="power" name="Power draw" stroke={HUES.power} fill="url(#gPower)" strokeWidth={2.2} dot={gaps || data.length === 1 ? { r: 2 } : false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
             {!isHost && !isIlo && <Area type="monotone" dataKey="latency" name="Latency" stroke={HUES.latency} fill="url(#gLat)" strokeWidth={2.4} dot={false} activeDot={{ r: 4.5, strokeWidth: 2, stroke: "#04060f" }} />}
           </AreaChart>
         </ResponsiveContainer>

@@ -176,12 +176,21 @@ def _documented_graph(graph: dict) -> dict:
     }
 
 
-def compare_baseline(baseline_id: int) -> dict | None:
+def _site_graph(graph: dict, site: str | None) -> dict:
+    if site is None:
+        return graph
+    nodes = [node for node in graph["nodes"] if node.get("inventory", {}).get("site") == site]
+    ids = {node["id"] for node in nodes}
+    links = [link for link in graph["links"] if link["source"] in ids and link["target"] in ids]
+    return {"nodes": nodes, "links": links}
+
+
+def compare_baseline(baseline_id: int, site: str | None = None) -> dict | None:
     baseline = db.get_topology_baseline(baseline_id)
     if baseline is None:
         return None
-    previous = _documented_graph(_normalize(baseline.pop("graph")))
-    current = _documented_graph(_normalize(db.get_topology_graph() or _empty()))
+    previous = _documented_graph(_site_graph(_normalize(baseline.pop("graph")), site))
+    current = _documented_graph(_site_graph(_normalize(db.get_topology_graph() or _empty()), site))
     changes = []
     for collection, kind in (("nodes", "device"), ("links", "link")):
         before = {row["id"]: row for row in previous[collection]}

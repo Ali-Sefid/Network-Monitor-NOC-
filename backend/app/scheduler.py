@@ -10,6 +10,7 @@ import logging
 from . import alerts
 from . import database as db
 from . import runtime
+from . import vmware
 from .collector import collect_target
 from .config import settings
 
@@ -46,10 +47,27 @@ async def run_once(targets: list[dict]) -> int:
                 # outage from alerting and inflate the uptime/SLA report.
                 return _failed_sample(target["name"])
 
-    samples = await asyncio.gather(*(check(t) for t in targets))
-    interval = await asyncio.to_thread(_persist, samples)
+    vms = [t for t in targets if t.get("type") == "vmware" and t.get("kind") == "vm"]
+    vm_names = {t["name"] for t in vms}
+    vm_poll = asyncio.to_thread(vmware.poll_vms, vms) if vms else asyncio.sleep(0, result=[])
+    regular, vm_samples = await asyncio.gather(
+        asyncio.gather(*(check(t) for t in targets if t["name"] not in vm_names)),
+        vm_poll,
+    )
+    interval = await asyncio.to_thread(_persist_current, regular, vm_samples)
     await asyncio.to_thread(_maintain)
     return interval
+
+
+def _persist_current(samples: list[dict], vm_samples: list[dict]) -> int:
+    if not vm_samples:
+        return _persist(samples)
+    with vmware.target_changes:
+        targets = {t["name"]: t.get("moid") for t in db.list_targets()
+                   if t.get("type") == "vmware" and t.get("kind") == "vm"}
+        current = [row for row in vm_samples if row["target"] in targets
+                   and targets[row["target"]] == row["extra"].get("moid")]
+        return _persist(samples + current)
 
 
 def _persist(samples: list[dict]) -> int:
@@ -81,6 +99,7 @@ async def collection_loop(stop: asyncio.Event) -> None:
         interval = settings.interval_seconds
         try:
             targets = await asyncio.to_thread(db.list_targets)
+            await vmware.refresh_if_due()
             interval = await run_once(targets)
         except Exception:
             # A transient failure (e.g. a SQLite lock during a discovery sweep)

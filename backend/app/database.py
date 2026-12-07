@@ -26,6 +26,12 @@ CREATE TABLE IF NOT EXISTS settings (
     value       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS vmware_exclusions (
+    endpoint TEXT NOT NULL,
+    moid TEXT NOT NULL,
+    PRIMARY KEY (endpoint, moid)
+);
+
 CREATE TABLE IF NOT EXISTS topology_baselines (
     id          INTEGER PRIMARY KEY,
     name        TEXT NOT NULL,
@@ -52,9 +58,30 @@ CREATE TABLE IF NOT EXISTS alerts (
     ts          REAL NOT NULL,
     kind        TEXT NOT NULL,
     message     TEXT NOT NULL,
-    active      INTEGER NOT NULL DEFAULT 1
+    active      INTEGER NOT NULL DEFAULT 1,
+    acknowledged_by TEXT,
+    acknowledged_at REAL,
+    notification_muted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(active);
+
+CREATE TABLE IF NOT EXISTS maintenance_windows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target TEXT,
+    starts_at REAL NOT NULL,
+    ends_at REAL NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_maintenance_ends ON maintenance_windows(ends_at);
+
+CREATE TABLE IF NOT EXISTS probe_observations (
+    target TEXT NOT NULL,
+    location TEXT NOT NULL,
+    observed_at REAL NOT NULL,
+    up INTEGER NOT NULL,
+    latency_ms REAL,
+    PRIMARY KEY (target, location)
+);
 
 CREATE TABLE IF NOT EXISTS uptime_rollup (
     target            TEXT NOT NULL,
@@ -123,6 +150,13 @@ CREATE TABLE IF NOT EXISTS cdp_neighbors (
 );
 CREATE INDEX IF NOT EXISTS idx_cdp_device ON cdp_neighbors(device);
 
+CREATE TABLE IF NOT EXISTS switch_port_notes (
+    device TEXT NOT NULL,
+    port TEXT NOT NULL,
+    note TEXT NOT NULL,
+    PRIMARY KEY (device, port)
+);
+
 CREATE TABLE IF NOT EXISTS lldp_neighbors (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     device          TEXT NOT NULL,
@@ -164,6 +198,11 @@ def get_conn():
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        alert_cols = [row[1] for row in conn.execute("PRAGMA table_info(alerts)")]
+        for col, decl in (("acknowledged_by", "TEXT"), ("acknowledged_at", "REAL"),
+                          ("notification_muted", "INTEGER NOT NULL DEFAULT 0")):
+            if col not in alert_cols:
+                conn.execute(f"ALTER TABLE alerts ADD COLUMN {col} {decl}")
         # Lightweight migrations for databases created before newer columns existed.
         sample_cols = [row[1] for row in conn.execute("PRAGMA table_info(samples)")]
         if "extra" not in sample_cols:
@@ -223,14 +262,46 @@ def upsert_target(target: dict) -> None:
     config = {k: v for k, v in target.items() if k not in ("name", "type", "address")}
     with get_conn() as conn:
         conn.execute(
+            "DELETE FROM probe_observations WHERE target IN "
+            "(SELECT name FROM targets WHERE name=? AND (type<>? OR address<>?))",
+            (target["name"], target["type"], target["address"]),
+        )
+        conn.execute(
             "INSERT INTO targets(name, type, address, config) VALUES(?,?,?,?) "
             "ON CONFLICT(name) DO UPDATE SET type=excluded.type, address=excluded.address, config=excluded.config",
             (target["name"], target["type"], target["address"], json.dumps(config) if config else None),
         )
 
 
-def delete_target(name: str) -> None:
+def insert_targets_if_absent(targets: list[dict]) -> list[str]:
+    created = []
     with get_conn() as conn:
+        for target in targets:
+            config = {k: v for k, v in target.items() if k not in ("name", "type", "address")}
+            if conn.execute(
+                "INSERT INTO targets(name, type, address, config) VALUES(?,?,?,?) ON CONFLICT(name) DO NOTHING",
+                (target["name"], target["type"], target["address"], json.dumps(config) if config else None),
+            ).rowcount:
+                created.append(target["name"])
+    return created
+
+
+def vmware_exclusions(endpoint: str) -> set[str]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT moid FROM vmware_exclusions WHERE endpoint=?", (endpoint,))
+        return {row["moid"] for row in rows}
+
+
+def resume_vm(endpoint: str, moid: str) -> None:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM vmware_exclusions WHERE endpoint=? AND moid=?", (endpoint, moid))
+
+
+def delete_target(name: str, *, vm_exclusion: tuple[str, str] | None = None) -> None:
+    with get_conn() as conn:
+        if vm_exclusion is not None:
+            conn.execute("INSERT OR IGNORE INTO vmware_exclusions(endpoint, moid) VALUES(?,?)", vm_exclusion)
+        conn.execute("DELETE FROM probe_observations WHERE target=?", (name,))
         conn.execute("DELETE FROM targets WHERE name=?", (name,))
         conn.execute("DELETE FROM samples WHERE target=?", (name,))
         conn.execute("DELETE FROM alerts WHERE target=?", (name,))
@@ -247,6 +318,8 @@ def rename_target(old: str, new: str) -> None:
         conn.execute("UPDATE targets SET name=? WHERE name=?", (new, old))
         conn.execute("UPDATE samples SET target=? WHERE target=?", (new, old))
         conn.execute("UPDATE alerts SET target=? WHERE target=?", (new, old))
+        conn.execute("UPDATE maintenance_windows SET target=? WHERE target=?", (new, old))
+        conn.execute("UPDATE probe_observations SET target=? WHERE target=?", (new, old))
         conn.execute("UPDATE uptime_rollup SET target=? WHERE target=?", (new, old))
 
 
@@ -285,9 +358,10 @@ def restore_target_history(name: str, snapshot: dict) -> int:
             count += 1
         for a in snapshot.get("alerts") or []:
             conn.execute(
-                "INSERT OR REPLACE INTO alerts(id, target, ts, kind, message, active) "
-                "VALUES(?,?,?,?,?,?)",
-                (a.get("id"), name, a["ts"], a["kind"], a["message"], a["active"]),
+                "INSERT OR REPLACE INTO alerts(id, target, ts, kind, message, active, "
+                "acknowledged_by, acknowledged_at, notification_muted) VALUES(?,?,?,?,?,?,?,?,?)",
+                (a.get("id"), name, a["ts"], a["kind"], a["message"], a["active"],
+                 a.get("acknowledged_by"), a.get("acknowledged_at"), a.get("notification_muted", 0)),
             )
             count += 1
         for r in snapshot.get("rollups") or []:
@@ -442,6 +516,44 @@ def latest_monitored_samples() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def port_inventory_devices() -> list[str]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT address AS device FROM targets WHERE type='snmp' "
+            "UNION SELECT device FROM cdp_neighbors UNION SELECT device FROM lldp_neighbors "
+            "UNION SELECT device FROM switch_port_notes ORDER BY device"
+        )
+        return [row["device"] for row in rows]
+
+
+def device_interface_sample(device: str) -> dict | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT s.ts, s.extra FROM targets t JOIN samples s ON s.id=("
+            "SELECT id FROM samples WHERE target=t.name AND up=1 AND extra IS NOT NULL "
+            "ORDER BY ts DESC, id DESC LIMIT 1) "
+            "WHERE t.type='snmp' AND t.address=? ORDER BY s.ts DESC LIMIT 1", (device,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def port_notes(device: str) -> dict[str, str]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT port, note FROM switch_port_notes WHERE device=?", (device,))
+        return {row["port"]: row["note"] for row in rows}
+
+
+def save_port_note(device: str, port: str, note: str) -> None:
+    with get_conn() as conn:
+        if note:
+            conn.execute(
+                "INSERT INTO switch_port_notes(device, port, note) VALUES(?,?,?) "
+                "ON CONFLICT(device, port) DO UPDATE SET note=excluded.note", (device, port, note),
+            )
+        else:
+            conn.execute("DELETE FROM switch_port_notes WHERE device=? AND port=?", (device, port))
+
+
 def history(target: str, minutes: int) -> list[dict]:
     cutoff = time.time() - minutes * 60
     with get_conn() as conn:
@@ -473,10 +585,87 @@ def recent_alerts(limit: int = 50) -> list[dict]:
 
 def open_alert(target: str, kind: str, message: str) -> None:
     with get_conn() as conn:
+        now = time.time()
         conn.execute(
-            "INSERT INTO alerts(target, ts, kind, message, active) VALUES(?,?,?,?,1)",
-            (target, time.time(), kind, message),
+            "INSERT INTO alerts(target, ts, kind, message, notification_muted) "
+            "VALUES(?,?,?,?,EXISTS (SELECT 1 FROM maintenance_windows "
+            "WHERE (target IS NULL OR target=?) AND starts_at<=? AND ends_at>?))",
+            (target, now, kind, message, target, now, now),
         )
+
+
+def acknowledge_alert(alert_id: int, operator: str) -> dict | None:
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE alerts SET acknowledged_by=?, acknowledged_at=? "
+            "WHERE id=? AND active=1 AND acknowledged_at IS NULL",
+            (operator, time.time(), alert_id),
+        )
+        row = conn.execute("SELECT * FROM alerts WHERE id=?", (alert_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def maintenance_windows() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM maintenance_windows WHERE ends_at>? ORDER BY starts_at, id",
+            (time.time(),),
+        )
+        return [dict(row) for row in rows]
+
+
+def add_maintenance(target: str | None, starts: float, ends: float, reason: str) -> int | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "INSERT INTO maintenance_windows(target, starts_at, ends_at, reason) "
+            "SELECT ?,?,?,? WHERE ? IS NULL OR EXISTS(SELECT 1 FROM targets WHERE name=?) "
+            "RETURNING id",
+            (target, starts, ends, reason, target, target),
+        ).fetchone()
+        return row["id"] if row else None
+
+
+def end_maintenance(window_id: int) -> None:
+    now = time.time()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE maintenance_windows SET ends_at=? WHERE id=? AND ends_at>?",
+            (now, window_id, now),
+        )
+
+
+def in_maintenance(target: str) -> bool:
+    now = time.time()
+    with get_conn() as conn:
+        return conn.execute(
+            "SELECT 1 FROM maintenance_windows "
+            "WHERE (target IS NULL OR target=?) AND starts_at<=? AND ends_at>? LIMIT 1",
+            (target, now, now),
+        ).fetchone() is not None
+
+
+def save_probe_observations(location: str, observations: list[dict]) -> int:
+    with get_conn() as conn:
+        saved = 0
+        for row in observations:
+            saved += conn.execute(
+                "INSERT INTO probe_observations(target, location, observed_at, up, latency_ms) "
+                "SELECT name,?,?,?,? FROM targets WHERE name=? "
+                "ON CONFLICT(target, location) DO UPDATE SET observed_at=excluded.observed_at, "
+                "up=excluded.up, latency_ms=excluded.latency_ms "
+                "WHERE excluded.observed_at > probe_observations.observed_at",
+                (location, row["observed_at"], row["up"], row["latency_ms"], row["target"]),
+            ).rowcount
+        return saved
+
+
+def probe_observations(target: str) -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT location, observed_at, up, latency_ms FROM probe_observations "
+            "WHERE target=? ORDER BY location COLLATE NOCASE", (target,),
+        )
+        return [dict(row) for row in rows]
 
 
 def resolve_alerts(target: str, kind: str) -> None:

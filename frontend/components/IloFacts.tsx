@@ -20,7 +20,7 @@ function rowsFor(x: IloExtra): Row[] {
     x.max_fan_percent != null ? `${x.max_fan_percent.toFixed(0)}% max` : null,
   ].filter(Boolean).join(" · ");
   const power = x.power_watts != null
-    ? `${x.power_watts.toFixed(0)} W${x.power_capacity_watts != null ? ` of ${x.power_capacity_watts.toFixed(0)} W capacity` : ""}`
+    ? `${x.power_watts.toFixed(0)} W${x.power_source === "power_supplies" ? " · sum of power supplies" : ""}`
     : null;
 
   add("Health", x.health?.toUpperCase());
@@ -41,6 +41,7 @@ function rowsFor(x: IloExtra): Row[] {
   add("Inlet temperature", x.inlet_temperature_c != null ? `${x.inlet_temperature_c.toFixed(0)} °C` : null);
   add("Fans", fans);
   add("Power draw", power);
+  add("Power supply capacity", x.power_capacity_watts != null ? `${x.power_capacity_watts.toFixed(0)} W` : null);
   add("Redfish", x.redfish_version, true);
   return rows;
 }

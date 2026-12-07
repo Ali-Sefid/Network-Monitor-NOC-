@@ -89,9 +89,9 @@ function snmpProblem(f: TargetInput, stored?: Target): string | null {
 }
 
 export default function TargetManager({
-  open, onClose, targets, onChanged, onRetarget, notify,
+  open, onClose, targets, onChanged, onRetarget, notify, editTarget,
 }: { open: boolean; onClose: () => void; targets: Target[]; onChanged: () => void;
-     onRetarget: (oldName: string, newName?: string) => void; notify: Notify }) {
+     onRetarget: (oldName: string, newName?: string) => void; notify: Notify; editTarget?: string | null }) {
   const [tab, setTab] = useState<"targets" | "settings">("targets");
   const [form, setForm] = useState<TargetInput>(BLANK);
   const [submitted, setSubmitted] = useState(false);
@@ -105,6 +105,8 @@ export default function TargetManager({
   const [certificateBusy, setCertificateBusy] = useState(false);
   const [certificateError, setCertificateError] = useState<string | null>(null);
   const certificateRequest = useRef(0);
+  const formRef = useRef<HTMLFormElement>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
 
   const loadSettings = () => {
     setSettingsError(null);
@@ -118,13 +120,25 @@ export default function TargetManager({
   }, [open, tab]);
 
   useEffect(() => {
-    if (open) { setTab("targets"); setError(null); }
+    if (open) {
+      setTab("targets");
+      setError(null);
+      const target = editTarget ? targets.find((t) => t.name === editTarget) : undefined;
+      if (target) startEdit(target);
+    }
     else {
       certificateRequest.current += 1;
       setForm(BLANK); setEditing(null); setConfirmDelete(null); setError(null); setSubmitted(false);
       setCertificate(null); setCertificateError(null); setCertificateBusy(false);
     }
-  }, [open]);
+  }, [open, editTarget]);
+
+  useEffect(() => {
+    if (editing && tab === "targets") {
+      formRef.current?.scrollIntoView({ block: "start" });
+      nameRef.current?.focus({ preventScroll: true });
+    }
+  }, [editing, tab]);
 
   useEffect(() => {
     certificateRequest.current += 1;
@@ -321,11 +335,11 @@ export default function TargetManager({
               )}
             </div>
 
-            <form className="mgr-form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
+            <form ref={formRef} className="mgr-form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
               <h3><span className="f-ico"><Icon name={editing ? "pencil" : "plus"} size={16} /></span>{editing ? `Edit: ${editing}` : "Add target"}</h3>
               <div className="field">
                 <label htmlFor="tm-name">Name</label>
-                <input id="tm-name" className="input" value={form.name} onChange={(e) => set({ name: e.target.value })} placeholder="e.g. Office router" />
+                <input id="tm-name" ref={nameRef} className="input" value={form.name} onChange={(e) => set({ name: e.target.value })} placeholder="e.g. Office router" />
               </div>
               <div className="form-grid">
                 <div className="field">
@@ -363,8 +377,7 @@ export default function TargetManager({
                   </div>
                   <p className="hint-text">
                     <Icon name="info" size={14} />
-                    This target was promoted from the hypervisor inventory, so only its display name is edited here —
-                    the vSphere identity and endpoint are re-read from Discover › Hypervisor.
+                    This changes the monitoring display name. The vSphere identity and endpoint come from the hypervisor inventory.
                   </p>
                 </div>
               )}
@@ -632,6 +645,12 @@ export default function TargetManager({
                   <Icon name={editing ? "check" : "plus"} size={16} />{editing ? "Save changes" : "Add target"}
                 </button>
                 {editing && <button type="button" className="btn ghost" onClick={() => { setEditing(null); setForm(BLANK); setSubmitted(false); setError(null); }}>Cancel</button>}
+                {editing && isHv && form.kind === "vm" && (
+                  <button type="button" className={`btn ${confirmDelete === editing ? "danger" : "ghost"}`} disabled={busy}
+                    onClick={() => confirmDelete === editing ? void remove(editing) : setConfirmDelete(editing)}>
+                    <Icon name="trash" size={14} />{confirmDelete === editing ? "Confirm stop monitoring" : "Stop monitoring VM"}
+                  </button>
+                )}
               </div>
             </form>
           </div>
