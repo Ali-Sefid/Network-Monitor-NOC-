@@ -38,3 +38,22 @@ def test_ping_uses_platform_timeout_units(system, flags, monkeypatch):
     run.assert_called_once_with(
         ["ping", *flags, "127.0.0.1"], capture_output=True, text=True, timeout=4
     )
+
+
+@pytest.mark.parametrize(("stdout", "expected"), [
+    (
+        "Reply from 192.0.2.1: Destination host unreachable.\r\n"
+        "Packets: Sent = 1, Received = 1, Lost = 0 (0% loss),\r\n",
+        (False, None),
+    ),
+    ("Reply from 192.0.2.1: TTL expired in transit.", (False, None)),
+    ("Reply from 192.0.2.5: bytes=32 time<1ms TTL=64\r\n", (True, 1.0)),
+    ("Antwort von 192.0.2.5: Bytes=32 Zeit=2ms TTL=64\r\n", (True, None)),
+    ("Reply from ::1: time=2ms\r\n", (True, 2.0)),
+])
+def test_windows_ping_requires_an_echo_reply(stdout, expected, monkeypatch):
+    monkeypatch.setattr(collector, "_SYSTEM", "Windows")
+    monkeypatch.setattr(
+        collector.subprocess, "run", Mock(return_value=subprocess.CompletedProcess([], 0, stdout=stdout))
+    )
+    assert collector.ping_host("192.0.2.5") == expected

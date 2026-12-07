@@ -25,6 +25,7 @@ from .vmware import poll_target as poll_vmware
 _SYSTEM = platform.system()
 # Matches "time=12.3 ms", "time<1ms", "time=12ms" across Windows/Linux/macOS.
 _TIME_RE = re.compile(r"time[=<]\s*([\d.]+)\s*ms", re.IGNORECASE)
+_WINDOWS_TTL_RE = re.compile(r"\bTTL\s*=\s*\d+\s*$", re.IGNORECASE | re.MULTILINE)
 
 
 def ping_host(address: str, timeout: int = 2) -> tuple[bool, float | None]:
@@ -40,6 +41,12 @@ def ping_host(address: str, timeout: int = 2) -> tuple[bool, float | None]:
     if proc.returncode != 0:
         return False, None
     match = _TIME_RE.search(proc.stdout)
+    # Windows can exit successfully after receiving an ICMP error from an
+    # intermediate host. Require echo-reply fields, not the exit code alone.
+    # IPv6 replies report a time but no TTL, and localized IPv4 output may
+    # use a different word for time while retaining the TTL field.
+    if _SYSTEM == "Windows" and not (match or _WINDOWS_TTL_RE.search(proc.stdout)):
+        return False, None
     latency = float(match.group(1)) if match else None
     return True, latency
 
