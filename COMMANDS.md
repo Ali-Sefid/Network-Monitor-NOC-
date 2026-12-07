@@ -244,3 +244,34 @@ npm run start        # serve the production build on :3000
 
 `backend/data/monitor.db` (SQLite, WAL) is the operator's real data — it is gitignored
 and must never be deleted or committed. Backend restarts do not touch it.
+
+## 9. Back up or restore the monitoring database
+
+Run these commands from `backend/`. On Windows, use `.venv/Scripts/python.exe`
+in place of `.venv/bin/python`.
+
+```bash
+mkdir -p "$PWD/data/backups"
+.venv/bin/python -m app.backup backup "$PWD/data/backups/aurora-backup.db"
+.venv/bin/python -m app.backup restore "$PWD/data/backups/aurora-backup.db" "$PWD/data/restored.db"
+```
+
+The backup uses SQLite's online backup API, so monitoring can keep running.
+It captures committed data, including targets, samples, alerts, uptime records,
+topology, inventory, baselines, discovery history, and database-stored settings.
+It reads the configured `MONITOR_DB_PATH` by default. To back up a different
+database, pass `--db /absolute/path/to/monitor.db`.
+
+Both commands check the result and publish it as a single SQLite file. Choose a
+new destination in an existing directory on a filesystem that supports hard
+links. The restore leaves the currently running instance pointed at its original
+database. To switch, stop the backend and start it with the restored path:
+
+```bash
+MONITOR_DB_PATH="$PWD/data/restored.db" .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+The backup contains credentials and notification settings saved through the
+dashboard. Keep copies in private storage and restore only files you trust.
+Environment settings in `.env` and `targets.toml` are separate files. Restarting
+with a restored database resumes the saved monitoring configuration.
