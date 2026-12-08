@@ -20,6 +20,11 @@ log = logging.getLogger("scheduler")
 # concurrent so one slow target can't stretch a cycle past the sample interval.
 MAX_CONCURRENT_CHECKS = 16
 
+
+def _still_current(original: dict, current: dict | None) -> bool:
+    # Standalone collector callers can supply a target without a database record.
+    return "monitoring_revision" not in original or (current == original and not original["paused"])
+
 _MAINTENANCE_STEPS = (
     "rollup_completed_hours",
     "prune_samples",
@@ -37,37 +42,52 @@ async def run_once(targets: list[dict]) -> int:
     """Collect and persist one cycle, then return its configured polling interval."""
     sem = asyncio.Semaphore(MAX_CONCURRENT_CHECKS)
 
-    async def check(target: dict) -> dict:
+    def check_current(target: dict) -> dict | None:
+        if "monitoring_revision" in target:
+            current = db.get_target(target["name"])
+            if not _still_current(target, current):
+                return None
+        return collect_target(target)
+
+    async def check(target: dict) -> dict | None:
         async with sem:
             try:
-                return await asyncio.to_thread(collect_target, target)
+                return await asyncio.to_thread(check_current, target)
             except Exception:
                 log.exception("Collection failed for %s", target["name"])
                 # Record the failure as a down sample: skipping it would hide the
                 # outage from alerting and inflate the uptime/SLA report.
                 return _failed_sample(target["name"])
 
-    vms = [t for t in targets if t.get("type") == "vmware" and t.get("kind") == "vm"]
+    # The shared inventory reads every guest. Use individual reads when a VMware
+    # target is paused so its object is excluded from the scheduled requests.
+    use_batch = not any(t.get("type") == "vmware" and t.get("paused") for t in targets)
+    enabled = [t for t in targets if not t.get("paused")]
+    vms = [t for t in enabled if use_batch and t.get("type") == "vmware" and t.get("kind") == "vm"]
     vm_names = {t["name"] for t in vms}
     vm_poll = asyncio.to_thread(vmware.poll_vms, vms) if vms else asyncio.sleep(0, result=[])
     regular, vm_samples = await asyncio.gather(
-        asyncio.gather(*(check(t) for t in targets if t["name"] not in vm_names)),
+        asyncio.gather(*(check(t) for t in enabled if t["name"] not in vm_names)),
         vm_poll,
     )
-    interval = await asyncio.to_thread(_persist_current, regular, vm_samples)
+    expected = {t["name"]: t for t in enabled}
+    interval = await asyncio.to_thread(_persist_current, [row for row in regular if row], vm_samples, expected)
     await asyncio.to_thread(_maintain)
     return interval
 
 
-def _persist_current(samples: list[dict], vm_samples: list[dict]) -> int:
-    if not vm_samples:
-        return _persist(samples)
-    with vmware.target_changes:
-        targets = {t["name"]: t.get("moid") for t in db.list_targets()
-                   if t.get("type") == "vmware" and t.get("kind") == "vm"}
-        current = [row for row in vm_samples if row["target"] in targets
-                   and targets[row["target"]] == row["extra"].get("moid")]
-        return _persist(samples + current)
+def _persist_current(samples: list[dict], vm_samples: list[dict], expected: dict[str, dict]) -> int:
+    with vmware.target_changes, db.monitoring_changes:
+        targets = {t["name"]: t for t in db.list_targets()}
+        current = []
+        for row in samples + vm_samples:
+            name = row["target"]
+            original = expected[name]
+            target = targets.get(name)
+            if not _still_current(original, target):
+                continue
+            current.append(row)
+        return _persist(current)
 
 
 def _persist(samples: list[dict]) -> int:
@@ -99,7 +119,8 @@ async def collection_loop(stop: asyncio.Event) -> None:
         interval = settings.interval_seconds
         try:
             targets = await asyncio.to_thread(db.list_targets)
-            await vmware.refresh_if_due()
+            if not any(t["type"] == "vmware" and t.get("paused") for t in targets):
+                await vmware.refresh_if_due()
             interval = await run_once(targets)
         except Exception:
             # A transient failure (e.g. a SQLite lock during a discovery sweep)

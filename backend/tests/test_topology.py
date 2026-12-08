@@ -141,6 +141,15 @@ def test_auto_graph_down_status(temp_db):
     assert node["status"] == "down"
 
 
+def test_topology_shows_paused_target_without_stale_latency(temp_db):
+    db.upsert_target({"name": "r1", "type": "ping", "address": "127.0.0.1"})
+    topology.auto_graph()
+    db.insert_sample("r1", True, latency_ms=7.5)
+    db.set_monitoring_paused("r1", True)
+    node = next(n for n in topology.get_graph()["nodes"] if n["target"] == "r1")
+    assert node["status"] == "paused" and node["latency_ms"] is None
+
+
 def test_save_graph_roundtrip(temp_db):
     graph = {
         "nodes": [{"id": "a", "label": "A", "type": "router", "x": 10, "y": 20},

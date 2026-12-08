@@ -38,7 +38,7 @@ export const TYPE_COLOR: Record<TopoNodeType, string> = {
   ap: "#a78bfa", host: "#34d399", service: "#e879f9", generic: "#97a3c7",
 };
 
-export const STATUS_COLOR: Record<string, string> = { up: "#34d399", down: "#f43f5e", unknown: "#5d6a8c" };
+export const STATUS_COLOR: Record<string, string> = { up: "#34d399", down: "#f43f5e", paused: "#fbbf24", unknown: "#5d6a8c" };
 export const LINK_COLOR: Record<TopoLinkKind, string> = {
   ethernet: "#22d3ee", fiber: "#a78bfa", wireless: "#34d399", logical: "#fbbf24",
 };
@@ -59,8 +59,9 @@ export function linkColor(l: TopoLink, nodes: TopoNode[], mode: ColorMode): stri
   if (mode === "status") {
     const s = nodes.find((n) => n.id === l.source);
     const t = nodes.find((n) => n.id === l.target);
-    const down = s?.status === "down" || t?.status === "down";
-    return down ? STATUS_COLOR.down : STATUS_COLOR.up;
+    if (s?.status === "down" || t?.status === "down") return STATUS_COLOR.down;
+    if (s?.status === "paused" || t?.status === "paused") return STATUS_COLOR.paused;
+    return s?.status === "up" && t?.status === "up" ? STATUS_COLOR.up : STATUS_COLOR.unknown;
   }
   return LINK_COLOR[l.kind];
 }

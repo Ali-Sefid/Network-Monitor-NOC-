@@ -36,6 +36,7 @@ function mergeLive(g: TopoGraph, targets: Target[]): TopoGraph {
     ...g,
     nodes: g.nodes.map((n) => {
       const t = n.target ? byName.get(n.target) : undefined;
+      if (t?.paused) return { ...n, status: "paused" as const, latency_ms: null };
       if (!t || !t.latest) return { ...n, status: "unknown" as const, latency_ms: null };
       return { ...n, status: t.latest.up ? ("up" as const) : ("down" as const), latency_ms: t.latest.latency_ms };
     }),
@@ -215,6 +216,7 @@ export default function Topology({
   const selLink = sel?.kind === "link" ? graph.links.find((l) => l.id === sel.id) ?? null : null;
   const upCount = graph.nodes.filter((n) => n.status === "up").length;
   const downCount = graph.nodes.filter((n) => n.status === "down").length;
+  const pausedCount = graph.nodes.filter((n) => n.status === "paused").length;
 
   const zoomBy = (factor: number) => {
     const el = wrapRef.current;
@@ -426,6 +428,7 @@ export default function Topology({
           <span className="ts"><Icon name="git-branch" size={13} />{graph.links.length} links</span>
           <span className="ts up"><span className="ts-dot" style={{ background: STATUS_COLOR.up }} />{upCount} up</span>
           <span className="ts down"><span className="ts-dot" style={{ background: STATUS_COLOR.down }} />{downCount} down</span>
+          {pausedCount > 0 && <span className="ts"><span className="ts-dot" style={{ background: STATUS_COLOR.paused }} />{pausedCount} paused</span>}
         </div>
         <div className="topo-spacer" />
         <div className="topo-zoom">
@@ -472,12 +475,13 @@ export default function Topology({
                 const geo = linkGeometry(a, b, controls.curve);
                 const col = linkColor(l, graph.nodes, controls.colorMode);
                 const down = a.status === "down" || b.status === "down";
+                const paused = a.status === "paused" || b.status === "paused";
                 const isSel = sel?.kind === "link" && sel.id === l.id;
                 const lbl = l.speed || l.label;
                 return (
                   <g key={l.id} className={`topo-link ${isSel ? "sel" : ""}`}>
                     <path d={geo.d} fill="none" stroke={col} strokeWidth={controls.linkWidth} strokeOpacity={down ? 0.35 : 0.6} strokeLinecap="round" strokeDasharray={down ? "5 6" : undefined} />
-                    {controls.traffic && !down && (
+                    {controls.traffic && !down && !paused && (
                       <path className="topo-flow" d={geo.d} fill="none" stroke={col} strokeWidth={Math.max(2, controls.linkWidth)} strokeLinecap="round" strokeDasharray="2 12" />
                     )}
                     {isSel && <path d={geo.d} fill="none" stroke="#fff" strokeWidth={controls.linkWidth + 3} strokeOpacity={0.25} strokeLinecap="round" />}

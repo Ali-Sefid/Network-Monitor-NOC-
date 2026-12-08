@@ -61,7 +61,7 @@ export default function IloFacts({ target }: { target: Target }) {
       </span>
     </p>
   ) : null;
-  const critical = !x.error && x.health === "critical" ? (
+  const critical = !x.error && (x.health === "critical" || x.health_rollup === "critical") ? (
     <p className="ilo-health-critical">
       <Icon name="alert-triangle" size={15} />
       iLO is reachable, but server hardware health is critical.

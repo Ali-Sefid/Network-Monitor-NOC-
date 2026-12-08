@@ -120,17 +120,17 @@ def _normalize(graph: dict) -> dict:
 
 def get_graph() -> dict:
     graph = _normalize(db.get_topology_graph() or _empty())
-    latest = {s["target"]: s for s in db.latest_samples()}
-    known = {t["name"] for t in db.list_targets()}
+    latest = {s["target"]: s for s in db.latest_monitored_samples()}
+    paused = {t["name"] for t in db.list_targets() if t["paused"]}
     for n in graph["nodes"]:
         tn = n.get("target")
-        if tn and tn in latest:
+        if tn in paused:
+            n["status"] = "paused"
+            n["latency_ms"] = None
+        elif tn in latest:
             s = latest[tn]
             n["status"] = "up" if s["up"] else "down"
             n["latency_ms"] = s["latency_ms"]
-        elif tn and tn in known:
-            n["status"] = "unknown"
-            n["latency_ms"] = None
         else:
             n["status"] = "unknown"
             n["latency_ms"] = None

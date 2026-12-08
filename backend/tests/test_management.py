@@ -1,11 +1,13 @@
 """Tests for runtime target management + settings (DB-backed, no network)."""
+import asyncio
+import time
 from urllib.parse import quote
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import database as db
-from app import runtime
+from app import runtime, scheduler
 from app.config import settings
 from app.main import app
 from app.targets import validate_target
@@ -43,6 +45,68 @@ def test_target_crud_roundtrip(temp_db):
     assert len(db.list_targets()) == 1
     db.delete_target("r1")
     assert db.get_target("r1") is None
+
+
+def test_pause_stops_checks_and_resume_collects_again(temp_db, monkeypatch):
+    name = "HQ/Core Switch"
+    db.upsert_target({"name": name, "type": "snmp", "address": "127.0.0.1", "transport": "mock"})
+    db.insert_sample(name, True)
+    checked = []
+
+    def check(target):
+        checked.append(target["name"])
+        return {"target": target["name"], "up": True}
+
+    monkeypatch.setattr(scheduler, "collect_target", check)
+    client = TestClient(app)
+    url = f"/api/targets/{quote(name, safe='')}"
+    assert client.patch(f"{url}/monitoring", json={"paused": True}).json() == {"paused": True}
+    assert client.post(f"{url}/snmp/query", json={"oid": "1.3.6.1.2.1.1.5.0"}).status_code == 409
+    db.init_db()  # The pause is durable.
+    assert client.get("/api/targets").json()[0]["paused"]
+    asyncio.run(scheduler.run_once(db.list_targets()))
+    assert checked == [] and len(db.history(name, 60)) == 1
+
+    assert client.patch(f"{url}/monitoring", json={"paused": False}).json() == {"paused": False}
+    asyncio.run(scheduler.run_once(db.list_targets()))
+    assert checked == [name] and len(db.history(name, 60)) == 2
+
+
+def test_pause_and_resume_discard_an_inflight_sample(temp_db, monkeypatch):
+    db.upsert_target({"name": "r1", "type": "ping", "address": "127.0.0.1"})
+
+    def check(target):
+        db.set_monitoring_paused("r1", True)
+        db.set_monitoring_paused("r1", False)
+        return {"target": target["name"], "up": False}
+
+    monkeypatch.setattr(scheduler, "collect_target", check)
+    asyncio.run(scheduler.run_once(db.list_targets()))
+    assert db.history("r1", 60) == []
+
+
+def test_pause_does_not_count_as_downtime(temp_db, monkeypatch):
+    ts = int(time.time() // 3600 * 3600) + 60
+    monkeypatch.setattr(time, "time", lambda: ts + 600)
+    db.upsert_target({"name": "r1", "type": "ping", "address": "127.0.0.1"})
+    with db.get_conn() as conn:
+        conn.execute("INSERT INTO samples(target, ts, up) VALUES ('r1', ?, 0)", (ts,))
+        conn.execute("INSERT INTO monitoring_pauses(target, ts) VALUES ('r1', ?)", (ts + 30,))
+        conn.execute("INSERT INTO samples(target, ts, up) VALUES ('r1', ?, 1)", (ts + 590,))
+    report = db.uptime_report(1, 99.9)["targets"][0]
+    assert report["samples"] == 2 and report["downtime_seconds"] == 30
+
+
+def test_address_edit_discards_inflight_sample_for_old_device(temp_db, monkeypatch):
+    db.upsert_target({"name": "r1", "type": "ping", "address": "127.0.0.1"})
+
+    def check(target):
+        db.upsert_target({**target, "address": "127.0.0.2"})
+        return {"target": target["name"], "up": False}
+
+    monkeypatch.setattr(scheduler, "collect_target", check)
+    asyncio.run(scheduler.run_once(db.list_targets()))
+    assert db.history("r1", 60) == []
 
 
 def test_partial_target_edit_preserves_required_config(temp_db):

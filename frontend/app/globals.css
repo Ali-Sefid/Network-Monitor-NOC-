@@ -200,6 +200,7 @@ button { font-family: inherit; }
 .badge.up { color: #6ee7b7; background: rgba(52,211,153,0.12); border-color: rgba(52,211,153,0.28); }
 .badge.down { color: #fda4af; background: rgba(244,63,94,0.13); border-color: rgba(244,63,94,0.3); }
 .badge.unknown { color: var(--muted); background: rgba(151,163,199,0.1); border-color: rgba(151,163,199,0.22); }
+.badge.paused { color: var(--amber); background: rgba(251,191,36,0.1); border-color: rgba(251,191,36,0.24); }
 
 .type-tag {
   display: inline-flex; align-items: center; gap: 6px;
@@ -558,6 +559,7 @@ button { font-family: inherit; }
 .wt-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .wt-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; background: var(--muted); }
 .wr-tile.up .wt-dot { background: var(--green); box-shadow: 0 0 9px var(--green); }
+.wr-tile.paused .wt-dot { background: var(--amber); }
 .wr-tile.down .wt-dot { background: var(--red); box-shadow: 0 0 9px var(--red); animation: pulse 1.8s infinite; }
 .wt-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wt-bottom { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

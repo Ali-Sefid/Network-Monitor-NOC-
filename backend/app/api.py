@@ -100,6 +100,7 @@ def _history_counts(snapshot: dict) -> dict:
 def _redact_target(t: dict) -> dict:
     """Device credentials are write-only — expose only whether one is stored."""
     out = dict(t)
+    out.pop("monitoring_revision", None)
     for field in (*SNMP_SECRETS, *ILO_SECRETS):
         if field in out:
             out[f"{field}_set"] = bool(out[field])
@@ -146,6 +147,8 @@ async def snmp_query(name: str, payload: dict):
     target = db.get_target(name)
     if target is None:
         raise HTTPException(status_code=404, detail="Unknown target")
+    if target.get("paused"):
+        raise HTTPException(status_code=409, detail="Resume monitoring before querying this target.")
     oid = str(payload.get("oid") or "")
     mode = str(payload.get("mode") or "get")
     try:
@@ -188,6 +191,17 @@ def ilo_certificate(payload: IloCertificatePayload):
 
 
 # --- Targets (write) ---
+
+class MonitoringPayload(BaseModel):
+    paused: bool
+
+
+@router.patch("/targets/{name:path}/monitoring")
+def update_target_monitoring(name: str, payload: MonitoringPayload):
+    if not db.set_monitoring_paused(name, payload.paused):
+        raise HTTPException(status_code=404, detail="Unknown target")
+    return {"paused": payload.paused}
+
 
 @router.post("/targets", status_code=201)
 def create_target(payload: dict):

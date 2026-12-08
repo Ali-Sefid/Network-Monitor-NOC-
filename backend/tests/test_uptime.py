@@ -100,6 +100,19 @@ def test_rollup_leaves_current_hour_alone(temp_db):
         assert conn.execute("SELECT COUNT(*) FROM uptime_rollup").fetchone()[0] == 0
 
 
+def test_pause_in_live_hour_closes_previous_hour_outage(temp_db, monkeypatch):
+    hour = _hour(time.time())
+    monkeypatch.setattr(time, "time", lambda: hour + 20)
+    db.upsert_target({"name": "r1", "type": "ping", "address": "127.0.0.1"})
+    _insert("r1", hour - 30, False)
+    db.set_monitoring_paused("r1", True)
+    db.rollup_completed_hours()
+
+    target = db.uptime_report(2, 99.9)["targets"][0]
+    assert target["downtime_seconds"] == target["longest_outage_seconds"] == 50
+    assert target["samples"] == target["outages"] == 1
+
+
 def test_three_hour_outage_is_one_outage_in_the_report(temp_db):
     """What the operator reads: a long outage must not look like an hourly flapping one."""
     db.upsert_target({"name": "r1", "type": "ping", "address": "1.1.1.1"})

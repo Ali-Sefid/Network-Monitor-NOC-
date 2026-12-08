@@ -235,7 +235,7 @@ in the **Settings** tab (stored in the DB, overriding the env default).
 | `MONITOR_SMTP_PASSWORD` | _(empty)_ | SMTP password / app password |
 | `MONITOR_SMTP_USE_TLS` | `true` | Use STARTTLS |
 | `MONITOR_SMTP_TO` | _(empty)_ | Recipient address |
-| `MONITOR_CORS_ORIGINS` | `http://localhost:3000` | Allowed frontend origins |
+| `MONITOR_CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Allowed frontend origins |
 
 > Channel secrets can be set via env **or** entered in the in-app **Notify** panel. A channel
 > whose required env values are present auto-enables on first run. Secrets stored in the DB are
@@ -548,6 +548,11 @@ and keeping *live* fields out of persisted state (status is merged on read, neve
 ---
 
 ## Day-to-day operations
+
+- **Pause monitoring:** select a target on the dashboard and choose **Pause monitoring**.
+  Aurora stops scheduled checks for that target and preserves its history. Choose
+  **Resume monitoring** to include it in polling again. A request already in progress
+  can finish, and independently configured reporting locations use their own settings.
 
 - **Virtual machines:** connecting ESXi or vCenter automatically adds discovered
   VMs inside their ESXi host cards and checks for new inventory every five minutes.

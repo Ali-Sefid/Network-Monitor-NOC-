@@ -38,7 +38,7 @@ class Settings(BaseSettings):
     smtp_password: str = ""
     smtp_use_tls: bool = True
     smtp_to: str = ""                     # recipient address
-    cors_origins: str = "http://localhost:3000"
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
     # Each explicitly enrolled reporting location has a separate write-only token.
     probe_tokens: dict[str, str] = {}
 

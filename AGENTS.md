@@ -287,7 +287,7 @@ Env prefix `MONITOR_` (or `backend/.env`). Key settings (`config.py`):
 the dashboard's largest 6h chart window),
 `down_after_samples` (3), `latency_threshold_ms` (500), `sla_target_pct` (99.9),
 `uptime_retention_days` (90), `snmp_community` ("public"), `snmp_port` (161),
-`cors_origins` ("http://localhost:3000"), plus notification channel secrets
+`cors_origins` ("http://localhost:3000,http://127.0.0.1:3000"), plus notification channel secrets
 (webhook/Telegram/Slack/ntfy/SMTP) which belong in env/.env, never in git.
 
 `backend/targets.toml` seeds targets **only on first run** (empty DB). Afterwards the

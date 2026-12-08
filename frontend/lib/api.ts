@@ -174,6 +174,7 @@ export interface Target extends Omit<SnmpConfig, "transport">, VmwareConfig, Omi
   v3_priv_key_set?: boolean;
   password_set?: boolean;
   latest: Sample | null;
+  paused?: boolean;
 }
 
 export interface TargetInput extends Omit<SnmpConfig, "transport">, VmwareConfig, Omit<IloConfig, "transport"> {
@@ -241,6 +242,8 @@ function normalizeIloSample(sample: Sample): Sample {
 
 export const fetchTargets = () => get<Target[]>("/api/targets").then((targets) => targets.map((target) =>
   target.type === "ilo" && target.latest ? { ...target, latest: normalizeIloSample(target.latest) } : target));
+export const setTargetPaused = (name: string, paused: boolean) =>
+  send<{ paused: boolean }>("PATCH", `/api/targets/${encodeURIComponent(name)}/monitoring`, { paused });
 export const fetchAlerts = () => get<{ active: Alert[]; recent: Alert[] }>("/api/alerts");
 export const acknowledgeAlert = (id: number, operator: string) =>
   send<Alert>("POST", `/api/alerts/${id}/acknowledge`, { operator });
@@ -902,7 +905,7 @@ export const restoreHypervisor = () =>
 export type TopoNodeType =
   | "router" | "switch" | "firewall" | "server" | "cloud" | "ap" | "host" | "service" | "generic";
 export type TopoLinkKind = "ethernet" | "fiber" | "wireless" | "logical";
-export type TopoStatus = "up" | "down" | "unknown";
+export type TopoStatus = "up" | "down" | "paused" | "unknown";
 export type InventoryField = "site" | "vlan" | "role" | "owner" | "serial_number" | "notes";
 export type DeviceInventory = Partial<Record<InventoryField, string>>;
 

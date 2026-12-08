@@ -105,10 +105,10 @@ export default function TargetCard({
 }) {
   const { target, name, address } = group;
   const s = target?.latest;
-  const status = !s ? "unknown" : s.up ? "up" : "down";
+  const status = target?.paused ? "paused" : !s ? "unknown" : s.up ? "up" : "down";
   const type = target?.type ?? "vmware";
   const metric = target ? primaryMetric(target) : null;
-  const failure = target ? pollFailure(target) : null;
+  const failure = target && !target.paused ? pollFailure(target) : null;
   const detail = target && (iloDetail(target) ?? hypervisorDetail(target) ?? snmpDetail(target) ?? serviceDetail(target));
   const isGauge = type === "host" || type === "snmp" || type === "vmware";
   const hostSelected = target?.name === selected;
@@ -133,8 +133,8 @@ export default function TargetCard({
           {heading}
           <span className="body">
             <span className="metric">{metric?.value}<small>{metric?.unit}</small></span>
-            {isGauge ? <Gauge pct={failure ? null : s?.cpu ?? null} />
-              : <Signal up={status === "up"} latency={s?.latency_ms ?? null} />}
+            {!target.paused && (isGauge ? <Gauge pct={failure ? null : s?.cpu ?? null} />
+              : <Signal up={status === "up"} latency={s?.latency_ms ?? null} />)}
           </span>
           <span className="detail">
             {failure ? (
@@ -143,7 +143,7 @@ export default function TargetCard({
                 <span className="err-kind">{failure.error_kind ?? "error"}</span>
                 {failure.error}
               </span>
-            ) : <span className="dtext">{detail ?? `${type} monitor`}</span>}
+            ) : <span className="dtext">{target.paused ? "Scheduled checks paused" : detail ?? `${type} monitor`}</span>}
             <span className="cta">history <Icon name="arrow-right" size={13} /></span>
           </span>
         </button>
@@ -171,8 +171,8 @@ function VmList({ vms, total, selected, onSelect, reveal }: {
       {vms.map((vm) => {
         const reading = vmwareSample(vm);
         const power = reading?.power_state;
-        const tone = !vm.latest ? "unknown" : vm.latest.up ? "up" : "down";
-        const condition = power === "poweredOn" ? "Powered on" : power === "poweredOff" ? "Powered off"
+        const tone = vm.paused ? "paused" : !vm.latest ? "unknown" : vm.latest.up ? "up" : "down";
+        const condition = vm.paused ? "Paused" : power === "poweredOn" ? "Powered on" : power === "poweredOff" ? "Powered off"
           : power === "suspended" ? "Suspended" : vm.latest ? (vm.latest.up ? "Up" : "Unavailable") : "Awaiting sample";
         return <li key={vm.name}>
           <button type="button" className="card-vm" onClick={() => onSelect(vm)} aria-pressed={vm.name === selected}

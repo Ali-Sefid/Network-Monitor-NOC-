@@ -10,15 +10,26 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from threading import RLock
 
 from .config import settings
+
+monitoring_changes = RLock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (
     name        TEXT PRIMARY KEY,
     type        TEXT NOT NULL,
     address     TEXT NOT NULL,
-    config      TEXT
+    config      TEXT,
+    paused INTEGER NOT NULL DEFAULT 0,
+    monitoring_revision INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS monitoring_pauses (
+    target TEXT NOT NULL,
+    ts REAL NOT NULL,
+    PRIMARY KEY (target, ts)
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -210,6 +221,9 @@ def init_db() -> None:
         target_cols = [row[1] for row in conn.execute("PRAGMA table_info(targets)")]
         if "config" not in target_cols:
             conn.execute("ALTER TABLE targets ADD COLUMN config TEXT")
+        for column in ("paused", "monitoring_revision"):
+            if column not in target_cols:
+                conn.execute(f"ALTER TABLE targets ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
         host_cols = [row[1] for row in conn.execute("PRAGMA table_info(discovered_hosts)")]
         for col, decl in (("open_ports", "TEXT"), ("os_guess", "TEXT"), ("deep_scanned_at", "REAL")):
             if col not in host_cols:
@@ -243,7 +257,7 @@ def _row_to_target(row: sqlite3.Row) -> dict:
             t.update(json.loads(row["config"]))
         except json.JSONDecodeError:
             pass
-    return t
+    return {**t, "paused": bool(row["paused"]), "monitoring_revision": row["monitoring_revision"]}
 
 
 def list_targets() -> list[dict]:
@@ -259,18 +273,34 @@ def get_target(name: str) -> dict | None:
 
 
 def upsert_target(target: dict) -> None:
-    config = {k: v for k, v in target.items() if k not in ("name", "type", "address")}
-    with get_conn() as conn:
+    config = {k: v for k, v in target.items()
+              if k not in ("name", "type", "address", "paused", "monitoring_revision")}
+    with monitoring_changes, get_conn() as conn:
         conn.execute(
             "DELETE FROM probe_observations WHERE target IN "
             "(SELECT name FROM targets WHERE name=? AND (type<>? OR address<>?))",
             (target["name"], target["type"], target["address"]),
         )
         conn.execute(
-            "INSERT INTO targets(name, type, address, config) VALUES(?,?,?,?) "
+            "INSERT INTO targets(name, type, address, config, paused, monitoring_revision) VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(name) DO UPDATE SET type=excluded.type, address=excluded.address, config=excluded.config",
-            (target["name"], target["type"], target["address"], json.dumps(config) if config else None),
+            (target["name"], target["type"], target["address"], json.dumps(config) if config else None,
+             bool(target.get("paused")), target.get("monitoring_revision", 0)),
         )
+
+
+def set_monitoring_paused(name: str, paused: bool) -> bool:
+    """Apply an idempotent change and mark the break in uptime measurements."""
+    with monitoring_changes, get_conn() as conn:
+        row = conn.execute("SELECT paused FROM targets WHERE name=?", (name,)).fetchone()
+        if row is None:
+            return False
+        if bool(row["paused"]) != paused:
+            conn.execute("UPDATE targets SET paused=?, monitoring_revision=monitoring_revision+1 WHERE name=?",
+                         (paused, name))
+            if paused:
+                conn.execute("INSERT OR IGNORE INTO monitoring_pauses(target, ts) VALUES(?,?)", (name, time.time()))
+        return True
 
 
 def insert_targets_if_absent(targets: list[dict]) -> list[str]:
@@ -303,6 +333,7 @@ def delete_target(name: str, *, vm_exclusion: tuple[str, str] | None = None) -> 
             conn.execute("INSERT OR IGNORE INTO vmware_exclusions(endpoint, moid) VALUES(?,?)", vm_exclusion)
         conn.execute("DELETE FROM probe_observations WHERE target=?", (name,))
         conn.execute("DELETE FROM targets WHERE name=?", (name,))
+        conn.execute("DELETE FROM monitoring_pauses WHERE target=?", (name,))
         conn.execute("DELETE FROM samples WHERE target=?", (name,))
         conn.execute("DELETE FROM alerts WHERE target=?", (name,))
         conn.execute("DELETE FROM uptime_rollup WHERE target=?", (name,))
@@ -314,9 +345,10 @@ def rename_target(old: str, new: str) -> None:
     Deleting and re-creating the row would silently destroy every sample and the
     whole uptime/SLA record of a device that only got a nicer label.
     """
-    with get_conn() as conn:
+    with monitoring_changes, get_conn() as conn:
         conn.execute("UPDATE targets SET name=? WHERE name=?", (new, old))
         conn.execute("UPDATE samples SET target=? WHERE target=?", (new, old))
+        conn.execute("UPDATE monitoring_pauses SET target=? WHERE target=?", (new, old))
         conn.execute("UPDATE alerts SET target=? WHERE target=?", (new, old))
         conn.execute("UPDATE maintenance_windows SET target=? WHERE target=?", (new, old))
         conn.execute("UPDATE probe_observations SET target=? WHERE target=?", (new, old))
@@ -337,10 +369,12 @@ def clear_target_history(name: str) -> dict:
                 "SELECT * FROM alerts WHERE target=?", (name,)).fetchall()],
             "rollups": [dict(r) for r in conn.execute(
                 "SELECT * FROM uptime_rollup WHERE target=?", (name,)).fetchall()],
+            "pauses": [r["ts"] for r in conn.execute("SELECT ts FROM monitoring_pauses WHERE target=?", (name,))],
         }
         conn.execute("DELETE FROM samples WHERE target=?", (name,))
         conn.execute("DELETE FROM alerts WHERE target=?", (name,))
         conn.execute("DELETE FROM uptime_rollup WHERE target=?", (name,))
+        conn.execute("DELETE FROM monitoring_pauses WHERE target=?", (name,))
     return rows
 
 
@@ -348,6 +382,8 @@ def restore_target_history(name: str, snapshot: dict) -> int:
     """Put a cleared record back, ids included, so charts and reports resume where they were."""
     count = 0
     with get_conn() as conn:
+        conn.executemany("INSERT OR IGNORE INTO monitoring_pauses(target, ts) VALUES(?,?)",
+                         ((name, timestamp) for timestamp in snapshot.get("pauses", [])))
         for s in snapshot.get("samples") or []:
             conn.execute(
                 "INSERT OR REPLACE INTO samples(id, target, ts, up, latency_ms, status_code, "
@@ -569,6 +605,7 @@ def prune_samples() -> None:
     cutoff = time.time() - settings.history_minutes * 60
     with get_conn() as conn:
         conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+        conn.execute("DELETE FROM monitoring_pauses WHERE ts < ?", (cutoff,))
 
 
 def active_alerts() -> list[dict]:
@@ -723,6 +760,15 @@ def _rollup_stream(rows: list[dict], *, carried_run: float = 0.0,
                 close(cur)
                 out.append(cur)
             cur = _new_bucket(bucket)
+        if r["up"] is None:
+            # A pause ends the last observed state. Time after this boundary has no sample.
+            if prev is not None and not prev["up"] and owner is not None:
+                gap = max(0.0, r["ts"] - prev["ts"])
+                owner["down_seconds"] += gap
+                owner["longest_outage_s"] = max(owner["longest_outage_s"], run + gap)
+            prev = owner = None
+            run, prior_down = 0.0, False
+            continue
         cur["samples"] += 1
         cur["up_samples"] += 1 if r["up"] else 0
         down = not r["up"]
@@ -755,7 +801,9 @@ def rollup_completed_hours() -> None:
         names = [r[0] for r in conn.execute("SELECT name FROM targets")]
         for name in names:
             rows = conn.execute(
-                "SELECT ts, up FROM samples WHERE target=? AND ts<? ORDER BY ts ASC", (name, now_bucket)
+                "SELECT ts, up FROM samples WHERE target=? AND ts<? UNION ALL "
+                "SELECT ts, NULL FROM monitoring_pauses WHERE target=? AND ts<? ORDER BY ts ASC",
+                (name, now_bucket, name, now_bucket),
             ).fetchall()
             for a in _rollup_stream([{"ts": r["ts"], "up": r["up"]} for r in rows]):
                 conn.execute(
@@ -795,7 +843,9 @@ def uptime_report(hours: int, sla_target_pct: float) -> dict:
                 (name, start_bucket, now_bucket),
             ).fetchall()
             cur = conn.execute(
-                "SELECT ts, up FROM samples WHERE target=? AND ts>=? ORDER BY ts ASC", (name, now_bucket)
+                "SELECT ts, up FROM samples WHERE target=? AND ts>=? UNION ALL "
+                "SELECT ts, NULL FROM monitoring_pauses WHERE target=? AND ts>=? ORDER BY ts ASC",
+                (name, now_bucket, name, now_bucket),
             ).fetchall()
             # A run still open at the end of the last rolled hour continues into this
             # partial hour, so seed the carry from it: otherwise a multi-hour outage
@@ -807,6 +857,16 @@ def uptime_report(hours: int, sla_target_pct: float) -> dict:
                 was_down=bool(prev_hour["ends_down"]) if prev_hour else False,
             )
             ca = live[0] if live else _new_bucket(now_bucket)
+            if cur and cur[0]["up"] is None and prev_hour and prev_hour["ends_down"]:
+                previous_check = conn.execute(
+                    "SELECT ts FROM samples WHERE target=? AND ts>=? AND ts<? ORDER BY ts DESC LIMIT 1",
+                    (name, prev_hour["bucket"], now_bucket),
+                ).fetchone()
+                if previous_check:
+                    # The completed rollup cannot see a pause in the current hour.
+                    gap = max(0.0, cur[0]["ts"] - previous_check["ts"])
+                    ca["down_seconds"] += gap
+                    ca["longest_outage_s"] = max(ca["longest_outage_s"], prev_hour["open_run_s"] + gap)
             samples = sum(r["samples"] for r in roll) + ca["samples"]
             up = sum(r["up_samples"] for r in roll) + ca["up_samples"]
             down = sum(r["down_seconds"] for r in roll) + ca["down_seconds"]

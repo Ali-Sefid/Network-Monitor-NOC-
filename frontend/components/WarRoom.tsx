@@ -8,8 +8,8 @@ import { fetchHistory, type Alert, type IloExtra, type Sample, type Target } fro
 const HISTORY_POLL_MS = 5000;
 const ROTATE_OPTIONS = [5000, 8000, 15000, 30000];
 
-function statusOf(t: Target): "up" | "down" | "unknown" {
-  return !t.latest ? "unknown" : t.latest.up ? "up" : "down";
+function statusOf(t: Target): "up" | "down" | "paused" | "unknown" {
+  return t.paused ? "paused" : !t.latest ? "unknown" : t.latest.up ? "up" : "down";
 }
 
 function iloMetric(t: Target): { value: string; unit: string } | null {
@@ -89,8 +89,9 @@ export default function WarRoom({
   namesRef.current = names;
 
   const spot = targets.find((t) => t.name === spotName) ?? targets[0] ?? null;
-  const upCount = targets.filter((t) => t.latest?.up === 1).length;
-  const downCount = targets.filter((t) => t.latest && t.latest.up === 0).length;
+  const upCount = targets.filter((t) => statusOf(t) === "up").length;
+  const downCount = targets.filter((t) => statusOf(t) === "down").length;
+  const pausedCount = targets.filter((t) => t.paused).length;
   const isGauge = spot?.type === "host" || spot?.type === "snmp" || spot?.type === "vmware";
 
   // live clock (hydration-safe)
@@ -208,7 +209,7 @@ export default function WarRoom({
           <div className="wr-kpi k-up"><span className="k-glow" /><div className="k-label"><Icon name="arrow-up" size={16} />Up</div><div className="k-n">{upCount}</div><div className="k-foot">reachable now</div></div>
           <div className="wr-kpi k-down"><span className="k-glow" /><div className="k-label"><Icon name="arrow-down" size={16} />Down</div><div className="k-n">{downCount}</div><div className="k-foot">{downCount > 0 ? "needs attention" : "all healthy"}</div></div>
           <div className="wr-kpi k-alert"><span className="k-glow" /><div className="k-label"><Icon name="bell" size={16} />Alerts</div><div className="k-n">{active.length}</div><div className="k-foot">{active.length > 0 ? "firing now" : "all clear"}</div></div>
-          <div className="wr-kpi k-total"><span className="k-glow" /><div className="k-label"><Icon name="grid" size={16} />Targets</div><div className="k-n">{targets.length}</div><div className="k-foot">monitored</div></div>
+          <div className="wr-kpi k-total"><span className="k-glow" /><div className="k-label"><Icon name="grid" size={16} />Targets</div><div className="k-n">{targets.length}</div><div className="k-foot">{pausedCount ? `${pausedCount} paused` : "monitored"}</div></div>
         </div>
 
         <div className="wr-main">
@@ -235,7 +236,7 @@ export default function WarRoom({
                     <span className="m-n">{metric.value}</span>
                     <span className="m-u">{metric.unit}</span>
                   </div>
-                  {isGauge
+                  {spot.paused ? <span className="hint">Last recorded reading</span> : isGauge
                     ? <BigGauge pct={spot.latest?.cpu ?? null} />
                     : <BigSignal up={spotStatus === "up"} latency={spot.latest?.latency_ms ?? null} />}
                 </div>
@@ -263,7 +264,7 @@ export default function WarRoom({
                     aria-pressed={t.name === spot?.name}
                   >
                     <span className="wt-top"><span className="wt-dot" /><span className="wt-name">{t.name}</span></span>
-                    <span className="wt-bottom"><span className="wt-type"><Icon name={TYPE_ICON[t.type] ?? "activity"} size={13} />{t.type}</span><span className="wt-metric">{tileMetric(t)}</span></span>
+                    <span className="wt-bottom"><span className="wt-type"><Icon name={TYPE_ICON[t.type] ?? "activity"} size={13} />{t.type}</span><span className="wt-metric">{t.paused ? "Paused" : tileMetric(t)}</span></span>
                   </button>
                 );
               })}
@@ -280,7 +281,7 @@ export default function WarRoom({
             </span>
             <div className="wr-ticker-view">
               {active.length === 0 ? (
-                <div className="wr-ticker-static">ALL SYSTEMS NOMINAL · {upCount}/{targets.length} targets reachable · no active alerts</div>
+                <div className="wr-ticker-static">{upCount} targets reachable{pausedCount ? ` · ${pausedCount} paused` : ""} · no active alerts</div>
               ) : (
                 <div className="wr-ticker-track" style={{ animationDuration: `${tickerDur}s` }}>
                   {[...active, ...active].map((a, i) => (

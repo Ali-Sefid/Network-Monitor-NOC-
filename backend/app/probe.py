@@ -41,7 +41,8 @@ def report(client: httpx.Client, url: httpx.URL, location: str, mapping: dict[st
         if target is None:
             print(f"Local target {local_name!r} is missing.")
             continue
-        pairs.append((remote_name, target))
+        if not target.get("paused"):
+            pairs.append((remote_name, target))
     with ThreadPoolExecutor(max_workers=8) as pool:
         observations = [row for row in pool.map(_sample, pairs) if row]
     if not observations:

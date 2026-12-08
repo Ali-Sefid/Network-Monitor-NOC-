@@ -20,7 +20,7 @@ import { Toasts, useToasts } from "@/components/Toast";
 import { useBrowserNotifications } from "@/lib/useBrowserNotifications";
 import { groupTargets, isVm, vmwareSample } from "@/lib/target-groups";
 import {
-  fetchAlerts, fetchBandwidth, fetchHistory, fetchTargets,
+  fetchAlerts, fetchBandwidth, fetchHistory, fetchTargets, setTargetPaused,
   type Alert, type BandwidthResponse, type Sample, type Target, type TargetType,
 } from "@/lib/api";
 
@@ -47,6 +47,7 @@ export default function Dashboard() {
   const [showDiscovery, setShowDiscovery] = useState(false);
   const [focusHypervisor, setFocusHypervisor] = useState(false);
   const [editVm, setEditVm] = useState<string | null>(null);
+  const [changingMonitoring, setChangingMonitoring] = useState<string | null>(null);
   const [showTopology, setShowTopology] = useState(false);
   const [warRoom, setWarRoom] = useState(false);
   const [query, setQuery] = useState("");
@@ -118,8 +119,10 @@ export default function Dashboard() {
     return () => { cancelled = true; clearTimeout(timer); };
   }, [selected, windowMin, selectedType]);
 
-  const upCount = targets.filter((t) => t.latest?.up === 1).length;
-  const downCount = targets.filter((t) => t.latest && t.latest.up === 0).length;
+  const upCount = targets.filter((t) => !t.paused && t.latest?.up === 1).length;
+  const downCount = targets.filter((t) => !t.paused && t.latest?.up === 0).length;
+  const pausedCount = targets.filter((t) => t.paused).length;
+  const awaiting = targets.length - upCount - downCount - pausedCount;
   const typeCount = new Set(targets.map((t) => t.type)).size;
   const selectedTarget = targets.find((t) => t.name === selected);
   const hasHypervisorTargets = targets.some((target) => target.type === "vmware");
@@ -144,7 +147,7 @@ export default function Dashboard() {
   const groups = useMemo(() => groupTargets(targets), [targets]);
   const visibleTargets = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const rank = (t: Target) => (!t.latest ? 1 : t.latest.up ? 2 : 0);
+    const rank = (t: Target) => (t.paused ? 3 : !t.latest ? 1 : t.latest.up ? 2 : 0);
     const vmHosts = new Map(groups.flatMap((group) => group.vms.map((vm) => [vm.name, group.name] as const)));
     return targets
       .filter((t) => {
@@ -183,6 +186,21 @@ export default function Dashboard() {
     setHistory([]);
     setBandwidth(null);
     setSelected(target.name);
+  }
+
+  async function toggleMonitoring(target: Target) {
+    setChangingMonitoring(target.name);
+    try {
+      const result = await setTargetPaused(target.name, !target.paused);
+      refreshSeq.current += 1;
+      setTargets((current) => current.map((t) => t.name === target.name ? { ...t, paused: result.paused } : t));
+      notify(result.paused ? `Paused monitoring for ${target.name}` : `Resumed monitoring for ${target.name}`, "success");
+      void refresh();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : "Could not change monitoring status", "error");
+    } finally {
+      setChangingMonitoring(null);
+    }
   }
 
   return (
@@ -229,13 +247,13 @@ export default function Dashboard() {
           <span className="glow" />
           <div className="top"><span className="label">Targets</span><span className="ico"><Icon name="grid" size={18} /></span></div>
           <div className="n">{connected || targets.length > 0 ? targets.length : "—"}</div>
-          <div className="foot">{!connected ? "Last known inventory" : `${typeCount} monitored ${typeCount === 1 ? "type" : "types"}`}</div>
+          <div className="foot">{!connected ? "Last known inventory" : pausedCount ? `${pausedCount} paused` : `${typeCount} monitored ${typeCount === 1 ? "type" : "types"}`}</div>
         </div>
         <div className="stat s-up reveal" style={{ animationDelay: "60ms" }}>
           <span className="glow" />
           <div className="top"><span className="label">Up</span><span className="ico"><Icon name="arrow-up" size={18} /></span></div>
           <div className="n">{connected || targets.length > 0 ? upCount : "—"}</div>
-          <div className="foot">{!connected ? "Last known status" : targets.length - upCount - downCount > 0 ? `${targets.length - upCount - downCount} awaiting first check` : "Reachable"}</div>
+          <div className="foot">{!connected ? "Last known status" : awaiting > 0 ? `${awaiting} awaiting first check` : "Reachable"}</div>
         </div>
         <div className="stat s-down reveal" style={{ animationDelay: "120ms" }}>
           <span className="glow" />
@@ -327,7 +345,10 @@ export default function Dashboard() {
                   <span className="p-ico"><Icon name="activity" size={17} /></span>
                   <div>
                     <h2 tabIndex={-1} ref={historyHeading}>{selectedTarget.name}</h2>
-                    <span className="hint">last {windowLabel} · {selectedTarget.type === "ilo" ? "temperature / power" : isHostChart ? "CPU / memory %" : "latency (ms)"}</span>
+                    <span className="hint">
+                      {selectedTarget.paused ? "Local monitoring paused · " : ""}
+                      last {windowLabel} · {selectedTarget.type === "ilo" ? "temperature / power" : isHostChart ? "CPU / memory %" : "latency (ms)"}
+                    </span>
                   </div>
                 </div>
                 <div className="hist-tools">
@@ -343,6 +364,11 @@ export default function Dashboard() {
                       <Icon name="pencil" size={14} />Edit VM monitor
                     </button>
                   ) : <span className="type-tag"><Icon name="clock" size={12} />{selectedTarget.type}</span>}
+                  <button type="button" className="btn ghost small" disabled={changingMonitoring !== null}
+                    onClick={() => void toggleMonitoring(selectedTarget)}>
+                    <Icon name={selectedTarget.paused ? "play" : "pause"} size={14} />
+                    {changingMonitoring === selectedTarget.name ? "Saving…" : selectedTarget.paused ? "Resume monitoring" : "Pause monitoring"}
+                  </button>
                 </div>
               </div>
               {selectedType === "snmp" && (
@@ -363,7 +389,7 @@ export default function Dashboard() {
                   <span><em>max</em>{latencyStats.max.toFixed(1)} ms</span>
                 </div>
               )}
-              {selectedTarget.type === "snmp" && (
+              {selectedTarget.type === "snmp" && !selectedTarget.paused && (
                 <SnmpExplorer target={selectedTarget} notify={notify} onChanged={refresh} />
               )}
             </div>
