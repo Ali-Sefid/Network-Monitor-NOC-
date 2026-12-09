@@ -44,8 +44,16 @@ def inventory(device: str) -> list[dict]:
             })
             port["last_seen"] = max(port["last_seen"] or 0, neighbor["seen_at"])
 
+    watched = set()
+    if sample:
+        with db.get_conn() as conn:
+            watched = {r[0] for r in conn.execute("SELECT port FROM watched_ports WHERE target=?", (sample["target"],))}
+        for key in watched:
+            entry(key)
     for key, note in db.port_notes(device).items():
         entry(key)["note"] = note
     for port in rows.values():
+        port["watched"] = port["key"] in watched
+        port["monitor_target"] = sample["target"] if sample and (port["interface_sample_at"] or port["watched"]) else None
         port["neighbors"].sort(key=lambda neighbor: neighbor["seen_at"], reverse=True)
     return sorted(rows.values(), key=lambda port: port["key"])

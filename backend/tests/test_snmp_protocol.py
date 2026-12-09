@@ -674,3 +674,15 @@ def test_api_stores_the_toggle_and_the_oids(client):
                                          "custom_oids": False, "cpu_oid": CUSTOM_CPU})
     stored = db.get_target("rtr")
     assert stored["custom_oids"] is False and stored["cpu_oid"] == CUSTOM_CPU
+
+
+def test_connection_diagnostics_identify_collector_on_timeout(client, monkeypatch):
+    from app import api
+    client.post("/api/targets", json={"name": "diag", "type": "snmp", "address": "127.0.0.2", "port": 1161})
+    monkeypatch.setattr(api, "_source_address", lambda address, port: "127.0.0.1")
+    fake_session(monkeypatch, get_result=("No SNMP response received before timeout", 0, 0, ()))
+    response = client.post("/api/targets/diag/snmp/query", json={"oid": "1.3.6.1.2.1.1.3.0", "diagnostics": True})
+    result = response.json()
+    assert result["collector"] and result["source_ip"] == "127.0.0.1"
+    assert result["protocol"] == "v2c" and result["port"] == 1161
+    assert result["error_kind"] == "no-response"

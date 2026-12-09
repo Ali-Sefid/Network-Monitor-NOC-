@@ -10,6 +10,7 @@ import httpx
 
 from . import database as db
 from .collector import collect_target
+from .location import target_source, failure_reason
 from .config import settings
 
 
@@ -31,6 +32,7 @@ def _sample(pair: tuple[str, dict]) -> dict:
         print(f"Could not collect {remote_name!r} at this location.")
         return {}
     return {"target": remote_name, "up": bool(sample["up"]),
+            "source_ip": target_source(target), "reason": failure_reason(sample, target["type"]),
             "latency_ms": sample.get("latency_ms"), "observed_at": time.time()}
 
 

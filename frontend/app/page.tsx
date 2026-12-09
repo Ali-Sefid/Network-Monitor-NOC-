@@ -9,6 +9,7 @@ import HistoryChart from "@/components/HistoryChart";
 import HypervisorFacts from "@/components/HypervisorFacts";
 import IloFacts from "@/components/IloFacts";
 import Notifications from "@/components/Notifications";
+import HardwareTimeline from "@/components/HardwareTimeline";
 import SnmpExplorer from "@/components/SnmpExplorer";
 import TargetCard from "@/components/TargetCard";
 import TargetManager from "@/components/TargetManager";
@@ -379,6 +380,7 @@ export default function Dashboard() {
                 </>
               )}
               <HistoryChart samples={history} type={selectedTarget.type} />
+              {(selectedTarget.type === "vmware" || selectedTarget.type === "ilo") && <HardwareTimeline targets={targets} />}
               <ProbeLocations key={selectedTarget.name} target={selectedTarget} />
               {selectedTarget.type === "vmware" && <HypervisorFacts target={selectedTarget} />}
               {selectedTarget.type === "ilo" && <IloFacts target={selectedTarget} />}

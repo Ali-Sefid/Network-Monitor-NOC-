@@ -747,3 +747,38 @@ an isolated, well-documented upgrade — great resume talking points:
 ## License
 
 MIT — free to use, learn from, and build on.
+
+### Hardware troubleshooting, location comparison and capacity forecasts
+
+Select an iLO or VMware target on the dashboard and expand **Hardware event timeline**.
+An on-demand read retrieves current ESXi host configuration events or up to the first
+32 entries from each of four iLO Redfish system log services. For ESXi text logs or
+exported Redfish Entries JSON, use **Import logs**. Imports stay in the browser.
+The timeline shows the original message and suggests a manual check for recognized
+power, storage, temperature and disk-space events. SNMP-only iLO targets support imports.
+
+With remote probes configured, **Compare monitoring locations** shows each location's
+status, route source IP, last check, last successful check, latency and failure reason.
+Update the reporting probe to send source and failure details. The server's source
+address reflects its current route. Remote addresses reflect the route at report time.
+
+Under **Discover → Hypervisor → Datastores**, forecasts use up to seven days of
+hourly inventory observations. Three observations spanning at least 24 hours are
+required. The estimate divides current free space by the average net daily space
+consumption over the displayed window. A capacity change starts a new window.
+
+### Uplink alerts and device monitoring profiles
+
+Open **Topology → Switch port inventory**, expand an interface reported by an SNMP
+target, and choose **Monitor as uplink**. A reported down link opens an alert.
+Inbound and outbound traffic are evaluated independently. By default a rate must
+reach 85% of reported link speed for 600 seconds, or 100 Mbps when speed is
+unavailable. Missing readings interrupt the duration calculation. Recovery and
+maintenance use the existing alert and notification channels.
+
+In **Manage → Targets → Device monitoring profiles**, name and save a set of
+thresholds, tick one or more devices, then apply the profile. Reachability and
+latency settings apply to those devices; uplink thresholds apply to their selected
+ports. Editing a saved profile updates its assigned devices. **Use global defaults**
+detaches the selected devices. Port monitoring can be stopped individually in the
+inventory.

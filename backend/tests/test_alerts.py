@@ -114,3 +114,18 @@ def test_a_sample_without_a_latency_does_not_open_an_alert(temp_db):
     alerts.evaluate({"target": "r1", "up": True, "latency_ms": None,
                      "status_code": None, "cpu": None, "mem": None})
     assert db.active_alerts() == []
+
+
+def test_host_incident_defers_guest_alert_until_host_recovers(temp_db, monkeypatch):
+    from app.scheduler import _persist
+
+    monkeypatch.setattr(notifications, "notify", lambda *args: None)
+    parents = {"guest": "host"}
+    for _ in range(3):
+        _persist([_sample("guest", False, None), _sample("host", False, None)], parents)
+    incident, = db.active_alerts()
+    assert incident["target"] == "host"
+    assert "1 affected VMs: guest" in incident["message"]
+    _persist([_sample("guest", False, None), _sample("host", True, None)], parents)
+    incident, = db.active_alerts()
+    assert incident["target"] == "guest"

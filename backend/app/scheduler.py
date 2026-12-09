@@ -7,6 +7,7 @@ asyncio.to_thread so they never block the event loop / API requests.
 import asyncio
 import logging
 
+from . import monitor_rules
 from . import alerts
 from . import database as db
 from . import runtime
@@ -87,17 +88,42 @@ def _persist_current(samples: list[dict], vm_samples: list[dict], expected: dict
             if not _still_current(original, target):
                 continue
             current.append(row)
-        return _persist(current)
+        parents = {}
+        hosts = {(t["address"], t.get("moid")): t["name"] for t in expected.values()
+                 if t.get("type") == "vmware" and t.get("kind") == "host"}
+        if hosts:
+            inventory = vmware.stored_inventory() or {}
+            conn = vmware.get_connection() or {}
+            if conn.get("host") and inventory.get("source") == vmware.endpoint_key(conn):
+                guests = {v["moid"]: v.get("host_moid") for v in inventory.get("vms", [])}
+                for t in expected.values():
+                    if t.get("kind") == "vm" and t["address"] == conn["host"]:
+                        parent = hosts.get((t["address"], guests.get(t.get("moid"))))
+                        if parent:
+                            parents[t["name"]] = parent
+        return _persist(current, parents)
 
 
-def _persist(samples: list[dict]) -> int:
+def _persist(samples: list[dict], parents: dict[str, str] | None = None) -> int:
     knobs = runtime.get_runtime()
     active = {(a["target"], a["kind"]) for a in db.active_alerts()}
     alerts.prune({s["target"] for s in samples})
-    for sample in samples:
+    policies, watches = monitor_rules.rules_for_cycle()
+    parents = parents or {}
+    down_now = {s["target"] for s in samples if not s["up"]}
+    for sample in sorted(samples, key=lambda s: s["target"] in parents):
         try:
             db.insert_sample(**sample)
-            alerts.evaluate(sample, active=active, knobs=knobs)
+            parent = parents.get(sample["target"])
+            name = sample["target"]
+            policy = policies.get(name)
+            effective = {**knobs, "down_after_samples": policy["failures"], "latency_threshold_ms": policy["latency"]} if policy else knobs
+            alerts.evaluate(sample, active=active, knobs=effective,
+                            parent_down=parent in down_now and (parent, "down") in active,
+                            affected=[child for child, host in parents.items()
+                                      if host == sample["target"] and child in down_now])
+            if name in watches:
+                monitor_rules.evaluate_ports(name, watches[name], policy or monitor_rules.DEFAULT_PORT, knobs["interval_seconds"], active)
         except Exception:
             log.exception("Could not persist/alert sample for %s", sample["target"])
 

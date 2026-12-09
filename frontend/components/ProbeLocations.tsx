@@ -21,27 +21,17 @@ export default function ProbeLocations({ target }: { target: Target }) {
     return () => { current = false; clearInterval(timer); };
   }, [target.name]);
 
-  if (!observations.length && !unavailable) return null;
-  const local = target.latest;
-  const locations: ProbeObservation[] = [{
-    location: "This server", up: local?.up ?? null, observed_at: local?.ts ?? null,
-    latency_ms: local?.latency_ms ?? null, stale: false,
-  }, ...observations];
+  if (observations.length < 2 && !unavailable) return null;
+  const stamp = (value?: number | null) => value ? new Date(value * 1000).toLocaleString() : "—";
   return <section className="noc-section" aria-label="Monitoring locations">
-    <h3>Monitoring locations</h3>
-    {unavailable && <p className="hint" role="status">Could not refresh remote readings.</p>}
-    <ul className="noc-reports">
-      {locations.map((row, index) => <li key={index === 0 ? "local" : `remote-${row.location}`}>
-        <strong>{row.location}</strong>
-        <span className={`badge ${row.stale || row.up == null ? "unknown" : row.up ? "up" : "down"}`}>
-          {row.stale ? "Stale" : row.up == null ? "Awaiting report" : row.up ? "Up" : "Down"}
-        </span>
-        {row.latency_ms != null && <span>{row.latency_ms.toFixed(1)} ms</span>}
-        {row.observed_at != null && <span className="hint">
-          {row.stale && (row.up ? "Last up · " : "Last down · ")}
-          {new Date(row.observed_at * 1000).toLocaleString()}
-        </span>}
-      </li>)}
-    </ul>
+    <h3>Compare monitoring locations</h3>
+    {unavailable && <p role="status">Could not refresh location readings.</p>}
+    <div style={{overflowX: "auto"}}><table><thead><tr>
+      {["Location", "Status", "Route source IP", "Last check", "Last success", "Latency", "Failure"].map(label => <th key={label} scope="col">{label}</th>)}
+    </tr></thead><tbody>{observations.map(row => <tr key={(row.local ? "local:" : "remote:") + row.location}>
+      <th scope="row">{row.location}</th><td>{row.local && target.paused ? "Paused" : row.stale ? "Stale" : row.up == null ? "Awaiting report" : row.up ? "Up" : "Down"}</td>
+      <td>{row.source_ip ?? "—"}</td><td>{stamp(row.observed_at)}</td><td>{stamp(row.last_success)}</td>
+      <td>{row.latency_ms == null ? "—" : row.latency_ms.toFixed(1) + " ms"}</td><td>{row.reason || "—"}</td>
+    </tr>)}</tbody></table></div>
   </section>;
 }

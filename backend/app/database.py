@@ -26,6 +26,29 @@ CREATE TABLE IF NOT EXISTS targets (
     monitoring_revision INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS monitoring_profiles (
+    name TEXT PRIMARY KEY, failures INTEGER NOT NULL, latency REAL NOT NULL,
+    utilization REAL NOT NULL, mbps REAL NOT NULL, duration INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS device_profiles (target TEXT PRIMARY KEY, profile TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS watched_ports (
+    target TEXT NOT NULL, port TEXT NOT NULL, in_since REAL, out_since REAL,
+    PRIMARY KEY(target,port)
+);
+CREATE TRIGGER IF NOT EXISTS remove_monitor_rules AFTER DELETE ON targets BEGIN
+    DELETE FROM device_profiles WHERE target=OLD.name;
+    DELETE FROM watched_ports WHERE target=OLD.name;
+END;
+CREATE TRIGGER IF NOT EXISTS rename_monitor_rules AFTER UPDATE OF name ON targets BEGIN
+    UPDATE device_profiles SET target=NEW.name WHERE target=OLD.name;
+    UPDATE watched_ports SET target=NEW.name WHERE target=OLD.name;
+END;
+CREATE TRIGGER IF NOT EXISTS reset_port_watch AFTER UPDATE OF address,type ON targets
+WHEN OLD.address<>NEW.address OR OLD.type<>NEW.type BEGIN
+    DELETE FROM watched_ports WHERE target=NEW.name;
+    UPDATE alerts SET active=0 WHERE target=NEW.name AND kind GLOB 'port:*';
+END;
+
 CREATE TABLE IF NOT EXISTS monitoring_pauses (
     target TEXT NOT NULL,
     ts REAL NOT NULL,
@@ -209,6 +232,12 @@ def get_conn():
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        probe_cols = {row[1] for row in conn.execute("PRAGMA table_info(probe_observations)")}
+        for col, decl in (("source_ip", "TEXT"), ("reason", "TEXT"), ("last_success", "REAL")):
+            if col not in probe_cols:
+                conn.execute(f"ALTER TABLE probe_observations ADD COLUMN {col} {decl}")
+                if col == "last_success":
+                    conn.execute("UPDATE probe_observations SET last_success=observed_at WHERE up=1")
         alert_cols = [row[1] for row in conn.execute("PRAGMA table_info(alerts)")]
         for col, decl in (("acknowledged_by", "TEXT"), ("acknowledged_at", "REAL"),
                           ("notification_muted", "INTEGER NOT NULL DEFAULT 0")):
@@ -565,7 +594,7 @@ def port_inventory_devices() -> list[str]:
 def device_interface_sample(device: str) -> dict | None:
     with get_conn() as conn:
         row = conn.execute(
-            "SELECT s.ts, s.extra FROM targets t JOIN samples s ON s.id=("
+            "SELECT t.name AS target,s.ts, s.extra FROM targets t JOIN samples s ON s.id=("
             "SELECT id FROM samples WHERE target=t.name AND up=1 AND extra IS NOT NULL "
             "ORDER BY ts DESC, id DESC LIMIT 1) "
             "WHERE t.type='snmp' AND t.address=? ORDER BY s.ts DESC LIMIT 1", (device,),
@@ -686,12 +715,14 @@ def save_probe_observations(location: str, observations: list[dict]) -> int:
         saved = 0
         for row in observations:
             saved += conn.execute(
-                "INSERT INTO probe_observations(target, location, observed_at, up, latency_ms) "
-                "SELECT name,?,?,?,? FROM targets WHERE name=? "
+                "INSERT INTO probe_observations(target, location, observed_at, up, latency_ms,source_ip,reason,last_success) "
+                "SELECT name,?,?,?,?,?,?,? FROM targets WHERE name=? "
                 "ON CONFLICT(target, location) DO UPDATE SET observed_at=excluded.observed_at, "
-                "up=excluded.up, latency_ms=excluded.latency_ms "
+                "up=excluded.up, latency_ms=excluded.latency_ms, source_ip=excluded.source_ip, reason=excluded.reason, "
+                "last_success=COALESCE(excluded.last_success,probe_observations.last_success) "
                 "WHERE excluded.observed_at > probe_observations.observed_at",
-                (location, row["observed_at"], row["up"], row["latency_ms"], row["target"]),
+                (location, row["observed_at"], row["up"], row["latency_ms"], row.get("source_ip"), row.get("reason"),
+                 row["observed_at"] if row["up"] else None, row["target"]),
             ).rowcount
         return saved
 
@@ -699,7 +730,7 @@ def save_probe_observations(location: str, observations: list[dict]) -> int:
 def probe_observations(target: str) -> list[dict]:
     with get_conn() as conn:
         rows = conn.execute(
-            "SELECT location, observed_at, up, latency_ms FROM probe_observations "
+            "SELECT location, observed_at, up, latency_ms,source_ip,reason,last_success FROM probe_observations "
             "WHERE target=? ORDER BY location COLLATE NOCASE", (target,),
         )
         return [dict(row) for row in rows]

@@ -439,6 +439,7 @@ class PysnmpClient(SNMPClient):
             idx = oid.rsplit(".", 1)[-1]
             row = {
                 "index": int(idx),
+                "oper_code": _int(status.get(f"{OID_IF_OPER_STATUS}.{idx}")),
                 "name": str(if_name),
                 "oper_status": "up" if _int(status.get(f"{OID_IF_OPER_STATUS}.{idx}")) == 1 else "down",
                 "in_octets": _int(in_oct.get(f"{OID_IF_IN_OCTETS}.{idx}")),

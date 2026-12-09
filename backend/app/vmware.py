@@ -872,11 +872,11 @@ def read_inventory(si, endpoint: str = "") -> dict:
     return build_inventory(rows, about=about)
 
 
-def read_one(si, moid: str, kind: str, endpoint: str = "", api_type: str = "") -> dict:
+def read_one(si, moid: str, kind: str, endpoint: str = "", api_type: str = "", properties=None) -> dict:
     """Read one managed object — the per-target poll path (a single small call)."""
     vim, vmodl, _, _ = _sdk()
     obj_type = vim.HostSystem if kind == "host" else vim.VirtualMachine
-    paths = _path_set(HOST_POLL_PROPS if kind == "host" else VM_POLL_PROPS)
+    paths = _path_set(properties or (HOST_POLL_PROPS if kind == "host" else VM_POLL_PROPS))
     try:
         mo = obj_type(str(moid), si._stub)
         while True:
@@ -902,6 +902,18 @@ def read_one(si, moid: str, kind: str, endpoint: str = "", api_type: str = "") -
                           "The object was deleted, or moved behind an endpoint this "
                           "login cannot see.")
     return _page_row(pages[0], _type_name(obj_type))
+
+
+def host_events(target: dict) -> list[dict]:
+    conn = get_connection(redact=False)
+    if not conn or conn["host"] != target["address"]:
+        raise VMwareError("config", "Reconnect the monitored vSphere endpoint.")
+    if conn.get("mode") == "mock":
+        return [{"time": "2025-01-01T10:01:00Z", "source": "Mock ESXi", "message": "Storage path redundancy lost"}]
+    row = read_one(session_for(conn), target["moid"], "host", properties=["configIssue"])
+    return [{"time": str(event.createdTime or ""), "source": "ESXi configuration event",
+             "message": str(event.fullFormattedMessage or type(event).__name__)[:2000]}
+            for event in (row.get("configIssue") or [])[-64:]]
 
 
 def host_speeds(si, moids: list[str], endpoint: str = "") -> dict[str, dict]:
@@ -1309,6 +1321,9 @@ def _register_vms(conn: dict, inventory: dict, wanted: list[str], *, auto: bool)
 def store_inventory(inventory: dict, conn: dict, *, enroll: bool = True) -> None:
     with target_changes:
         inventory["source"] = endpoint_key(conn)
+        from .capacity import record
+        if enroll:
+            record(inventory)
         inventory["simulated"] = not enroll
         if enroll:
             _register_vms(conn, inventory, list(_vm_by_moid(inventory)), auto=True)

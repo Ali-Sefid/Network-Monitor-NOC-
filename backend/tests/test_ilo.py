@@ -176,7 +176,7 @@ def test_live_path_uses_basic_auth_and_only_get_requests():
     assert all(request.method == "GET" for request in calls)
     expected = "Basic " + base64.b64encode(f"noc-readonly:{SECRET}".encode()).decode()
     assert all(request.headers.get("authorization") == expected for request in calls)
-    assert {urlsplit(str(request.url)).path for request in calls} == set(documents)
+    assert {urlsplit(str(request.url)).path for request in calls} == {path for path in documents if "/LogServices" not in path}
 
 
 def test_critical_health_is_reported_without_calling_the_management_peer_down():

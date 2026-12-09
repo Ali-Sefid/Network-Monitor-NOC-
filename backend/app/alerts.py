@@ -79,7 +79,8 @@ def prune(names: set[str]) -> None:
 
 
 def evaluate(sample: dict, *, active: set[tuple[str, str]] | None = None,
-             knobs: dict | None = None) -> None:
+             knobs: dict | None = None, parent_down: bool = False,
+             affected: list[str] | None = None) -> None:
     target = sample["target"]
     up = sample["up"]
     if knobs is None:
@@ -102,8 +103,10 @@ def evaluate(sample: dict, *, active: set[tuple[str, str]] | None = None,
         _fail_counts[target] = _fail_counts.get(target, 0) + 1
         # ">=" not "==": lowering the threshold at runtime must still alert a
         # target that is already past the new count.
-        if _fail_counts[target] >= down_after and (target, "down") not in active:
+        if _fail_counts[target] >= down_after and (target, "down") not in active and not parent_down:
             msg = f"{target} is DOWN ({_fail_counts[target]} consecutive failed checks)"
+            if affected:
+                msg += f" · {len(affected)} affected VMs: " + ", ".join(sorted(affected)[:5])
             db.open_alert(target, "down", msg)
             active.add((target, "down"))
             notifications.notify(msg, "down", target)

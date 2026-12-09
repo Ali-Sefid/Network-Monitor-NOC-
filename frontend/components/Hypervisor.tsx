@@ -641,6 +641,9 @@ export default function Hypervisor({ notify, onChanged }: { notify: Notify; onCh
                 {d.used_gb != null && d.capacity_gb != null ? `${d.used_gb.toFixed(0)} / ${d.capacity_gb.toFixed(0)} GB` : "—"}
                 <b>{fmtPct(d.used_pct)}</b>
               </span>
+              <small style={{gridColumn: "1 / -1"}}>{!d.accessible ? "Forecast unavailable" : d.forecast
+                ? `${d.forecast.growth_gb_day} GB/day over ${d.forecast.window_days} days · ${d.forecast.days_left == null ? "No net growth" : "Estimated full in " + d.forecast.days_left + " days"}`
+                : "Forecast needs three hourly readings spanning at least 24 hours."}</small>
               <span className={`hv-ds-flag ${d.accessible ? "ok" : "bad"}`}>{d.accessible ? "available" : "inaccessible"}</span>
             </div>
           ))}

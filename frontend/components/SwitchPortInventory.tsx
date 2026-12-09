@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { fetchSwitchDevices, fetchSwitchPorts, saveSwitchPortNote, type SwitchPort } from "@/lib/api";
+import { fetchSwitchDevices, fetchSwitchPorts, saveSwitchPortNote, watchPort, type SwitchPort } from "@/lib/api";
 import type { Notify } from "@/components/Toast";
 
 function speed(bps: number) {
@@ -76,6 +76,15 @@ function PortList({ notify }: { notify: Notify }) {
           <li key={index}>{neighbor.protocol} · {neighbor.device || neighbor.address} {neighbor.port}
             <div className="hint">{new Date(neighbor.seen_at * 1000).toLocaleString()}</div>
           </li>)}</ul>}
+        {row.monitor_target && <button className="btn small ghost" disabled={saving} aria-pressed={row.watched} onClick={async () => {
+          setSaving(true); setError("");
+          try {
+            await watchPort(device, row.monitor_target!, row.key, !row.watched);
+            setRows(current => current?.map(r => r.key === row.key ? {...r, watched: !r.watched} : r) ?? null);
+            notify(row.watched ? "Port monitoring stopped" : "Uplink alerts enabled", "success");
+          } catch (e) { setError(e instanceof Error ? e.message : "Could not update port monitoring."); }
+          finally { setSaving(false); }
+        }}>{row.watched ? "Stop monitoring uplink" : "Monitor as uplink"}</button>}
         {edit === row.key ? <form className="noc-controls" onSubmit={(event) => { event.preventDefault(); void save(row.key); }}>
           <label className="field">Port note<textarea className="input" rows={3} maxLength={2000}
             value={note} onChange={(event) => setNote(event.target.value)} /></label>

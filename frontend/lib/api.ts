@@ -261,6 +261,10 @@ export const createMaintenance = (window: Omit<MaintenanceWindow, "id">) =>
 export const endMaintenance = (id: number) => send<void>("DELETE", `/api/maintenance/${id}`);
 
 export interface ProbeObservation {
+  local?: boolean;
+  last_success?: number | null;
+  source_ip?: string | null;
+  reason?: string | null;
   location: string;
   observed_at: number | null;
   up: number | null;
@@ -268,9 +272,11 @@ export interface ProbeObservation {
   stale: boolean;
 }
 export const fetchProbeObservations = (target: string) =>
-  get<ProbeObservation[]>(`/api/probe-observations?target=${encodeURIComponent(target)}`);
+  get<ProbeObservation[]>(`/api/probe-observations?include_local=true&target=${encodeURIComponent(target)}`);
 
 export interface SwitchPort {
+  watched: boolean;
+  monitor_target: string | null;
   key: string;
   name: string;
   note: string;
@@ -323,6 +329,8 @@ export interface SnmpRow {
 }
 
 export interface SnmpQueryResult {
+  collector?: string;
+  source_ip?: string | null;
   ok: boolean;
   target: string;
   address: string;
@@ -338,9 +346,9 @@ export interface SnmpQueryResult {
   hint?: string;
 }
 
-export const snmpQuery = (name: string, oid: string, mode: "get" | "walk", maxRows?: number) =>
+export const snmpQuery = (name: string, oid: string, mode: "get" | "walk", maxRows?: number, diagnostics = false) =>
   send<SnmpQueryResult>("POST", `/api/targets/${encodeURIComponent(name)}/snmp/query`,
-    { oid, mode, max_rows: maxRows });
+    { oid, mode, max_rows: maxRows, diagnostics });
 
 export interface IloCertificate {
   ok: boolean;
@@ -747,6 +755,7 @@ export interface HypervisorDatastore {
   moid: string;
   name: string;
   type: string;
+  forecast?: { window_days: number; samples: number; growth_gb_day: number; days_left: number | null };
   capacity_gb: number | null;
   free_gb: number | null;
   used_gb: number | null;
@@ -977,3 +986,18 @@ export interface NeighborImportResult {
 /** Place discovered neighbors on the map; omit `ids` to import the whole table. */
 export const importNeighbors = (protocol: "cdp" | "lldp", ids?: number[]) =>
   send<NeighborImportResult>("POST", "/api/topology/neighbors", { protocol, ids });
+
+export interface HardwareEvent { time: string; source: string; message: string }
+export const readHardwareEvents = (name: string) =>
+  send<{ events: HardwareEvent[] }>("POST", `/api/targets/${encodeURIComponent(name)}/hardware-events`, {});
+
+export interface MonitoringProfile {
+  name: string; failures: number; latency: number; utilization: number; mbps: number; duration: number;
+}
+export interface Profiles { profiles: MonitoringProfile[]; assignments: Record<string,string> }
+export const getProfiles = () => get<Profiles>("/api/monitoring-profiles");
+export const saveProfile = (profile: MonitoringProfile) => send<Profiles>("PUT", "/api/monitoring-profiles", profile);
+export const assignProfile = (profile: string | null, targets: string[]) =>
+  send<Profiles>("PUT", "/api/monitoring-profiles/assignment", {profile, targets});
+export const watchPort = (device: string, target: string, port: string, enabled: boolean) =>
+  send<void>("PUT", "/api/switch-ports/watch", {device, target, port, enabled});

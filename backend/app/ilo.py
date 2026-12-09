@@ -268,11 +268,15 @@ async def _get_json(client: httpx.AsyncClient, url: str, origin: str,
 def _mock_documents() -> dict[str, dict]:
     wobble = int(time.monotonic() * 2) % 4
     return {
+        "/redfish/v1/Systems/1/LogServices": {"Members": [{"@odata.id": "/redfish/v1/Systems/1/LogServices/IML"}]},
+        "/redfish/v1/Systems/1/LogServices/IML": {"Name": "Mock IML", "Entries": {"@odata.id": "/redfish/v1/Systems/1/LogServices/IML/Entries"}},
+        "/redfish/v1/Systems/1/LogServices/IML/Entries": {"Members": [{"Message": "Power supply input lost", "Created": "2025-01-01T10:00:00Z"}]},
         "/redfish/v1/": {
             "RedfishVersion": "1.6.0",
             "Systems": {"@odata.id": "/redfish/v1/Systems/1"},
         },
         "/redfish/v1/Systems/1": {
+            "LogServices": {"@odata.id": "/redfish/v1/Systems/1/LogServices"},
             "Id": "1", "Name": "Mock HPE ProLiant", "HostName": "noc-fake-ilo",
             "Model": "HPE ProLiant DL380 Gen11", "Manufacturer": "HPE",
             "SerialNumber": "MOCK-ILO-0001", "SKU": "MOCK-SKU-001",
@@ -459,7 +463,35 @@ def parse_documents(root: dict, system: dict, chassis: dict | None = None,
     return extra
 
 
-async def collect(target: dict, *, transport: httpx.AsyncBaseTransport | None = None) -> dict:
+async def _log_entries(client, origin, deadline, system):
+    async def read(link):
+        doc, _ = await _get_json(client, _safe_url(link, origin + "/redfish/v1/", origin), origin, deadline)
+        return doc
+
+    # Some controllers advertise a Systems collection, others a system directly.
+    if system.get("Members"):
+        system = await read(_first_link(system["Members"]))
+    link = _first_link(system.get("LogServices"))
+    if not link:
+        raise ILOError("unsupported", "The system does not advertise Redfish LogServices. Import an exported log instead.")
+    services = await read(link)
+    events = []
+    for item in services.get("Members", [])[:4]:
+        service = await read(_first_link(item))
+        entries = _first_link(service.get("Entries"))
+        if not entries:
+            continue
+        page = await read(entries)
+        for entry in page.get("Members", [])[:32]:
+            if not entry.get("Message") and _first_link(entry):
+                entry = await read(_first_link(entry))
+            if entry.get("Message"):
+                events.append({"time": _text(entry.get("Created")), "message": _text(entry["Message"])[:2000],
+                               "source": _text(service.get("Name")) or "iLO"})
+    return events
+
+
+async def collect(target: dict, *, transport: httpx.AsyncBaseTransport | None = None, logs: bool = False) -> dict:
     out = {"up": False, "latency_ms": None, "status_code": None,
            "cpu": None, "mem": None, "extra": None}
     mode = str(target.get("transport") or "redfish")
@@ -511,6 +543,8 @@ async def collect(target: dict, *, transport: httpx.AsyncBaseTransport | None = 
             system, out["status_code"] = await _get_json(
                 client, _safe_url(system_link, root_url, origin), origin, deadline)
 
+            if logs:
+                return {"events": await _log_entries(client, origin, deadline, system)}
             documents = {}
             warnings = []
             system_links = _object(system.get("Links"), "Systems Links")

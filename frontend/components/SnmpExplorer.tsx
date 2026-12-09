@@ -107,7 +107,7 @@ export default function SnmpExplorer({ target, notify, onChanged }: { target: Ta
     "Monitoring is back on the standard HOST-RESOURCES OIDs",
   );
 
-  const run = async (nextOid?: string, nextMode?: "get" | "walk") => {
+  const run = async (nextOid?: string, nextMode?: "get" | "walk", diagnostics = false) => {
     const useOid = (nextOid ?? oid).trim();
     const useMode = nextMode ?? mode;
     if (!useOid) { setError("Enter an OID, e.g. 1.3.6.1.2.1.1.1.0"); return; }
@@ -117,7 +117,7 @@ export default function SnmpExplorer({ target, notify, onChanged }: { target: Ta
     const queriedTarget = target.name;
     setBusy(true); setError(null);
     try {
-      const r = await snmpQuery(queriedTarget, useOid, useMode, useMode === "walk" ? maxRows : undefined);
+      const r = await snmpQuery(queriedTarget, useOid, useMode, useMode === "walk" ? maxRows : undefined, diagnostics);
       if (mine !== querySeq.current || targetName.current !== queriedTarget) return;
       setResult(r);
     } catch (e) {
@@ -175,6 +175,8 @@ export default function SnmpExplorer({ target, notify, onChanged }: { target: Ta
             </div>
           )}
 
+          <button className="btn small ghost" disabled={busy || mock || target.paused} onClick={() => run("1.3.6.1.2.1.1.3.0", "get", true)}>Test SNMP connection</button>
+          {result?.collector && <p role="status">Collector {result.collector} · route source {result.source_ip ?? "unknown"} → {result.address} UDP {result.port} · SNMP {result.protocol}. {result.ok ? "Agent replied." : "Check the device’s SNMP settings, source allowlist and firewall."}</p>}
           <div className="sx-quick">
             {QUICK.map((q) => (
               <button key={q.label} className={`sx-chip ${oid === q.oid && mode === q.mode ? "on" : ""}`}

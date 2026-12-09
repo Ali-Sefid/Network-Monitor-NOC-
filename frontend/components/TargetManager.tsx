@@ -1,5 +1,6 @@
 "use client";
 
+import MonitoringProfiles from "./MonitoringProfiles";
 import { useEffect, useRef, useState } from "react";
 import {
   createTarget, deleteTarget, fetchSettings, inspectIloCertificate, restoreTarget, updateSettings, updateTarget,
@@ -312,6 +313,7 @@ export default function TargetManager({
 
         {tab === "targets" && (
           <div className="modal-body">
+            <MonitoringProfiles targets={targets} />
             <div className="mgr-list">
               {targets.map((t) => (
                 <div key={t.name} className={`mgr-row t-${t.type}`}>

@@ -49,7 +49,7 @@ def test_probe_client_submits_only_result_fields(tmp_path, monkeypatch):
         body = json.loads(request.content)
         assert body["location"] == "Office"
         assert body["observations"][0]["target"] == "Router"
-        assert set(body["observations"][0]) == {"up", "observed_at", "latency_ms", "target"}
+        assert set(body["observations"][0]) == {"up", "observed_at", "latency_ms", "target", "source_ip", "reason"}
         return httpx.Response(200, json={"saved": 1})
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:

@@ -7,11 +7,13 @@ import asyncio
 import hmac
 import json
 import math
+import socket
 import threading
 import time
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, IPvAnyAddress
+from .location import source_address as _source_address, target_source, failure_reason
 
 from . import database as db
 from . import bandwidth
@@ -21,6 +23,7 @@ from . import ilo
 from . import lldp
 from . import nmap_scan
 from . import notifications
+from . import monitor_rules
 from . import ports
 from . import ranges
 from . import runtime
@@ -80,7 +83,10 @@ def _forget_history(name: str) -> dict | None:
 def _remember_target(target: dict) -> None:
     """Keep a deleted row, and its record, so Undo needs no credentials from the browser."""
     name = target["name"]
-    _deleted_targets[name] = target
+    with db.get_conn() as conn:
+        profile = conn.execute("SELECT profile FROM device_profiles WHERE target=?", (name,)).fetchone()
+        watched = [r[0] for r in conn.execute("SELECT port FROM watched_ports WHERE target=?", (name,))]
+    _deleted_targets[name] = {**target, "_rules": (profile[0] if profile else None, watched)}
     while len(_deleted_targets) > DELETED_TARGET_KEEP:
         _deleted_targets.pop(next(iter(_deleted_targets)))
     _remember_history(name, db.clear_target_history(name))
@@ -137,6 +143,26 @@ def target_bandwidth(name: str, minutes: int = 60):
     return bandwidth.bandwidth_report(name, minutes, samples)
 
 
+@router.post("/targets/{name:path}/hardware-events")
+async def hardware_events(name: str):
+    target = db.get_target(name)
+    if not target:
+        raise HTTPException(404, "Unknown target")
+    if target.get("paused"):
+        raise HTTPException(409, "Resume monitoring before reading live events.")
+    if target["type"] == "ilo" and target.get("transport") != "snmp":
+        result = await ilo.collect(target, logs=True)
+        if "events" in result:
+            return result
+        raise HTTPException(502, (result.get("extra") or {}).get("error") or "Could not read the iLO logs.")
+    if target["type"] == "vmware" and target.get("kind") == "host":
+        try:
+            return {"events": await asyncio.to_thread(vmware.host_events, target)}
+        except Exception:
+            raise HTTPException(502, "Could not read host configuration events. Check the connection and read permissions.")
+    raise HTTPException(422, "Import an exported log for this target.")
+
+
 @router.post("/targets/{name:path}/snmp/query")
 async def snmp_query(name: str, payload: dict):
     """Read-only OID explorer: one GET, or a bounded walk of a subtree.
@@ -155,19 +181,25 @@ async def snmp_query(name: str, payload: dict):
         normalized = snmp.normalize_oid(oid)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    diagnostics = {}
+    if payload.get("diagnostics") is True and target.get("type") == "snmp" and target.get("transport") != "mock":
+        port = int(target.get("port") or settings.snmp_port)
+        diagnostics = {"collector": socket.gethostname(), "port": port,
+                       "protocol": target.get("protocol") or "v2c",
+                       "source_ip": await asyncio.to_thread(_source_address, target["address"], port)}
     try:
         result = await snmp.query_target(target, normalized, mode, payload.get("max_rows") or 200)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     except snmp.SNMPError as exc:
         return {"ok": False, "target": name, "address": target["address"],
-                "oid": normalized, "mode": mode, "rows": [], "truncated": False, **exc.as_dict()}
+                "oid": normalized, "mode": mode, "rows": [], "truncated": False, **diagnostics, **exc.as_dict()}
     except Exception as exc:
         return {"ok": False, "target": name, "address": target["address"], "oid": normalized,
                 "mode": mode, "rows": [], "truncated": False,
-                "error": f"{type(exc).__name__}: {exc}", "error_kind": "client",
+                **diagnostics, "error": "The SNMP client could not complete the request.", "error_kind": "client",
                 "hint": "The SNMP client could not run — check the protocol and credentials."}
-    return {"ok": True, **result}
+    return {"ok": True, **result, **diagnostics}
 
 
 class IloCertificatePayload(BaseModel):
@@ -293,7 +325,13 @@ def restore_target(name: str):
         exclusion = vmware.vm_exclusion(snapshot)
         if exclusion and snapshot["moid"] in vmware.monitored_map():
             raise HTTPException(status_code=409, detail="This virtual machine is already monitored.")
+        snapshot = dict(snapshot)
+        profile, watched = snapshot.pop("_rules", (None, []))
         db.upsert_target(snapshot)
+        with db.get_conn() as conn:
+            if profile:
+                conn.execute("INSERT OR REPLACE INTO device_profiles VALUES(?,?)", (name, profile))
+            conn.executemany("INSERT OR IGNORE INTO watched_ports(target,port) VALUES(?,?)", ((name, port) for port in watched))
         if exclusion:
             db.resume_vm(*exclusion)
         _deleted_targets.pop(name)
@@ -387,6 +425,77 @@ def end_maintenance(window_id: int):
     db.end_maintenance(window_id)
 
 
+class MonitoringProfile(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    failures: int = Field(ge=1, le=100)
+    latency: float = Field(gt=0, le=60000, allow_inf_nan=False)
+    utilization: float = Field(gt=0, le=100, allow_inf_nan=False)
+    mbps: float = Field(gt=0, le=1000000, allow_inf_nan=False)
+    duration: int = Field(ge=1, le=86400)
+
+
+@router.get("/monitoring-profiles")
+def monitoring_profiles():
+    return monitor_rules.profiles()
+
+
+@router.put("/monitoring-profiles")
+def save_monitoring_profile(profile: MonitoringProfile):
+    name = profile.name.strip()
+    if not name:
+        raise HTTPException(422, "Enter a profile name.")
+    with db.monitoring_changes, db.get_conn() as conn:
+        conn.execute("INSERT INTO monitoring_profiles VALUES(?,?,?,?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                     "failures=excluded.failures,latency=excluded.latency,utilization=excluded.utilization,"
+                     "mbps=excluded.mbps,duration=excluded.duration",
+                     (name, profile.failures, profile.latency, profile.utilization, profile.mbps, profile.duration))
+        conn.execute("UPDATE watched_ports SET in_since=NULL,out_since=NULL WHERE target IN "
+                     "(SELECT target FROM device_profiles WHERE profile=?)", (name,))
+    return monitor_rules.profiles()
+
+
+class ProfileAssignment(BaseModel):
+    profile: str | None = None
+    targets: list[str] = Field(min_length=1, max_length=1024)
+
+
+@router.put("/monitoring-profiles/assignment")
+def assign_monitoring_profile(payload: ProfileAssignment):
+    with db.monitoring_changes, db.get_conn() as conn:
+        if payload.profile is not None and not conn.execute("SELECT 1 FROM monitoring_profiles WHERE name=?", (payload.profile,)).fetchone():
+            raise HTTPException(404, "Unknown profile.")
+        for name in set(payload.targets):
+            if not conn.execute("SELECT 1 FROM targets WHERE name=?", (name,)).fetchone():
+                raise HTTPException(404, "A selected target no longer exists.")
+            conn.execute("DELETE FROM device_profiles WHERE target=?", (name,))
+            if payload.profile is not None:
+                conn.execute("INSERT INTO device_profiles VALUES(?,?)", (name, payload.profile))
+            conn.execute("UPDATE watched_ports SET in_since=NULL,out_since=NULL WHERE target=?", (name,))
+    return monitor_rules.profiles()
+
+
+class PortWatch(BaseModel):
+    device: str
+    target: str
+    port: str = Field(min_length=1, max_length=255)
+    enabled: bool
+
+
+@router.put("/switch-ports/watch", status_code=204)
+def watch_port(payload: PortWatch):
+    with db.monitoring_changes:
+        key = ports.port_key(payload.port)
+        if not any(r["key"] == key and r["monitor_target"] == payload.target for r in ports.inventory(payload.device)):
+            raise HTTPException(409, "Refresh the inventory and select a reported SNMP interface.")
+        with db.get_conn() as conn:
+            if payload.enabled:
+                conn.execute("INSERT OR IGNORE INTO watched_ports(target,port) VALUES(?,?)", (payload.target, key))
+            else:
+                conn.execute("DELETE FROM watched_ports WHERE target=? AND port=?", (payload.target, key))
+                conn.execute("UPDATE alerts SET active=0 WHERE target=? AND kind IN (?,?,?)",
+                             (payload.target, *(f"port:{key}:{metric}" for metric in ("link","in","out"))))
+
+
 class PortNotePayload(BaseModel):
     device: str = Field(min_length=1, max_length=255)
     port: str = Field(min_length=1, max_length=255)
@@ -414,6 +523,8 @@ def update_port_note(payload: PortNotePayload):
 
 
 class ProbeObservation(BaseModel):
+    source_ip: IPvAnyAddress | None = None
+    reason: str | None = Field(default=None, max_length=80)
     target: str = Field(min_length=1, max_length=512)
     observed_at: float = Field(allow_inf_nan=False)
     up: bool
@@ -441,11 +552,11 @@ def report_probe_observations(payload: ProbeReport, request: Request):
         raise HTTPException(422, "Observation timestamps must be current. Check the reporting machine's clock.")
     if len({row.target for row in payload.observations}) != len(payload.observations):
         raise HTTPException(422, "Send one observation per target.")
-    return {"saved": db.save_probe_observations(payload.location, [row.model_dump() for row in payload.observations])}
+    return {"saved": db.save_probe_observations(payload.location, [row.model_dump(mode="json") for row in payload.observations])}
 
 
 @router.get("/probe-observations")
-def list_probe_observations(target: str):
+def list_probe_observations(target: str, include_local: bool = False):
     now = time.time()
     rows = db.probe_observations(target)
     by_location = {row["location"]: row for row in rows}
@@ -457,6 +568,17 @@ def list_probe_observations(target: str):
         result.append({**row, "stale": now - row["observed_at"] > 180} if row else {
             "location": location, "up": None, "observed_at": None, "latency_ms": None, "stale": False,
         })
+    if include_local and (device := db.get_target(target)):
+        with db.get_conn() as conn:
+            latest = conn.execute("SELECT * FROM samples WHERE target=? ORDER BY ts DESC,id DESC LIMIT 1", (target,)).fetchone()
+            last_up = conn.execute("SELECT MAX(ts) FROM samples WHERE target=? AND up=1", (target,)).fetchone()[0]
+        sample = _decode_extra(dict(latest)) if latest else None
+        result.insert(0, {"location": "This server", "local": True, "up": sample["up"] if sample else None,
+                          "observed_at": sample["ts"] if sample else None, "last_success": last_up,
+                          "source_ip": target_source(device) if result and not device.get("paused") else None,
+                          "reason": failure_reason(sample, device["type"]) if sample else None,
+                          "latency_ms": sample["latency_ms"] if sample else None,
+                          "stale": bool(sample and now - sample["ts"] > 180)})
     return result
 
 
