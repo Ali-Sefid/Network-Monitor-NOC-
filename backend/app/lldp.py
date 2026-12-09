@@ -310,10 +310,13 @@ class PysnmpLLDPClient:
             res: dict = {}
             async for ei, es, _, var_binds in walk_cmd(
                 engine, auth, transport, context, ObjectType(ObjectIdentity(oid)),
+                lexicographicMode=False, lookupMib=False,
             ):
                 # Checked per response so Cancel lands mid-walk, not after it.
-                if self._should_cancel() or ei or es:
+                if self._should_cancel():
                     break
+                if ei or es:
+                    raise RuntimeError(f"SNMP read failed: {ei or es}")
                 for var in var_binds:
                     res[str(var[0])] = var[1]
             return res
@@ -439,7 +442,8 @@ async def cancel() -> dict | None:
             try:
                 await _task
             except asyncio.CancelledError:
-                pass
+                _state["status"] = "cancelled"
+                _state["finished_at"] = time.time()
     return _snapshot()
 
 

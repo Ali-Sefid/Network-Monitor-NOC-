@@ -311,3 +311,36 @@ def test_cancel_interrupts_an_in_flight_snmp_walk(temp_db, monkeypatch):
     assert snap["scanned"] == 0 and snap["found"] == 0
     assert elapsed < 1.5  # prompt, not after the walk finished
     assert db.list_lldp_neighbors() == []
+
+def test_timeout_preserves_previous_neighbors(temp_db, monkeypatch):
+    from pysnmp.hlapi.v3arch import asyncio as snmp
+
+    async def timeout(*args, **options):
+        assert options == {"lexicographicMode": False, "lookupMib": False}
+        yield "request timed out", 0, 0, ()
+
+    async def transport(*args, **kwargs):
+        return object()
+
+    monkeypatch.setattr(snmp, "walk_cmd", timeout)
+    monkeypatch.setattr(snmp.UdpTransportTarget, "create", transport)
+    ip = "127.0.0.1"
+    db.replace_lldp_neighbors(ip, lldp.mock_neighbors(ip))
+    before = db.list_lldp_neighbors()
+
+    async def run():
+        await lldp.start_lldp_scan(ip)
+        await lldp._task
+
+    asyncio.run(run())
+    assert lldp.status()["status"] == "error"
+    assert "request timed out" in lldp.status()["error"]
+    assert db.list_lldp_neighbors() == before
+
+
+def test_immediate_cancel_finishes(temp_db):
+    async def run():
+        await lldp.start_lldp_scan("127.0.0.1-3", mock=True)
+        assert (await lldp.cancel())["status"] == "cancelled"
+
+    asyncio.run(run())

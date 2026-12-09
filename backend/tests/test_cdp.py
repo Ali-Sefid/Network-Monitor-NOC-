@@ -270,3 +270,36 @@ def test_init_db_creates_cdp_table(tmp_path, monkeypatch):
     with db.get_conn() as c:
         tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     assert "cdp_neighbors" in tables
+
+def test_timeout_preserves_previous_neighbors(temp_db, monkeypatch):
+    from pysnmp.hlapi.v3arch import asyncio as snmp
+
+    async def timeout(*args, **options):
+        assert options == {"lexicographicMode": False, "lookupMib": False}
+        yield "request timed out", 0, 0, ()
+
+    async def transport(*args, **kwargs):
+        return object()
+
+    monkeypatch.setattr(snmp, "walk_cmd", timeout)
+    monkeypatch.setattr(snmp.UdpTransportTarget, "create", transport)
+    ip = "127.0.0.1"
+    db.replace_cdp_neighbors(ip, cdp.mock_neighbors(ip))
+    before = db.list_cdp_neighbors()
+
+    async def run():
+        await cdp.start_cdp_scan(ip)
+        await cdp._task
+
+    asyncio.run(run())
+    assert cdp.status()["status"] == "error"
+    assert "request timed out" in cdp.status()["error"]
+    assert db.list_cdp_neighbors() == before
+
+
+def test_immediate_cancel_finishes(temp_db):
+    async def run():
+        await cdp.start_cdp_scan("127.0.0.1-3", mock=True)
+        assert (await cdp.cancel())["status"] == "cancelled"
+
+    asyncio.run(run())

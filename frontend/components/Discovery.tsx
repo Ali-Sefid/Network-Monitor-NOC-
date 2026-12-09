@@ -130,7 +130,7 @@ export default function Discovery({
   const [cdpScan, setCdpScan] = useState<CDPState | null>(null);
   const [cdpNeighbors, setCdpNeighbors] = useState<CDPNeighbor[]>([]);
   const [showCdp, setShowCdp] = useState(false);
-  const [cdpDevice, setCdpDevice] = useState("10.0.0.1");
+  const [cdpDevice, setCdpDevice] = useState("");
   const [cdpCommunity, setCdpCommunity] = useState("public");
   const [cdpMock, setCdpMock] = useState(false);
   const [cdpAuthorized, setCdpAuthorized] = useState(false);
@@ -138,7 +138,7 @@ export default function Discovery({
   const [lldpScan, setLldpScan] = useState<LLDPState | null>(null);
   const [lldpNeighbors, setLldpNeighbors] = useState<LLDPNeighbor[]>([]);
   const [showLldp, setShowLldp] = useState(false);
-  const [lldpDevice, setLldpDevice] = useState("10.0.0.1");
+  const [lldpDevice, setLldpDevice] = useState("");
   const [lldpCommunity, setLldpCommunity] = useState("public");
   const [lldpMock, setLldpMock] = useState(false);
   const [lldpAuthorized, setLldpAuthorized] = useState(false);
@@ -752,12 +752,11 @@ export default function Discovery({
               <span>CDP is a Layer-2 protocol — we read the device&apos;s neighbor cache via SNMP (GET only, never writes). Only query devices you manage.</span>
             </div>
 
-            {showCdp && (
               <div className="dis-deep-opts cdp-opts">
                 <div className="field">
                   <label htmlFor="cdp-device">Device IP, CIDR or range</label>
                   <input id="cdp-device" className="input" value={cdpDevice} onChange={(e) => setCdpDevice(e.target.value)}
-                    placeholder="10.0.0.1 · 10.0.0.0/24 · 10.0.0.1-10" spellCheck={false} disabled={cdpRunning}
+                    placeholder="10.0.0.1 · 10.0.0.0/26 · 10.0.0.1-10" spellCheck={false} disabled={cdpRunning}
                     onKeyDown={(e) => { if (e.key === "Enter" && !cdpRunning && cdpAuthorized) startCdp(); }} />
                   <p className="hint-text">
                     <Icon name={cdpSpec.problem ? "alert-triangle" : "info"} size={14} />
@@ -770,6 +769,9 @@ export default function Discovery({
                     </label>
                   )}
                 </div>
+              </div>
+            {showCdp && (
+              <div className="dis-deep-opts cdp-opts">
                 <div className="field">
                   <label htmlFor="cdp-community">SNMP community</label>
                   <input id="cdp-community" className="input" value={cdpCommunity} onChange={(e) => setCdpCommunity(e.target.value)}
@@ -914,12 +916,11 @@ export default function Discovery({
               <span>LLDP is the vendor-neutral Layer-2 discovery standard (IEEE 802.1AB). We read the device&apos;s remote table via SNMP (GET only, never writes). Only query devices you manage.</span>
             </div>
 
-            {showLldp && (
               <div className="dis-deep-opts lldp-opts">
                 <div className="field">
                   <label htmlFor="lldp-device">Device IP, CIDR or range</label>
                   <input id="lldp-device" className="input" value={lldpDevice} onChange={(e) => setLldpDevice(e.target.value)}
-                    placeholder="10.0.0.1 · 10.0.0.0/24 · 10.0.0.1-10" spellCheck={false} disabled={lldpRunning}
+                    placeholder="10.0.0.1 · 10.0.0.0/26 · 10.0.0.1-10" spellCheck={false} disabled={lldpRunning}
                     onKeyDown={(e) => { if (e.key === "Enter" && !lldpRunning && lldpAuthorized) startLldp(); }} />
                   <p className="hint-text">
                     <Icon name={lldpSpec.problem ? "alert-triangle" : "info"} size={14} />
@@ -932,6 +933,9 @@ export default function Discovery({
                     </label>
                   )}
                 </div>
+              </div>
+            {showLldp && (
+              <div className="dis-deep-opts cdp-opts">
                 <div className="field">
                   <label htmlFor="lldp-community">SNMP community</label>
                   <input id="lldp-community" className="input" value={lldpCommunity} onChange={(e) => setLldpCommunity(e.target.value)}
