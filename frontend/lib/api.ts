@@ -274,7 +274,12 @@ export interface ProbeObservation {
 export const fetchProbeObservations = (target: string) =>
   get<ProbeObservation[]>(`/api/probe-observations?include_local=true&target=${encodeURIComponent(target)}`);
 
+export const PORT_ROLES = ["WAN", "LAN", "PPPoE", "VPN", "Uplink", "Trunk", "Management", "Other"] as const;
+export type PortRole = (typeof PORT_ROLES)[number];
+
 export interface SwitchPort {
+  role: PortRole | null;
+  traffic_alerts: boolean;
   watched: boolean;
   monitor_target: string | null;
   key: string;
@@ -999,5 +1004,5 @@ export const getProfiles = () => get<Profiles>("/api/monitoring-profiles");
 export const saveProfile = (profile: MonitoringProfile) => send<Profiles>("PUT", "/api/monitoring-profiles", profile);
 export const assignProfile = (profile: string | null, targets: string[]) =>
   send<Profiles>("PUT", "/api/monitoring-profiles/assignment", {profile, targets});
-export const watchPort = (device: string, target: string, port: string, enabled: boolean) =>
-  send<void>("PUT", "/api/switch-ports/watch", {device, target, port, enabled});
+export const watchPort = (device: string, target: string, port: string, enabled: boolean, role?: PortRole, traffic_alerts?: boolean) =>
+  send<void>("PUT", "/api/switch-ports/watch", {device, target, port, enabled, role, traffic_alerts});

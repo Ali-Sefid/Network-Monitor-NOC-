@@ -770,8 +770,13 @@ consumption over the displayed window. A capacity change starts a new window.
 ### Uplink alerts and device monitoring profiles
 
 Open **Topology → Switch port inventory**, expand an interface reported by an SNMP
-target, and choose **Monitor as uplink**. A reported down link opens an alert.
-Inbound and outbound traffic are evaluated independently. By default a rate must
+target, and choose **Add to watchlist**. Select WAN, LAN, PPPoE, VPN, Uplink,
+Trunk, Management, or Other. A reported down link opens an alert that names the
+target, interface and selected type. Missing interface status does not open a
+link-down alert. Use **Watched interfaces only** to review watches on that device.
+
+Enable **Also alert on high utilization** to evaluate inbound and outbound traffic
+independently. Existing uplink watches keep this option enabled. By default a rate must
 reach 85% of reported link speed for 600 seconds, or 100 Mbps when speed is
 unavailable. Missing readings interrupt the duration calculation. Recovery and
 maintenance use the existing alert and notification channels.

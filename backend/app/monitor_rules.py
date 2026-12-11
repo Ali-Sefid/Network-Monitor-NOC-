@@ -23,7 +23,7 @@ def rules_for_cycle():
         return profiles, watches
 
 
-def transition(target, port, metric, triggered, message, active):
+def transition(target, port, metric, triggered, message, active, label=None):
     kind = f"port:{port}:{metric}"
     key = (target, kind)
     if triggered and key not in active:
@@ -33,7 +33,7 @@ def transition(target, port, metric, triggered, message, active):
     elif not triggered and key in active:
         db.resolve_alerts(target, kind)
         active.remove(key)
-        notifications.notify(f"{target} {port}: {metric} recovered", "recovery", target)
+        notifications.notify(f"{target} · {label or port}: {metric} recovered", "recovery", target)
 
 
 def evaluate_ports(name, watches, policy, interval, active):
@@ -43,16 +43,19 @@ def evaluate_ports(name, watches, policy, interval, active):
     current = samples[-1]
     interfaces = {port_key(i["name"]): i for i in (current["extra"] or {}).get("interfaces", []) if i.get("name")} if current["up"] else {}
     rates = {}
-    if len(samples) == 2 and samples[0]["up"] and current["ts"] - samples[0]["ts"] <= max(2 * interval, 30):
+    if any(w["traffic_alerts"] for w in watches) and len(samples) == 2 and samples[0]["up"] and current["ts"] - samples[0]["ts"] <= max(2 * interval, 30):
         previous = {i.get("index"): i.get("name") for i in (samples[0]["extra"] or {}).get("interfaces", [])}
         rates = {port_key(i["name"]): i["points"][-1] for i in bandwidth.interface_rates(samples)
                  if previous.get(i["index"]) == i["name"]}
     for watch in watches:
         port = watch["port"]
         iface = interfaces.get(port, {})
+        label = f"{watch['role']} · {iface.get('name') or port}"
         code = iface.get("oper_code") if "oper_code" in iface else {"up": 1, "down": 2}.get(iface.get("oper_status"))
         if code in (1, 2, 7):
-            transition(name, port, "link", code != 1, f"{name} · {port} link down", active)
+            transition(name, port, "link", code != 1, f"{name} · {label} link down", active, label)
+        if not watch["traffic_alerts"]:
+            continue
         since = []
         speed = iface.get("speed_bps")
         limit = speed * policy["utilization"] / 100 if speed else policy["mbps"] * 1e6

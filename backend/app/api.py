@@ -10,6 +10,7 @@ import math
 import socket
 import threading
 import time
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, IPvAnyAddress
@@ -85,7 +86,8 @@ def _remember_target(target: dict) -> None:
     name = target["name"]
     with db.get_conn() as conn:
         profile = conn.execute("SELECT profile FROM device_profiles WHERE target=?", (name,)).fetchone()
-        watched = [r[0] for r in conn.execute("SELECT port FROM watched_ports WHERE target=?", (name,))]
+        watched = [tuple(r) for r in conn.execute(
+            "SELECT port, role, traffic_alerts FROM watched_ports WHERE target=?", (name,))]
     _deleted_targets[name] = {**target, "_rules": (profile[0] if profile else None, watched)}
     while len(_deleted_targets) > DELETED_TARGET_KEEP:
         _deleted_targets.pop(next(iter(_deleted_targets)))
@@ -331,7 +333,8 @@ def restore_target(name: str):
         with db.get_conn() as conn:
             if profile:
                 conn.execute("INSERT OR REPLACE INTO device_profiles VALUES(?,?)", (name, profile))
-            conn.executemany("INSERT OR IGNORE INTO watched_ports(target,port) VALUES(?,?)", ((name, port) for port in watched))
+            conn.executemany("INSERT OR IGNORE INTO watched_ports(target,port,role,traffic_alerts) VALUES(?,?,?,?)",
+                             ((name, *watch) for watch in watched))
         if exclusion:
             db.resume_vm(*exclusion)
         _deleted_targets.pop(name)
@@ -479,6 +482,8 @@ class PortWatch(BaseModel):
     target: str
     port: str = Field(min_length=1, max_length=255)
     enabled: bool
+    role: Literal["WAN", "LAN", "PPPoE", "VPN", "Uplink", "Trunk", "Management", "Other"] | None = None
+    traffic_alerts: bool | None = None
 
 
 @router.put("/switch-ports/watch", status_code=204)
@@ -489,7 +494,16 @@ def watch_port(payload: PortWatch):
             raise HTTPException(409, "Refresh the inventory and select a reported SNMP interface.")
         with db.get_conn() as conn:
             if payload.enabled:
-                conn.execute("INSERT OR IGNORE INTO watched_ports(target,port) VALUES(?,?)", (payload.target, key))
+                conn.execute(
+                    "INSERT INTO watched_ports(target,port,role,traffic_alerts) VALUES(?,?,COALESCE(?,'Uplink'),COALESCE(?,1)) "
+                    "ON CONFLICT(target,port) DO UPDATE SET role=COALESCE(?,role), traffic_alerts=COALESCE(?,traffic_alerts)",
+                    (payload.target, key, payload.role, payload.traffic_alerts, payload.role, payload.traffic_alerts),
+                )
+                if payload.traffic_alerts is False:
+                    conn.execute("UPDATE watched_ports SET in_since=NULL,out_since=NULL WHERE target=? AND port=?",
+                                 (payload.target, key))
+                    conn.execute("UPDATE alerts SET active=0 WHERE target=? AND kind IN (?,?)",
+                                 (payload.target, f"port:{key}:in", f"port:{key}:out"))
             else:
                 conn.execute("DELETE FROM watched_ports WHERE target=? AND port=?", (payload.target, key))
                 conn.execute("UPDATE alerts SET active=0 WHERE target=? AND kind IN (?,?,?)",

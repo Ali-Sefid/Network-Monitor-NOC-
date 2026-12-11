@@ -232,6 +232,11 @@ def get_conn():
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        watch_cols = {row[1] for row in conn.execute("PRAGMA table_info(watched_ports)")}
+        if "role" not in watch_cols:
+            conn.execute("ALTER TABLE watched_ports ADD COLUMN role TEXT NOT NULL DEFAULT 'Uplink'")
+        if "traffic_alerts" not in watch_cols:
+            conn.execute("ALTER TABLE watched_ports ADD COLUMN traffic_alerts INTEGER NOT NULL DEFAULT 1")
         probe_cols = {row[1] for row in conn.execute("PRAGMA table_info(probe_observations)")}
         for col, decl in (("source_ip", "TEXT"), ("reason", "TEXT"), ("last_success", "REAL")):
             if col not in probe_cols:

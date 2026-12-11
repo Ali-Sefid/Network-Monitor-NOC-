@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { fetchSwitchDevices, fetchSwitchPorts, saveSwitchPortNote, watchPort, type SwitchPort } from "@/lib/api";
+import { fetchSwitchDevices, fetchSwitchPorts, saveSwitchPortNote, watchPort, PORT_ROLES, type PortRole, type SwitchPort } from "@/lib/api";
 import type { Notify } from "@/components/Toast";
 
 function speed(bps: number) {
@@ -24,6 +24,8 @@ function PortList({ notify }: { notify: Notify }) {
   const [edit, setEdit] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [saving, setSaving] = useState(false);
+  const [watchEdit, setWatchEdit] = useState<{key: string; role: PortRole; traffic: boolean} | null>(null);
+  const [watchedOnly, setWatchedOnly] = useState(false);
   const [loadingDevices, setLoadingDevices] = useState(true);
   useEffect(() => {
     let current = true;
@@ -57,17 +59,37 @@ function PortList({ notify }: { notify: Notify }) {
     }
   }
 
+  async function saveWatch(row: SwitchPort, enabled: boolean) {
+    if (!row.monitor_target) return;
+    const draft = watchEdit?.key === row.key ? watchEdit : null;
+    setSaving(true);
+    setError("");
+    try {
+      await watchPort(device, row.monitor_target, row.key, enabled, draft?.role, draft?.traffic);
+      setRows(current => current?.map(port => port.key === row.key ? {
+        ...port, watched: enabled, role: enabled ? draft?.role ?? row.role : null,
+        traffic_alerts: enabled && (draft?.traffic ?? row.traffic_alerts),
+      } : port) ?? null);
+      setWatchEdit(null);
+      notify(enabled ? "Interface watch saved" : "Interface removed from watchlist", "success");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not update the interface watch.");
+    } finally { setSaving(false); }
+  }
+
   return <div className="noc-controls">
     {error && <p role="alert" className="form-problem">{error}</p>}
     {loadingDevices ? <p className="hint" role="status">Loading devices…</p> : !devices.length
       ? <p className="hint">Add an SNMP target or run LLDP or CDP discovery to populate ports.</p>
       : <label className="field">Device<select className="select" disabled={saving} value={device} onChange={(event) => {
-          setRows(null); setEdit(null); setError(""); setDevice(event.target.value);
+          setRows(null); setEdit(null); setWatchEdit(null); setError(""); setDevice(event.target.value);
         }}>{devices.map((address) => <option key={address}>{address}</option>)}</select></label>}
     {device && !rows && !error && <p className="hint" role="status">Loading ports…</p>}
     {rows?.length === 0 && <p className="hint">No interfaces or neighbors have been reported for this device.</p>}
-    {rows?.map((row) => <details key={row.key} className="noc-port">
-      <summary>{row.name} {row.oper_status && <span className="hint">· {row.oper_status}</span>}</summary>
+    {rows && rows.length > 0 && <label><input type="checkbox" checked={watchedOnly} onChange={event => setWatchedOnly(event.target.checked)} /> Watched interfaces only</label>}
+    {watchedOnly && rows && !rows.some(row => row.watched) && <p className="hint">No watched interfaces on this device.</p>}
+    {rows?.filter(row => !watchedOnly || row.watched).map((row) => <details key={row.key} className="noc-port">
+      <summary>{row.name} {row.role && <span className="hint">· {row.role} watch</span>} {row.oper_status && <span className="hint">· {row.oper_status}</span>}</summary>
       <div>
         <p className="hint">Reported speed {row.speed_bps == null ? "unavailable" : speed(row.speed_bps)}</p>
         {row.last_seen != null && <p className="hint">Last seen {new Date(row.last_seen * 1000).toLocaleString()}</p>}
@@ -76,15 +98,25 @@ function PortList({ notify }: { notify: Notify }) {
           <li key={index}>{neighbor.protocol} · {neighbor.device || neighbor.address} {neighbor.port}
             <div className="hint">{new Date(neighbor.seen_at * 1000).toLocaleString()}</div>
           </li>)}</ul>}
-        {row.monitor_target && <button className="btn small ghost" disabled={saving} aria-pressed={row.watched} onClick={async () => {
-          setSaving(true); setError("");
-          try {
-            await watchPort(device, row.monitor_target!, row.key, !row.watched);
-            setRows(current => current?.map(r => r.key === row.key ? {...r, watched: !r.watched} : r) ?? null);
-            notify(row.watched ? "Port monitoring stopped" : "Uplink alerts enabled", "success");
-          } catch (e) { setError(e instanceof Error ? e.message : "Could not update port monitoring."); }
-          finally { setSaving(false); }
-        }}>{row.watched ? "Stop monitoring uplink" : "Monitor as uplink"}</button>}
+        {row.monitor_target && (watchEdit?.key === row.key ?
+          <form className="noc-controls" onSubmit={event => { event.preventDefault(); void saveWatch(row, true); }}>
+            <label className="field">Interface type
+              <select className="select" value={watchEdit.role} disabled={saving}
+                onChange={event => setWatchEdit({...watchEdit, role: event.target.value as PortRole})}>
+                {PORT_ROLES.map(role => <option key={role}>{role}</option>)}
+              </select>
+            </label>
+            <label><input type="checkbox" checked={watchEdit.traffic} disabled={saving}
+              onChange={event => setWatchEdit({...watchEdit, traffic: event.target.checked})} /> Also alert on high utilization</label>
+            <button className="btn small primary" disabled={saving}>{saving ? "Saving…" : "Save watch"}</button>
+            <button type="button" className="btn small ghost" disabled={saving} onClick={() => setWatchEdit(null)}>Cancel watch edit</button>
+          </form> : <>
+            <button className="btn small ghost" disabled={saving} onClick={() =>
+              setWatchEdit({key: row.key, role: row.role ?? "WAN", traffic: row.traffic_alerts})}>
+              {row.watched ? "Edit interface watch" : "Add to watchlist"}
+            </button>
+            {row.watched && <button className="btn small ghost" disabled={saving} onClick={() => saveWatch(row, false)}>Remove from watchlist</button>}
+          </>)}
         {edit === row.key ? <form className="noc-controls" onSubmit={(event) => { event.preventDefault(); void save(row.key); }}>
           <label className="field">Port note<textarea className="input" rows={3} maxLength={2000}
             value={note} onChange={(event) => setNote(event.target.value)} /></label>

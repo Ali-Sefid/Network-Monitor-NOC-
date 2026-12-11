@@ -42,3 +42,36 @@ def test_port_selection_profile_and_incident_lifecycle(tmp_path, monkeypatch):
     assert api.get("/api/switch-ports", params={"device":watch["device"]}).json()[0]["watched"]
     assert api.put("/api/switch-ports/watch", json={**watch,"enabled": False}).status_code == 204
     assert not db.active_alerts()
+
+
+def test_typed_link_watch_can_skip_utilization(tmp_path, monkeypatch):
+    from app import notifications
+
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "monitor.db"))
+    db.init_db()
+    api = TestClient(app)
+    sent = []
+    monkeypatch.setattr(notifications, "notify", lambda *args: sent.append(args))
+    db.upsert_target({"name": "Router", "type": "snmp", "address": "127.0.0.1"})
+
+    def sample(code):
+        extra = {"interfaces": [{"name": "pppoe-out1", "index": 1, "oper_code": code}]}
+        scheduler._persist([{"target": "Router", "up": True, "extra": extra}])
+
+    sample(1)
+    watch = {"device": "127.0.0.1", "target": "Router", "port": "pppoe-out1", "enabled": True,
+             "role": "PPPoE", "traffic_alerts": False}
+    assert api.put("/api/switch-ports/watch", json={**watch, "role": "invalid"}).status_code == 422
+    assert api.put("/api/switch-ports/watch", json=watch).status_code == 204
+    sample(None)
+    assert not db.active_alerts()
+    sample(2)
+    sample(2)
+    alert, = db.active_alerts()
+    assert "Router · PPPoE · pppoe-out1 link down" == alert["message"]
+    assert len(sent) == 1
+    sample(1)
+    assert not db.active_alerts()
+    assert sent[-1][1] == "recovery"
+    row, = api.get("/api/switch-ports", params={"device": watch["device"]}).json()
+    assert row["role"] == "PPPoE" and row["traffic_alerts"] is False
