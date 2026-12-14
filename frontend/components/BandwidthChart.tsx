@@ -7,8 +7,8 @@ import {
 import type { BandwidthResponse } from "@/lib/api";
 import Icon from "@/components/Icon";
 
-const IN = "#22d3ee";
-const OUT = "#a78bfa";
+const IN = "var(--chart-primary)";
+const OUT = "var(--chart-secondary)";
 
 function fmtTime(ts: number): string {
   return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -120,12 +120,12 @@ export default function BandwidthChart({ bandwidth }: { bandwidth: BandwidthResp
                     <stop offset="100%" stopColor={OUT} stopOpacity={0} />
                   </linearGradient>
                 </defs>
-                <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="4 6" vertical={false} />
-                <XAxis dataKey="time" tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={44} dy={8} />
-                <YAxis tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} unit={` ${scale.unit}`} width={64} domain={[0, "auto"]} />
-                <Tooltip content={<BwTooltip unit={scale.unit} />} cursor={{ stroke: "rgba(255,255,255,0.18)", strokeWidth: 1 }} />
-                <Area type="monotone" dataKey="in" name="In" stroke={IN} fill="url(#gBwIn)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />
-                <Area type="monotone" dataKey="out" name="Out" stroke={OUT} fill="url(#gBwOut)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />
+                <CartesianGrid stroke="var(--stroke-2)" strokeDasharray="4 6" vertical={false} />
+                <XAxis dataKey="time" tick={{ fill: "var(--muted)", fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={44} dy={8} />
+                <YAxis tick={{ fill: "var(--muted)", fontSize: 11 }} axisLine={false} tickLine={false} unit={` ${scale.unit}`} width={64} domain={[0, "auto"]} />
+                <Tooltip content={<BwTooltip unit={scale.unit} />} cursor={{ stroke: "var(--stroke)", strokeWidth: 1 }} />
+                <Area type="monotone" dataKey="in" name="In" stroke={IN} fill="url(#gBwIn)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--bg-0)" }} />
+                <Area type="monotone" dataKey="out" name="Out" stroke={OUT} fill="url(#gBwOut)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--bg-0)" }} />
               </AreaChart>
             </ResponsiveContainer>
           </div>

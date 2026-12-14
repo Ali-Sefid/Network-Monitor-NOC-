@@ -102,13 +102,6 @@ export default function WarRoom({
     return () => clearInterval(id);
   }, []);
 
-  // lock background scroll while the wall display is open
-  useEffect(() => {
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => { document.body.style.overflow = prev; };
-  }, []);
-
   // seed the spotlight so the first rotation tick advances visibly
   useEffect(() => {
     if (spotName === null && targets.length > 0) setSpotName(targets[0].name);
@@ -179,7 +172,7 @@ export default function WarRoom({
   const tickerDur = Math.max(20, active.length * 9);
 
   return (
-    <div className="warroom" ref={rootRef} role="dialog" aria-label="War room wall display" aria-modal="true">
+    <div className="warroom workspace-war-room" ref={rootRef} role="region" aria-label="War room wall display">
       <div className="wr-bg" aria-hidden="true">
         <span className="wr-blob b1" /><span className="wr-blob b2" /><span className="wr-blob b3" />
         <span className="wr-grid" /><span className="wr-scan" /><span className="wr-vignette" />
@@ -263,7 +256,7 @@ export default function WarRoom({
                     onClick={() => setSpotName(t.name)}
                     aria-pressed={t.name === spot?.name}
                   >
-                    <span className="wt-top"><span className="wt-dot" /><span className="wt-name">{t.name}</span></span>
+                    <span className="wt-top"><span className="wt-dot" /><span className="wt-name" title={t.name}>{t.name}</span></span>
                     <span className="wt-bottom"><span className="wt-type"><Icon name={TYPE_ICON[t.type] ?? "activity"} size={13} />{t.type}</span><span className="wt-metric">{t.paused ? "Paused" : tileMetric(t)}</span></span>
                   </button>
                 );

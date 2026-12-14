@@ -169,14 +169,11 @@ export default function Topology({
   // lock background scroll + Esc to exit
   useEffect(() => {
     if (!open) return;
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (linkFrom) setLinkFrom(null);
         else if (addOpen) setAddOpen(false);
         else if (sel) setSel(null);
-        else onClose();
       }
       if ((e.key === "Delete" || e.key === "Backspace") && sel) {
         const el = document.activeElement;
@@ -186,7 +183,7 @@ export default function Topology({
       }
     };
     window.addEventListener("keydown", onKey);
-    return () => { document.body.style.overflow = prev; window.removeEventListener("keydown", onKey); };
+    return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, onClose, linkFrom, addOpen, sel]);
 
@@ -397,9 +394,9 @@ export default function Topology({
     finally { setBusy(false); }
   };
 
-  const exportSvg = () => { download("topology.svg", buildSvg(graph, controls), "image/svg+xml"); notify("Exported SVG", "success"); };
+  const exportSvg = () => { download("topology.svg", buildSvg(graph, controls, getComputedStyle(document.documentElement)), "image/svg+xml"); notify("Exported SVG", "success"); };
   const exportPng = async () => {
-    try { await downloadPng(buildSvg(graph, controls), "topology.png", 2); notify("Exported PNG", "success"); }
+    try { await downloadPng(buildSvg(graph, controls, getComputedStyle(document.documentElement)), "topology.png", 2); notify("Exported PNG", "success"); }
     catch { notify("PNG export failed in this browser", "error"); }
   };
   const exportJson = () => { download("topology.json", JSON.stringify(stripLive(graph), null, 2), "application/json"); notify("Exported JSON", "success"); };
@@ -412,7 +409,7 @@ export default function Topology({
   const fromNode = linkFrom ? byId.get(linkFrom) : null;
 
   return (
-    <div className="topo" role="dialog" aria-modal="true" aria-label="Topology map">
+    <div className="topo workspace-topology" role="region" aria-label="Topology map">
       <div className="topo-bg" aria-hidden="true"><span className="tb b1" /><span className="tb b2" /><span className="tb b3" /></div>
 
       <header className="topo-top">
@@ -440,7 +437,7 @@ export default function Topology({
         <button className={`btn small ${dirty ? "success" : "ghost"}`} onClick={doSave} disabled={busy || !dirty}>
           <Icon name="save" size={15} />{dirty ? "Save changes" : "Saved"}
         </button>
-        <button className="btn small ghost topo-exit" onClick={onClose}><Icon name="x" size={15} />Exit</button>
+        <button className="btn small ghost topo-exit" onClick={onClose}><Icon name="x" size={15} />Dashboard</button>
       </header>
 
       <div className="topo-main">
@@ -456,10 +453,10 @@ export default function Topology({
           >
             <defs>
               <pattern id="topo-grid" width={controls.gridSize} height={controls.gridSize} patternUnits="userSpaceOnUse">
-                <path d={`M ${controls.gridSize} 0 L 0 0 0 ${controls.gridSize}`} fill="none" stroke="rgba(255,255,255,0.05)" strokeWidth={1} />
+                <path d={`M ${controls.gridSize} 0 L 0 0 0 ${controls.gridSize}`} fill="none" stroke="var(--stroke-2)" strokeWidth={1} />
               </pattern>
               <linearGradient id="topo-card" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#141d36" /><stop offset="100%" stopColor="#0a0f1e" />
+                <stop offset="0%" stopColor="var(--surface-raised)" /><stop offset="100%" stopColor="var(--surface)" />
               </linearGradient>
               <filter id="topo-soft" x="-70%" y="-70%" width="240%" height="240%">
                 <feGaussianBlur stdDeviation="7" />
@@ -484,7 +481,7 @@ export default function Topology({
                     {controls.traffic && !down && !paused && (
                       <path className="topo-flow" d={geo.d} fill="none" stroke={col} strokeWidth={Math.max(2, controls.linkWidth)} strokeLinecap="round" strokeDasharray="2 12" />
                     )}
-                    {isSel && <path d={geo.d} fill="none" stroke="#fff" strokeWidth={controls.linkWidth + 3} strokeOpacity={0.25} strokeLinecap="round" />}
+                    {isSel && <path d={geo.d} fill="none" stroke="var(--ink)" strokeWidth={controls.linkWidth + 3} strokeOpacity={0.25} strokeLinecap="round" />}
                     <path
                       className="topo-link-hit" d={geo.d} fill="none" stroke="transparent" strokeWidth={Math.max(16, controls.linkWidth + 12)}
                       onPointerDown={(e) => e.stopPropagation()}
@@ -516,13 +513,13 @@ export default function Topology({
                       <g transform="translate(-13 -13)" style={{ color: col }}>
                         <Icon name={NODE_ICON[n.type]} size={26} strokeWidth={1.8} />
                       </g>
-                      <circle cx={20} cy={-20} r={6} fill={st} stroke="#04060f" strokeWidth={2} />
+                      <circle cx={20} cy={-20} r={6} fill={st} stroke="var(--bg-0)" strokeWidth={2} />
                       {n.status === "up" && <circle className="topo-pulse" cx={20} cy={-20} r={6} fill="none" stroke={st} strokeWidth={2} />}
                     </g>
                     {controls.showLabels && (
                       <>
-                        <text className="topo-label" x={0} y={labelY} fill="#eef2ff" fontSize={controls.labelSize} fontWeight={600} textAnchor="middle">{n.label}</text>
-                        {n.address && <text className="topo-addr" x={0} y={labelY + 15} fill="#97a3c7" fontSize={11} textAnchor="middle">{n.address}</text>}
+                        <text className="topo-label" x={0} y={labelY} fill="var(--ink)" fontSize={controls.labelSize} fontWeight={600} textAnchor="middle">{n.label}</text>
+                        {n.address && <text className="topo-addr" x={0} y={labelY + 15} fill="var(--muted)" fontSize={11} textAnchor="middle">{n.address}</text>}
                       </>
                     )}
                   </g>

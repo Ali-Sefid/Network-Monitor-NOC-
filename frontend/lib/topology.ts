@@ -34,13 +34,13 @@ export const NODE_LABEL: Record<TopoNodeType, string> = {
 };
 
 export const TYPE_COLOR: Record<TopoNodeType, string> = {
-  router: "#22d3ee", switch: "#6366f1", firewall: "#fb7185", server: "#fbbf24", cloud: "#60a5fa",
-  ap: "#a78bfa", host: "#34d399", service: "#e879f9", generic: "#97a3c7",
+  router: "var(--cyan, #22d3ee)", switch: "var(--indigo, #6366f1)", firewall: "var(--rose, #fb7185)", server: "var(--amber, #fbbf24)", cloud: "var(--blue, #60a5fa)",
+  ap: "var(--violet, #a78bfa)", host: "var(--green, #34d399)", service: "var(--magenta, #e879f9)", generic: "var(--muted, #97a3c7)",
 };
 
-export const STATUS_COLOR: Record<string, string> = { up: "#34d399", down: "#f43f5e", paused: "#fbbf24", unknown: "#5d6a8c" };
+export const STATUS_COLOR: Record<string, string> = { up: "var(--green, #34d399)", down: "var(--red, #f43f5e)", paused: "var(--amber, #fbbf24)", unknown: "var(--faint, #5d6a8c)" };
 export const LINK_COLOR: Record<TopoLinkKind, string> = {
-  ethernet: "#22d3ee", fiber: "#a78bfa", wireless: "#34d399", logical: "#fbbf24",
+  ethernet: "var(--cyan, #22d3ee)", fiber: "var(--violet, #a78bfa)", wireless: "var(--green, #34d399)", logical: "var(--amber, #fbbf24)",
 };
 export const LINK_LABEL: Record<TopoLinkKind, string> = {
   ethernet: "Ethernet", fiber: "Fiber", wireless: "Wireless", logical: "Logical",
@@ -181,7 +181,7 @@ function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-export function buildSvg(graph: TopoGraph, c: TopoControls): string {
+export function buildSvg(graph: TopoGraph, c: TopoControls, palette?: CSSStyleDeclaration): string {
   const nodes = graph.nodes;
   const pad = 120;
   const xs = nodes.map((n) => n.x), ys = nodes.map((n) => n.y);
@@ -193,9 +193,9 @@ export function buildSvg(graph: TopoGraph, c: TopoControls): string {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const parts: string[] = [];
   parts.push(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="${minX} ${minY} ${w} ${h}" font-family="Segoe UI, system-ui, sans-serif">`);
-  parts.push(`<rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="#04060f"/>`);
+  parts.push(`<rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="var(--bg-0, #04060f)"/>`);
   if (c.showGrid) {
-    parts.push(`<defs><pattern id="g" width="${c.gridSize}" height="${c.gridSize}" patternUnits="userSpaceOnUse"><path d="M ${c.gridSize} 0 L 0 0 0 ${c.gridSize}" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="1"/></pattern></defs>`);
+    parts.push(`<defs><pattern id="g" width="${c.gridSize}" height="${c.gridSize}" patternUnits="userSpaceOnUse"><path d="M ${c.gridSize} 0 L 0 0 0 ${c.gridSize}" fill="none" stroke="var(--stroke-2, rgba(255,255,255,0.05))" stroke-width="1"/></pattern></defs>`);
     parts.push(`<rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="url(#g)"/>`);
   }
   for (const l of graph.links) {
@@ -213,17 +213,20 @@ export function buildSvg(graph: TopoGraph, c: TopoControls): string {
     const st = STATUS_COLOR[n.status || "unknown"];
     parts.push(`<g transform="translate(${n.x} ${n.y}) scale(${s})">`);
     if (c.glow > 0) parts.push(`<circle r="40" fill="${col}" opacity="${0.18 * c.glow}"/>`);
-    parts.push(`<rect x="-28" y="-28" width="56" height="56" rx="16" fill="#0b1120" stroke="${col}" stroke-width="2"/>`);
+    parts.push(`<rect x="-28" y="-28" width="56" height="56" rx="16" fill="var(--surface, #0b1120)" stroke="${col}" stroke-width="2"/>`);
     parts.push(`<text x="0" y="5" fill="${col}" font-size="15" font-weight="700" text-anchor="middle">${esc(NODE_LABEL[n.type].slice(0, 2).toUpperCase())}</text>`);
-    parts.push(`<circle cx="21" cy="-21" r="6" fill="${st}" stroke="#04060f" stroke-width="2"/>`);
+    parts.push(`<circle cx="21" cy="-21" r="6" fill="${st}" stroke="var(--bg-0, #04060f)" stroke-width="2"/>`);
     if (c.showLabels) {
-      parts.push(`<text x="0" y="${44 / s}" fill="#eef2ff" font-size="${c.labelSize / s}" font-weight="600" text-anchor="middle">${esc(n.label)}</text>`);
-      if (n.address) parts.push(`<text x="0" y="${60 / s}" fill="#97a3c7" font-size="${11 / s}" text-anchor="middle">${esc(n.address)}</text>`);
+      parts.push(`<text x="0" y="${44 / s}" fill="var(--ink, #eef2ff)" font-size="${c.labelSize / s}" font-weight="600" text-anchor="middle">${esc(n.label)}</text>`);
+      if (n.address) parts.push(`<text x="0" y="${60 / s}" fill="var(--muted, #97a3c7)" font-size="${11 / s}" text-anchor="middle">${esc(n.address)}</text>`);
     }
     parts.push(`</g>`);
   }
   parts.push(`</svg>`);
-  return parts.join("\n");
+  const svg = parts.join("\n");
+  // An exported SVG has its own document. Resolve theme colors before saving it.
+  return svg.replace(/var\((--[a-z0-9-]+), (#[a-f0-9]+|rgba\([^)]+\))\)/g,
+    (_, token: string, fallback: string) => esc(palette?.getPropertyValue(token).trim() || fallback));
 }
 
 // a.click() only *starts* the download; revoking the blob URL synchronously can

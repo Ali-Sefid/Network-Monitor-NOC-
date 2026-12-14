@@ -93,8 +93,8 @@ function groupByDevice<T extends { device: string }>(rows: T[]): { device: strin
 }
 
 export default function Discovery({
-  open, onClose, notify, onChanged, onOpenTopology, focusHypervisor,
-}: { open: boolean; onClose: () => void; notify: Notify; onChanged: () => void;
+  open, notify, onChanged, onOpenTopology, focusHypervisor,
+}: { open: boolean; notify: Notify; onChanged: () => void;
   onOpenTopology: () => void; focusHypervisor?: boolean }) {
   const hypervisorRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -203,13 +203,6 @@ export default function Discovery({
     const id = setInterval(load, 1000);
     return () => clearInterval(id);
   }, [open, load]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
 
   useEffect(() => {
     if (open) {
@@ -453,7 +446,7 @@ export default function Discovery({
     finally { setBusy(false); }
   };
 
-  const openMap = useCallback(() => { onClose(); onOpenTopology(); }, [onClose, onOpenTopology]);
+  const openMap = onOpenTopology;
 
   const addToMap = async (protocol: Protocol, rows: Neighbor[]) => {
     if (!rows.length) return;
@@ -536,8 +529,8 @@ export default function Discovery({
   if (!open) return null;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal dis-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Subnet discovery">
+    <div className="workspace-page">
+      <div className="modal dis-modal">
         <div className="modal-head">
           <div className="mh-left">
             <span className="mh-ico dis-mh-ico"><Icon name="radar" size={19} /></span>
@@ -546,7 +539,6 @@ export default function Discovery({
               <div className="mh-sub">Ping-sweep an authorized range to find live hosts</div>
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" size={18} /></button>
         </div>
 
         <div className="modal-body">

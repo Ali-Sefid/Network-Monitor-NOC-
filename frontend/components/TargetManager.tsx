@@ -90,10 +90,10 @@ function snmpProblem(f: TargetInput, stored?: Target): string | null {
 }
 
 export default function TargetManager({
-  open, onClose, targets, onChanged, onRetarget, notify, editTarget,
-}: { open: boolean; onClose: () => void; targets: Target[]; onChanged: () => void;
-     onRetarget: (oldName: string, newName?: string) => void; notify: Notify; editTarget?: string | null }) {
-  const [tab, setTab] = useState<"targets" | "settings">("targets");
+  open, targets, onChanged, onRetarget, notify, editTarget, section,
+}: { open: boolean; targets: Target[]; onChanged: () => void;
+     onRetarget: (oldName: string, newName?: string) => void; notify: Notify; editTarget?: string | null; section: "targets" | "settings" }) {
+  const tab = section;
   const [form, setForm] = useState<TargetInput>(BLANK);
   const [submitted, setSubmitted] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
@@ -122,17 +122,22 @@ export default function TargetManager({
 
   useEffect(() => {
     if (open) {
-      setTab("targets");
       setError(null);
-      const target = editTarget ? targets.find((t) => t.name === editTarget) : undefined;
-      if (target) startEdit(target);
     }
     else {
       certificateRequest.current += 1;
       setForm(BLANK); setEditing(null); setConfirmDelete(null); setError(null); setSubmitted(false);
       setCertificate(null); setCertificateError(null); setCertificateBusy(false);
     }
-  }, [open, editTarget]);
+  }, [open]);
+
+  const requestedTarget = editTarget && targets.some(target => target.name === editTarget) ? editTarget : null;
+  useEffect(() => {
+    if (open && tab === "targets" && requestedTarget) {
+      const target = targets.find(item => item.name === requestedTarget);
+      if (target) startEdit(target);
+    }
+  }, [open, tab, requestedTarget]);
 
   useEffect(() => {
     if (editing && tab === "targets") {
@@ -287,26 +292,16 @@ export default function TargetManager({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Manage monitor">
+    <div className="workspace-page">
+      <div className="modal">
         <div className="modal-head">
           <div className="mh-left">
             <span className="mh-ico"><Icon name="sliders" size={19} /></span>
             <div>
-              <h2>Manage monitor</h2>
-              <div className="mh-sub">Targets and collection settings — applied live</div>
+              <h2>{tab === "settings" ? "Monitoring settings" : "Targets"}</h2>
+              <div className="mh-sub">{tab === "settings" ? "Collection and alert defaults" : "Configure devices and services"}</div>
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" size={18} /></button>
-        </div>
-
-        <div className="tabs">
-          <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>
-            <Icon name="grid" size={16} /> Targets
-          </button>
-          <button className={`tab ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")}>
-            <Icon name="sliders" size={16} /> Settings
-          </button>
         </div>
 
         {error && <div className="error-banner"><Icon name="alert-triangle" size={18} />{error}</div>}

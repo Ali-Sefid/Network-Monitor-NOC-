@@ -114,7 +114,7 @@ function TargetRow({ t, sla }: { t: TargetUptime; sla: number }) {
   );
 }
 
-export default function UptimeReport({ open, onClose }: { open: boolean; onClose: () => void }) {
+export default function UptimeReport({ open }: { open: boolean; }) {
   const [hours, setHours] = useState(24);
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -146,13 +146,6 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
     return () => clearInterval(id);
   }, [open, load]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const sla = report?.sla_target_pct ?? 99.9;
@@ -160,8 +153,8 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
   const windowLabel = WINDOWS.find((w) => w.hours === hours)?.label ?? `${hours}h`;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal up-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Uptime and SLA report">
+    <div className="workspace-page">
+      <div className="modal up-modal">
         <div className="modal-head">
           <div className="mh-left">
             <span className="mh-ico up-mh-ico"><Icon name="report" size={19} /></span>
@@ -170,7 +163,6 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
               <div className="mh-sub">Availability rolled up hourly · last {windowLabel}</div>
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" size={18} /></button>
         </div>
 
         <div className="modal-body">

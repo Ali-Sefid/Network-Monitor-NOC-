@@ -46,7 +46,7 @@ export default function AlertsPanel({ active, recent, targets, onChanged }: {
     <div className="panel reveal" style={{ animationDelay: "120ms" }}>
       <div className="panel-head">
         <div className="left">
-          <span className="p-ico" style={{ color: "var(--amber)", background: "rgba(251,191,36,0.12)", borderColor: "rgba(251,191,36,0.26)" }}>
+          <span className="p-ico" style={{ color: "var(--amber)", background: "color-mix(in srgb, var(--amber) 12%, transparent)", borderColor: "color-mix(in srgb, var(--amber) 26%, transparent)" }}>
             <Icon name="bell" size={17} />
           </span>
           <h2>Alerts</h2>

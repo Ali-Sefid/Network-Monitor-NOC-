@@ -9,9 +9,10 @@ export type IconName =
   | "send" | "mail" | "link" | "hash" | "message-circle" | "bell-ring" | "power" | "key"
   | "radar" | "share-2" | "shuffle" | "save" | "image" | "braces" | "move" | "zoom-in" | "zoom-out"
   | "crosshair" | "layers" | "git-branch" | "router" | "switch" | "shield" | "cloud" | "wifi" | "box"
-  | "eye" | "eye-off";
+  | "eye" | "eye-off" | "menu";
 
 const P: Record<IconName, ReactNode> = {
+  menu: <path d="M4 6h16M4 12h16M4 18h16" />,
   activity: <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
   server: <><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01" /></>,
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z" /></>,
