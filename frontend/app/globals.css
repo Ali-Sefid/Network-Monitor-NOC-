@@ -2009,3 +2009,32 @@ button { font-family: inherit; }
 .sh-comparison .btn, .sh-change-groups { margin-top: 8px; }
 .sh-change-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 6px 15px; }
 .panel:has(.noc-section) .panel-head, .panel:has(.alerts) .panel-head { flex-wrap: wrap; row-gap: 8px; }
+
+.internet-traffic-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 12px;
+}
+.internet-traffic-card { display: flex; align-items: center; gap: 16px; padding: 16px; }
+.internet-traffic-info { min-width: 0; overflow-wrap: anywhere; }
+.internet-traffic-info h3, .internet-traffic-info p { margin: 0 0 6px; }
+.internet-traffic-ring {
+  flex: 0 0 104px;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: conic-gradient(var(--traffic-color, #22c5dd) var(--traffic-fill), #ffffff19 0);
+}
+.internet-traffic-ring[data-low="true"] { --traffic-color: #ffba52; }
+.internet-traffic-ring > div {
+  display: grid;
+  align-content: center;
+  text-align: center;
+  border-radius: 50%;
+  background: #101725;
+  width: 90px;
+  height: 90px;
+}
+.internet-traffic-ring strong { font-size: 19px; }
+.internet-traffic-ring small { font-size: 11px; }

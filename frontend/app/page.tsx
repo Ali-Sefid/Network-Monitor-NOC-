@@ -14,6 +14,8 @@ import SnmpExplorer from "@/components/SnmpExplorer";
 import TargetCard from "@/components/TargetCard";
 import TargetManager from "@/components/TargetManager";
 import Topology from "@/components/Topology";
+import InternetTrafficCards from "@/components/InternetTrafficCards";
+import RenewalCalendar from "@/components/RenewalCalendar";
 import UptimeReport from "@/components/UptimeReport";
 import WarRoom from "@/components/WarRoom";
 import Icon from "@/components/Icon";
@@ -43,6 +45,7 @@ export default function Dashboard() {
   const [connected, setConnected] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [showManager, setShowManager] = useState(false);
+  const [showCalendar, setShowCalendar] = useState(false);
   const [showReport, setShowReport] = useState(false);
   const [showNotify, setShowNotify] = useState(false);
   const [showDiscovery, setShowDiscovery] = useState(false);
@@ -231,6 +234,7 @@ export default function Dashboard() {
           <button className="btn ghost small" onClick={() => setShowDiscovery(true)} title="Ping-sweep a subnet to discover hosts"><Icon name="radar" size={15} />Discover</button>
           <button className="btn ghost small" onClick={() => setShowTopology(true)} title="Interactive topology map"><Icon name="share-2" size={15} />Topology</button>
           <button className="btn ghost small" onClick={() => setShowReport(true)} title="Uptime & SLA report"><Icon name="report" size={15} />Reports</button>
+          <button className="btn ghost small" onClick={() => setShowCalendar(true)}><Icon name="clock" size={15} />Calendar</button>
           <button className="btn ghost small wr-launch" onClick={() => setWarRoom(true)} title="Open the wall-display war room"><Icon name="maximize" size={15} />War Room</button>
           <button className="btn" onClick={() => setShowManager(true)}><Icon name="sliders" size={16} />Manage</button>
         </nav>
@@ -243,6 +247,7 @@ export default function Dashboard() {
         </div>
       )}
 
+      <InternetTrafficCards onOpenCalendar={() => setShowCalendar(true)} />
       <section className="stats" aria-label="Fleet overview">
         <div className="stat s-targets reveal" style={{ animationDelay: "0ms" }}>
           <span className="glow" />
@@ -405,6 +410,7 @@ export default function Dashboard() {
       <Discovery open={showDiscovery} onClose={() => { setShowDiscovery(false); setFocusHypervisor(false); }}
         focusHypervisor={focusHypervisor} notify={notify} onChanged={refresh}
         onOpenTopology={() => setShowTopology(true)} />
+      {showCalendar && <RenewalCalendar onClose={() => setShowCalendar(false)} />}
       <UptimeReport open={showReport} onClose={() => setShowReport(false)} />
       <Notifications open={showNotify} onClose={() => setShowNotify(false)} notify={notify} browser={browser} />
       <TargetManager open={showManager} onClose={() => { setShowManager(false); setEditVm(null); }}

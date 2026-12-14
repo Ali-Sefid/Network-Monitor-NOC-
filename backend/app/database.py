@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS targets (
     monitoring_revision INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS isp_subscriptions (
+    id TEXT PRIMARY KEY,
+    data TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS monitoring_profiles (
     name TEXT PRIMARY KEY, failures INTEGER NOT NULL, latency REAL NOT NULL,
     utilization REAL NOT NULL, mbps REAL NOT NULL, duration INTEGER NOT NULL

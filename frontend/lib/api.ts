@@ -1006,3 +1006,40 @@ export const assignProfile = (profile: string | null, targets: string[]) =>
   send<Profiles>("PUT", "/api/monitoring-profiles/assignment", {profile, targets});
 export const watchPort = (device: string, target: string, port: string, enabled: boolean, role?: PortRole, traffic_alerts?: boolean) =>
   send<void>("PUT", "/api/switch-ports/watch", {device, target, port, enabled, role, traffic_alerts});
+
+export const ISP_PROVIDERS = ["TCI", "Shatel", "Asiatech", "Pishgaman", "Irancell", "Other"] as const;
+export const CALENDAR_CATEGORIES = {
+  internet: "Internet subscription",
+  vpn: "VPN subscription",
+  internal: "Internal apps",
+} as const;
+export type CalendarCategory = keyof typeof CALENDAR_CATEGORIES;
+export interface CalendarEntry {
+  auto_refresh?: boolean;
+  refresh_status?: "current" | "sign_in" | "failed";
+  pinned?: boolean;
+  total_gb?: number | null;
+  category: CalendarCategory;
+  id: string;
+  name: string;
+  provider: string;
+  expires_on: string;
+  reset_on: string | null;
+  remaining_gb: number | null;
+  low_gb: number | null;
+  checked_on: string | null;
+  archived: boolean;
+}
+export const fetchCalendarEntries = () => get<CalendarEntry[]>("/api/calendar/entries");
+export const saveCalendarEntry = ({id, ...data}: CalendarEntry) => id
+  ? send<CalendarEntry>("PUT", `/api/calendar/entries/${encodeURIComponent(id)}`, data)
+  : send<CalendarEntry>("POST", "/api/calendar/entries", data);
+
+export const openTCISession = (entry_id?: string) =>
+  send<{ session: string }>("POST", "/api/calendar/tci/session", { entry_id });
+export const confirmTCISession = (session: string) =>
+  send<void>("POST", "/api/calendar/tci/confirm", { session });
+export const previewTCISession = (session: string) =>
+  send<{ remaining_gb: number; persian_end_date: string }>("POST", "/api/calendar/tci/preview", { session });
+export const closeTCISession = (session: string) =>
+  send<void>("POST", "/api/calendar/tci/close", { session });

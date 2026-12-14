@@ -10,6 +10,8 @@ import math
 import socket
 import threading
 import time
+from datetime import date
+from uuid import UUID, uuid4
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
@@ -29,6 +31,7 @@ from . import ports
 from . import ranges
 from . import runtime
 from . import snmp
+from . import tci_browser, tci_refresh
 from . import topology
 from . import vmware
 from .config import settings
@@ -426,6 +429,125 @@ def create_maintenance(payload: MaintenancePayload):
 @router.delete("/maintenance/{window_id}", status_code=204)
 def end_maintenance(window_id: int):
     db.end_maintenance(window_id)
+
+
+def _require_local_calendar_browser(request: Request):
+    # This optional feature opens a window on the machine running the collector.
+    origins = {"http://localhost:3000", "http://127.0.0.1:3000"}
+    if (not request.client or request.client.host not in {"127.0.0.1", "::1"}
+            or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or request.headers.get("origin") not in origins):
+        raise HTTPException(403, "Use the local Aurora dashboard to connect to the TCI portal.")
+
+
+class TCIOpen(BaseModel):
+    entry_id: UUID | None = None
+
+
+@router.post("/calendar/tci/session")
+async def open_tci_session(request: Request, payload: TCIOpen):
+    _require_local_calendar_browser(request)
+    entry_id = str(payload.entry_id) if payload.entry_id else None
+    if entry_id and not tci_refresh.enabled(tci_refresh.get_entry(entry_id)):
+        raise HTTPException(409, "Save the TCI entry with daily refresh enabled first.")
+    try:
+        return {"session": await tci_browser.portal.open(entry_id)}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except Exception:
+        raise HTTPException(502, "Could not open the TCI portal. Check that Google Chrome is installed and the portal is reachable.") from None
+
+
+class TCISession(BaseModel):
+    session: str = Field(min_length=30, max_length=80)
+
+
+@router.post("/calendar/tci/preview")
+async def preview_tci_session(request: Request, payload: TCISession):
+    _require_local_calendar_browser(request)
+    try:
+        preview, _ = await tci_browser.portal.preview(payload.session)
+        return preview
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except Exception:
+        raise HTTPException(502, "Could not read the TCI fields. Reopen the service details and try again.") from None
+
+
+@router.post("/calendar/tci/confirm", status_code=204)
+async def confirm_tci_session(request: Request, payload: TCISession):
+    _require_local_calendar_browser(request)
+    try:
+        preview, entry_id = await tci_browser.portal.confirmed_preview(payload.session)
+        if not entry_id or not tci_refresh.record(entry_id, "current", preview=preview):
+            raise HTTPException(409, "Daily refresh is no longer enabled for this entry.")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ImportError:
+        raise HTTPException(503, "Install the updated optional TCI dependencies.") from None
+    await tci_browser.portal.close(payload.session)
+
+
+@router.post("/calendar/tci/close", status_code=204)
+async def close_tci_session(request: Request, payload: TCISession):
+    _require_local_calendar_browser(request)
+    await tci_browser.portal.close(payload.session)
+
+
+class CalendarEntry(BaseModel):
+    category: Literal["internet", "vpn", "internal"] = "internet"
+    name: str = Field(min_length=1, max_length=80)
+    provider: str = Field(default="", max_length=80)
+    expires_on: date
+    reset_on: date | None = None
+    remaining_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    low_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    checked_on: date | None = None
+    archived: bool = False
+    auto_refresh: bool = False
+    pinned: bool = False
+    total_gb: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
+@router.get("/calendar/entries")
+def calendar_entries():
+    with db.get_conn() as conn:
+        return [{"id": row["id"], "category": "internet", **json.loads(row["data"])}
+                for row in conn.execute("SELECT id,data FROM isp_subscriptions")]
+
+
+@router.post("/calendar/entries", status_code=201)
+@router.put("/calendar/entries/{subscription_id}")
+def save_calendar_entry(payload: CalendarEntry, subscription_id: UUID | None = None):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(422, "Enter a service name.")
+    if payload.remaining_gb is not None and payload.checked_on is None:
+        raise HTTPException(422, "Enter the date you checked the traffic balance.")
+    if payload.category == "internet" and payload.provider not in {"TCI", "Shatel", "Asiatech", "Pishgaman", "Irancell", "Other"}:
+        raise HTTPException(422, "Choose an internet provider.")
+    if payload.category != "internet" and any(v is not None for v in
+            (payload.reset_on, payload.remaining_gb, payload.low_gb, payload.checked_on)):
+        raise HTTPException(422, "Traffic balance fields apply to Internet subscriptions.")
+    if payload.auto_refresh and (payload.provider != "TCI" or payload.category != "internet"):
+        raise HTTPException(422, "Daily browser refresh is available for TCI Internet subscriptions.")
+    if payload.category != "internet" and (payload.pinned or payload.total_gb is not None):
+        raise HTTPException(422, "Only Internet subscriptions can use a dashboard traffic card.")
+    key = str(subscription_id or uuid4())
+    data = {**payload.model_dump(mode="json"), "name": name}
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT data FROM isp_subscriptions WHERE id=?", (key,)).fetchone()
+        previous = json.loads(row[0]) if row else {}
+        if tci_refresh.enabled(data):
+            data["refresh_status"] = previous.get("refresh_status") or "sign_in"
+            data["last_refresh_attempt"] = previous.get("last_refresh_attempt")
+        encoded = json.dumps(data)
+        if subscription_id is None:
+            conn.execute("INSERT INTO isp_subscriptions(id,data) VALUES(?,?)", (key, encoded))
+        elif not conn.execute("UPDATE isp_subscriptions SET data=? WHERE id=?", (encoded, key)).rowcount:
+            raise HTTPException(404, "Subscription not found.")
+    return {"id": key, **data}
 
 
 class MonitoringProfile(BaseModel):

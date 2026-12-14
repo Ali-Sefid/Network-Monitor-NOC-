@@ -787,3 +787,30 @@ latency settings apply to those devices; uplink thresholds apply to their select
 ports. Editing a saved profile updates its assigned devices. **Use global defaults**
 detaches the selected devices. Port monitoring can be stopped individually in the
 inventory.
+
+### Import a TCI fiber balance
+
+For a dashboard and backend running locally on the same desktop, install Google
+Chrome and run `.venv/bin/python -m pip install -r requirements-tci.txt` from
+`backend/`. On Windows use `.venv\Scripts\python.exe`.
+
+Open **Calendar → Internet subscription → Add entry** and choose **Connect TCI portal**.
+Sign in in the separate Chrome window, open **My Services → Details** for the fiber
+subscription, and click **Read TCI balance** in Aurora. Check the preview and choose
+**Use these values** to fill the draft. **Save entry** persists the draft.
+
+Aurora reads the displayed remaining GB and the Persian service end date. The temporary
+browser session closes when you apply the values, leave the form, or reach its
+ten-minute limit. Repeat the import to refresh the recorded balance.
+
+For automatic updates, save a TCI entry with **Refresh from TCI daily** selected,
+then edit the entry and choose **Connect TCI for daily refresh**. Sign in, open the
+details and confirm the preview. Aurora uses a dedicated local Chrome profile per
+entry. The collector must run locally on macOS, Windows, or Linux with Google Chrome
+and the optional requirements installed. Chrome profile files and the portal session
+stay next to the SQLite database under `tci-chrome/`.
+
+Each refresh reads a single-service TCI account. If TCI expires the login, the last
+balance stays visible and Aurora asks you to reconnect. If the portal is unavailable,
+Aurora retries on its next daily cycle. Select **Show traffic on dashboard** to pin
+the card and enter an optional plan allowance to fill the percentage ring.
