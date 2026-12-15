@@ -65,7 +65,7 @@ const TICKS = Array.from({ length: 31 }, (_, i) => {
     x2: (120 + outer * Math.cos(angle)).toFixed(3), y2: (125 - outer * Math.sin(angle)).toFixed(3) };
 });
 
-function Reachability({counts}: {counts: FleetCounts}) {
+function Reachability({counts, onTargets}: {counts: FleetCounts; onTargets: () => void}) {
   const gradient = useId();
   const checked = counts.up + counts.down;
   const value = checked ? counts.up / checked * 100 : null;
@@ -89,11 +89,13 @@ function Reachability({counts}: {counts: FleetCounts}) {
       <strong>{checked ? `${counts.up} of ${checked} reachable` : "Awaiting checks"}</strong>
       <p>{counts.paused} paused · {counts.awaiting} awaiting a reading</p>
     </div>
-    <a className="fleet-text-link" href="#dashboard-targets">Inspect targets <Icon name="arrow-right" size={14} /></a>
+    <button className="fleet-text-link" type="button" onClick={onTargets}>Inspect targets <Icon name="arrow-right" size={14} /></button>
   </section>;
 }
 
-function FleetSpotlight({counts}: {counts: FleetCounts}) {
+function FleetSpotlight({counts, onTargets, onAlerts}: {
+  counts: FleetCounts; onTargets: () => void; onAlerts: () => void;
+}) {
   const track = useRef<HTMLDivElement>(null);
   const [index, setIndex] = useState(0);
   const [auto, setAuto] = useState(false);
@@ -127,18 +129,18 @@ function FleetSpotlight({counts}: {counts: FleetCounts}) {
         const node = event.currentTarget;
         if (node.clientWidth) setIndex(Math.min(2, Math.round(node.scrollLeft / node.clientWidth)));
       }}>
-      <Reachability counts={counts} />
+      <Reachability counts={counts} onTargets={onTargets} />
       <section className="fleet-panel fleet-reachability fleet-spotlight-stat">
         <h2>Active alerts</h2>
         <strong>{counts.alerts}</strong>
         <p>Alerts that currently need review</p>
-        <a className="fleet-text-link" href="#dashboard-alerts">Review alerts <Icon name="arrow-right" size={14} /></a>
+        <button className="fleet-text-link" type="button" onClick={onAlerts}>Review alerts <Icon name="arrow-right" size={14} /></button>
       </section>
       <section className="fleet-panel fleet-reachability fleet-spotlight-stat">
         <h2>Monitoring coverage</h2>
         <strong>{counts.up + counts.down}</strong>
         <p>{counts.paused} paused · {counts.awaiting} awaiting a reading</p>
-        <a className="fleet-text-link" href="#dashboard-targets">Inspect targets <Icon name="arrow-right" size={14} /></a>
+        <button className="fleet-text-link" type="button" onClick={onTargets}>Inspect targets <Icon name="arrow-right" size={14} /></button>
       </section>
     </div>
     <div className="fleet-spotlight-controls">
@@ -268,8 +270,9 @@ function FleetComposition({counts, ready}: {counts: FleetCounts; ready: boolean}
   </section>;
 }
 
-export default function FleetOverview({counts, ready, connected, onFilter}: {
+export default function FleetOverview({counts, ready, connected, onFilter, onAlerts}: {
   counts: FleetCounts; ready: boolean; connected: boolean; onFilter: (status: "all" | "up" | "down") => void;
+  onAlerts: () => void;
 }) {
   const [report, setReport] = useState<UptimeReport | null>(null);
   const [historyFailed, setHistoryFailed] = useState(false);
@@ -307,11 +310,14 @@ export default function FleetOverview({counts, ready, connected, onFilter}: {
         <h2>{card.label} <Icon name={card.icon} size={13} /></h2>
         <div className="fleet-kpi-body"><div className="fleet-kpi-value"><strong>{ready ? card.value.toLocaleString() : "—"}</strong>
           <p>{connected ? card.note : ready ? "Last known" : "Awaiting connection"}</p></div>{card.visual}</div>
-        {card.status ? <button className="fleet-text-link" type="button" onClick={() => onFilter(card.status)}>{card.action}</button> :
-          <a className="fleet-text-link" href="#dashboard-alerts">{card.action}</a>}
+        <button className="fleet-text-link" type="button"
+          onClick={() => card.status ? onFilter(card.status) : onAlerts()}>{card.action}</button>
       </article>)}
     </section>
-    <div className="fleet-middle"><FleetSpotlight counts={counts} /><FleetHistory report={report} series={series} error={historyFailed} /></div>
+    <div className="fleet-middle">
+      <FleetSpotlight counts={counts} onTargets={() => onFilter("all")} onAlerts={onAlerts} />
+      <FleetHistory report={report} series={series} error={historyFailed} />
+    </div>
     <div className="fleet-bottom"><ActivityHeatmap report={report} series={series} /><FleetComposition counts={counts} ready={ready} /></div>
   </div>;
 }

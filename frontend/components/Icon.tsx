@@ -1,7 +1,7 @@
 import type { ReactNode, SVGProps } from "react";
 
 export type IconName =
-  | "activity" | "server" | "globe" | "radio" | "cpu" | "bell" | "sliders"
+  | "home" | "activity" | "server" | "globe" | "radio" | "cpu" | "bell" | "sliders"
   | "plus" | "pencil" | "trash" | "x" | "search" | "chevron-down" | "check"
   | "check-circle" | "alert-triangle" | "arrow-right" | "clock" | "grid"
   | "arrow-up" | "arrow-down" | "refresh" | "info" | "undo" | "shield-check"
@@ -12,6 +12,7 @@ export type IconName =
   | "eye" | "eye-off" | "menu";
 
 const P: Record<IconName, ReactNode> = {
+  home: <path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2Z" />,
   menu: <path d="M4 6h16M4 12h16M4 18h16" />,
   activity: <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
   server: <><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01" /></>,

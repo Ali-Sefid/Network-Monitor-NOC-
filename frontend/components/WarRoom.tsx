@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import HistoryChart from "@/components/HistoryChart";
 import Icon, { TYPE_ICON } from "@/components/Icon";
@@ -181,7 +182,7 @@ export default function WarRoom({
       <div className="wr-content">
         <header className="wr-top">
           <div className="wr-brand">
-            <span className="wr-orb"><Icon name="network" size={24} strokeWidth={2} /></span>
+            <Image className="aurora-logo" src="/icon.svg" width={50} height={50} alt="" />
             <div>
               <div className="wr-title">WAR ROOM</div>
               <div className="wr-sub">Network Operations · wall display</div>

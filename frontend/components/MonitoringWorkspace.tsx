@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import FleetOverview from "@/components/FleetOverview";
 import { download } from "@/lib/topology";
-import WorkspaceMenu from "@/components/WorkspaceMenu";
+import WorkspaceDock from "@/components/WorkspaceDock";
 import TargetDetailsSummary from "@/components/TargetDetailsSummary";
 import { toolPages, type ToolPage } from "@/lib/tool-pages";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -38,6 +38,18 @@ type TargetFilter = "all" | "vms" | TargetType;
 const FILTERS: TargetFilter[] = ["all", "ping", "http", "host", "snmp", "service", "vmware", "vms", "ilo"];
 const WINDOWS = [15, 60, 360] as const;
 type SortKey = "name" | "status" | "latency";
+const DASHBOARD_VIEWS = { overview: "Overview", targets: "Targets", alerts: "Alerts" } as const;
+type DashboardView = keyof typeof DASHBOARD_VIEWS;
+const VIEW_ORDER = Object.keys(DASHBOARD_VIEWS) as DashboardView[];
+
+function dashboardViewFromUrl(): DashboardView {
+  const { search, hash } = window.location;
+  const view = new URLSearchParams(search).get("view");
+  if (view === "overview" || view === "targets" || view === "alerts") return view;
+  if (hash === "#dashboard-targets") return "targets";
+  if (hash === "#dashboard-alerts") return "alerts";
+  return "overview";
+}
 
 export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
   const router = useRouter();
@@ -52,12 +64,24 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
   const [error, setError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [dashboardView, setDashboardView] = useState<DashboardView>("overview");
   const [focusHypervisor, setFocusHypervisor] = useState(false);
   const [editTarget, setEditTarget] = useState<string | null>(null);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     setFocusHypervisor(params.has("hypervisor"));
     setEditTarget(params.get("target"));
+  }, [tool]);
+  useEffect(() => {
+    if (tool) return;
+    const syncView = () => setDashboardView(dashboardViewFromUrl());
+    syncView();
+    window.addEventListener("popstate", syncView);
+    window.addEventListener("hashchange", syncView);
+    return () => {
+      window.removeEventListener("popstate", syncView);
+      window.removeEventListener("hashchange", syncView);
+    };
   }, [tool]);
   const [changingMonitoring, setChangingMonitoring] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -110,7 +134,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
   useEffect(() => {
     setHistory([]);
     setBandwidth(null);
-    if (!selected || tool) return;
+    if (!selected || tool || dashboardView !== "targets") return;
 
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
@@ -128,7 +152,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
     };
     void load();
     return () => { cancelled = true; clearTimeout(timer); };
-  }, [selected, windowMin, selectedType, tool]);
+  }, [selected, windowMin, selectedType, tool, dashboardView]);
 
   const upCount = targets.filter((t) => !t.paused && t.latest?.up === 1).length;
   const downCount = targets.filter((t) => !t.paused && t.latest?.up === 0).length;
@@ -213,13 +237,23 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
     }
   }
 
+  function showDashboardView(view: DashboardView, focusTab = false) {
+    if (view !== dashboardView) {
+      const url = new URL(window.location.href);
+      if (view === "overview") url.searchParams.delete("view");
+      else url.searchParams.set("view", view);
+      url.hash = "";
+      window.history.pushState(null, "", url);
+      setDashboardView(view);
+    }
+    if (focusTab) document.getElementById(`dashboard-tab-${view}`)?.focus();
+  }
+
   function filterFleet(status: "all" | "up" | "down") {
     setStatusFilter(status);
     setTypeFilter("all");
     setQuery("");
-    const list = document.getElementById("dashboard-targets");
-    list?.scrollIntoView({block: "start"});
-    list?.focus({preventScroll: true});
+    showDashboardView("targets", true);
   }
 
   function exportTargets() {
@@ -237,34 +271,17 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
 
   return (
     <main className="shell dashboard-shell corbel-workspace">
-      <a href="#workspace-content" className="workspace-skip">Skip to content</a>
-      <header className="nav dashboard-header corbel-header">
-        <Link className="brand" href="/">
-          <span className="orb"><Icon name="network" size={20} strokeWidth={2} /></span>
-          <span><strong className="corbel-brand-name">Aurora NOC</strong><small className="sub">Network Monitor</small></span>
-        </Link>
-        <nav className="corbel-primary-nav" aria-label="Primary navigation">
-          <Link href="/" aria-current={!tool ? "page" : undefined}>Dashboard</Link>
-          <Link href="/tools/discover" aria-current={tool === "discover" ? "page" : undefined}>Discover</Link>
-          <Link href="/tools/topology" aria-current={tool === "topology" ? "page" : undefined}>Topology</Link>
-          <Link href="/tools/reports" aria-current={tool === "reports" ? "page" : undefined}>Reports</Link>
-        </nav>
-        <WorkspaceMenu tool={tool} />
-      </header>
-      <nav className="corbel-dock" aria-label="Quick tools">
-        {(["manage", "settings", "notifications", "war-room"] as const).map(key =>
-          <Link href={`/tools/${key}`} key={key} aria-label={toolPages[key].label} title={toolPages[key].label}
-            aria-current={tool === key ? "page" : undefined}><Icon name={toolPages[key].icon} size={19} /></Link>
-        )}
-      </nav>
-      <div className="workspace-view" key={tool ?? "dashboard"}>
-      <div className="corbel-title-row" id="workspace-content" tabIndex={-1}>
+      <a href="#workspace-main" className="workspace-skip">Skip to content</a>
+      <header className="corbel-title-row" id="workspace-content" tabIndex={-1}>
         <h1>{tool ? toolPages[tool].label : "Dashboard"}</h1>
+        <WorkspaceDock tool={tool}
+          onDashboardClick={!tool && dashboardView !== "overview" ? () => showDashboardView("overview") : undefined} />
         <span role="status" className={`live-pill ${connected ? "on" : loaded ? "off" : ""}`}>
           <span className={`dot ${connected ? "" : "err"}`} aria-hidden="true" />
           {connected ? "Live monitoring" : loaded ? "Offline" : "Connecting"}
         </span>
-      </div>
+      </header>
+      <div className="workspace-view" id="workspace-main" tabIndex={-1} key={tool ?? "dashboard"}>
 
       {error && (
         <div className="error-banner" role="alert">
@@ -275,22 +292,55 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
 
       {!tool && <>
       <div className="corbel-overview-toolbar">
-        <nav className="fleet-segments" aria-label="Dashboard sections">
-          <a href="#workspace-content" aria-current="location">Overview</a>
-          <a href="#dashboard-targets">Targets</a>
-          <a href="#dashboard-alerts">Alerts</a>
-        </nav>
+        <div className="fleet-segments" role="tablist" aria-label="Dashboard sections">
+          {VIEW_ORDER.map((view, index) => (
+            <button type="button" key={view} role="tab" id={`dashboard-tab-${view}`}
+              aria-controls={`dashboard-view-${view}`} aria-selected={dashboardView === view}
+              aria-describedby={view === "alerts" && active.length > 0 ? "dashboard-alert-count" : undefined}
+              tabIndex={dashboardView === view ? 0 : -1}
+              onClick={() => showDashboardView(view)}
+              onKeyDown={(event) => {
+                let next: DashboardView;
+                switch (event.key) {
+                  case "ArrowLeft": next = VIEW_ORDER[(index + VIEW_ORDER.length - 1) % VIEW_ORDER.length]; break;
+                  case "ArrowRight": next = VIEW_ORDER[(index + 1) % VIEW_ORDER.length]; break;
+                  case "Home": next = VIEW_ORDER[0]; break;
+                  case "End": next = VIEW_ORDER[VIEW_ORDER.length - 1]; break;
+                  default: return;
+                }
+                event.preventDefault();
+                showDashboardView(next, true);
+              }}>
+              {DASHBOARD_VIEWS[view]}
+              {view === "alerts" && active.length > 0 && (
+                <span className="dashboard-alert-badge" aria-hidden="true">{active.length.toLocaleString()}</span>
+              )}
+            </button>
+          ))}
+        </div>
+        {active.length > 0 && (
+          <span className="workspace-sr" id="dashboard-alert-count">
+            {active.length.toLocaleString()} active {active.length === 1 ? "alert" : "alerts"}
+          </span>
+        )}
         <div className="corbel-clock"><Icon name="clock" size={15} /><DashboardClock /></div>
         <div className="corbel-overview-actions">
           <Link href="/tools/manage" className="btn ghost"><Icon name="plus" size={16} />Manage targets</Link>
           <button type="button" className="btn" disabled={!targets.length} onClick={exportTargets}><Icon name="download" size={16} />Export</button>
         </div>
       </div>
-      <FleetOverview ready={connected || targets.length > 0} connected={connected} onFilter={filterFleet}
-        counts={{total: targets.length, up: upCount, down: downCount, paused: pausedCount,
-          awaiting, alerts: active.length, types: typeCount}} />
-
-
+      <div role="tabpanel" id="dashboard-view-overview" aria-labelledby="dashboard-tab-overview"
+        hidden={dashboardView !== "overview"} tabIndex={0}>
+        {dashboardView === "overview" && <>
+          <FleetOverview ready={connected || targets.length > 0} connected={connected} onFilter={filterFleet}
+            onAlerts={() => showDashboardView("alerts", true)}
+            counts={{total: targets.length, up: upCount, down: downCount, paused: pausedCount,
+              awaiting, alerts: active.length, types: typeCount}} />
+        </>}
+      </div>
+      <div role="tabpanel" id="dashboard-view-targets" aria-labelledby="dashboard-tab-targets"
+        hidden={dashboardView !== "targets"} tabIndex={0}>
+      {dashboardView === "targets" && <>
       {targets.length > 0 && (
         <section className="corbel-target-section" aria-labelledby="dashboard-targets">
           <div className="dashboard-section-heading">
@@ -421,9 +471,16 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
               )}
             </div>
           )}
-          <div id="dashboard-alerts"><AlertsPanel active={active} recent={recent} targets={targets} onChanged={refresh} /></div>
         </div>
       )}
+      </>}
+      </div>
+      <div role="tabpanel" id="dashboard-view-alerts" aria-labelledby="dashboard-tab-alerts"
+        hidden={dashboardView !== "alerts"} tabIndex={0}>
+        {dashboardView === "alerts" && (loaded
+          ? <AlertsPanel active={active} recent={recent} targets={targets} onChanged={refresh} />
+          : <div className="skeleton sk-card" role="status" aria-label="Loading alerts" />)}
+      </div>
 
       </>}
       {tool === "war-room" && <WarRoom targets={targets} active={active} connected={connected} onExit={home} />}
