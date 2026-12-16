@@ -20,6 +20,9 @@ import {
 
 const uid = () => Math.random().toString(36).slice(2, 12);
 const STORE_KEY = "aurora-topo-controls";
+const WHEEL_ZOOM_RATE = 0.0009;
+const MAX_WHEEL_DELTA = 100;
+const BUTTON_ZOOM_FACTOR = 1.15;
 
 const TARGET_DEVICE: Record<string, TopoNodeType> = {
   ping: "generic", http: "cloud", host: "server", snmp: "switch", service: "service",
@@ -187,25 +190,33 @@ export default function Topology({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, onClose, linkFrom, addOpen, sel]);
 
-  // non-passive wheel zoom toward the cursor
+  const zoomAt = useCallback((px: number, py: number, factor: number) => {
+    setView((v) => {
+      const k = clamp(v.k * factor, 0.2, 3);
+      if (k === v.k) return v;
+      const scale = k / v.k;
+      return { k, x: px - (px - v.x) * scale, y: py - (py - v.y) * scale };
+    });
+  }, []);
+
+  // Scale by wheel travel so small trackpad events make small adjustments.
   useEffect(() => {
     if (!open) return;
     const el = svgRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
+      const mode = e.deltaMode;
+      if (e.deltaY === 0) return;
       e.preventDefault();
       const r = el.getBoundingClientRect();
-      const px = e.clientX - r.left, py = e.clientY - r.top;
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
-      setView((v) => {
-        const k = clamp(v.k * factor, 0.2, 3);
-        const wx = (px - v.x) / v.k, wy = (py - v.y) / v.k;
-        return { k, x: px - wx * k, y: py - wy * k };
-      });
+      const pixelsPerUnit = mode === WheelEvent.DOM_DELTA_LINE ? 16
+        : mode === WheelEvent.DOM_DELTA_PAGE ? r.height : 1;
+      const delta = clamp(e.deltaY * pixelsPerUnit, -MAX_WHEEL_DELTA, MAX_WHEEL_DELTA);
+      zoomAt(e.clientX - r.left, e.clientY - r.top, Math.exp(-delta * WHEEL_ZOOM_RATE));
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [open, loaded]);
+  }, [open, loaded, zoomAt]);
 
   const byId = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
   const selNode = sel?.kind === "node" ? byId.get(sel.id) ?? null : null;
@@ -219,12 +230,7 @@ export default function Topology({
     const el = wrapRef.current;
     if (!el) return;
     const r = el.getBoundingClientRect();
-    const px = r.width / 2, py = r.height / 2;
-    setView((v) => {
-      const k = clamp(v.k * factor, 0.2, 3);
-      const wx = (px - v.x) / v.k, wy = (py - v.y) / v.k;
-      return { k, x: px - wx * k, y: py - wy * k };
-    });
+    zoomAt(r.width / 2, r.height / 2, factor);
   };
 
   const patchNode = (id: string, patch: Partial<TopoNode>) => {
@@ -429,10 +435,15 @@ export default function Topology({
         </div>
         <div className="topo-spacer" />
         <div className="topo-zoom">
-          <button className="icon-btn" onClick={() => zoomBy(1 / 1.2)} aria-label="Zoom out"><Icon name="zoom-out" size={16} /></button>
+          <button className="icon-btn" onClick={() => zoomBy(1 / BUTTON_ZOOM_FACTOR)} aria-label="Zoom out"><Icon name="zoom-out" size={16} /></button>
           <span className="topo-zval mono">{Math.round(view.k * 100)}%</span>
-          <button className="icon-btn" onClick={() => zoomBy(1.2)} aria-label="Zoom in"><Icon name="zoom-in" size={16} /></button>
-          <button className="icon-btn" onClick={() => fit(graph)} aria-label="Fit to view" title="Fit to view"><Icon name="crosshair" size={16} /></button>
+          <button className="icon-btn" onClick={() => zoomBy(BUTTON_ZOOM_FACTOR)} aria-label="Zoom in"><Icon name="zoom-in" size={16} /></button>
+          <span className="topo-fit-control">
+            <button type="button" className="icon-btn" onClick={() => fit(graph)} aria-label="Fit to view" aria-describedby="topo-fit-help">
+              <Icon name="crosshair" size={16} />
+            </button>
+            <span className="topo-fit-help" id="topo-fit-help" role="tooltip">Fit all devices on screen</span>
+          </span>
         </div>
         <button className={`btn small ${dirty ? "success" : "ghost"}`} onClick={doSave} disabled={busy || !dirty}>
           <Icon name="save" size={15} />{dirty ? "Save changes" : "Saved"}

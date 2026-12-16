@@ -25,8 +25,11 @@ import Topology from "@/components/Topology";
 import UptimeReport from "@/components/UptimeReport";
 import WarRoom from "@/components/WarRoom";
 import Icon from "@/components/Icon";
+import NetworkTools from "@/components/NetworkTools";
+import UserProfile from "@/components/UserProfile";
 import { Toasts, useToasts } from "@/components/Toast";
 import { useBrowserNotifications } from "@/lib/useBrowserNotifications";
+import { useUnreadAlerts } from "@/lib/useUnreadAlerts";
 import { groupTargets, isVm, vmwareSample } from "@/lib/target-groups";
 import {
   fetchAlerts, fetchBandwidth, fetchHistory, fetchTargets, setTargetPaused,
@@ -90,6 +93,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
   const [sortBy, setSortBy] = useState<SortKey>("status");
   const { toasts, notify, dismiss } = useToasts();
   const browser = useBrowserNotifications(active);
+  const { unreadCount, markRead } = useUnreadAlerts(active);
   const refreshSeq = useRef(0);
   const detailsRef = useRef<HTMLDivElement>(null);
   const historyHeading = useRef<HTMLHeadingElement>(null);
@@ -283,7 +287,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
       </header>
       <div className="workspace-view" id="workspace-main" tabIndex={-1} key={tool ?? "dashboard"}>
 
-      {error && (
+      {error && tool !== "network-tools" && tool !== "profile" && (
         <div className="error-banner" role="alert">
           <Icon name="alert-triangle" size={18} />
           Could not refresh monitoring data. {error}
@@ -296,7 +300,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
           {VIEW_ORDER.map((view, index) => (
             <button type="button" key={view} role="tab" id={`dashboard-tab-${view}`}
               aria-controls={`dashboard-view-${view}`} aria-selected={dashboardView === view}
-              aria-describedby={view === "alerts" && active.length > 0 ? "dashboard-alert-count" : undefined}
+              aria-describedby={view === "alerts" && unreadCount > 0 ? "dashboard-alert-count" : undefined}
               tabIndex={dashboardView === view ? 0 : -1}
               onClick={() => showDashboardView(view)}
               onKeyDown={(event) => {
@@ -312,15 +316,15 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
                 showDashboardView(next, true);
               }}>
               {DASHBOARD_VIEWS[view]}
-              {view === "alerts" && active.length > 0 && (
-                <span className="dashboard-alert-badge" aria-hidden="true">{active.length.toLocaleString()}</span>
+              {view === "alerts" && unreadCount > 0 && (
+                <span className="dashboard-alert-badge" aria-hidden="true">{unreadCount.toLocaleString()}</span>
               )}
             </button>
           ))}
         </div>
-        {active.length > 0 && (
+        {unreadCount > 0 && (
           <span className="workspace-sr" id="dashboard-alert-count">
-            {active.length.toLocaleString()} active {active.length === 1 ? "alert" : "alerts"}
+            {unreadCount.toLocaleString()} unread {unreadCount === 1 ? "alert" : "alerts"}
           </span>
         )}
         <div className="corbel-clock"><Icon name="clock" size={15} /><DashboardClock /></div>
@@ -478,7 +482,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
       <div role="tabpanel" id="dashboard-view-alerts" aria-labelledby="dashboard-tab-alerts"
         hidden={dashboardView !== "alerts"} tabIndex={0}>
         {dashboardView === "alerts" && (loaded
-          ? <AlertsPanel active={active} recent={recent} targets={targets} onChanged={refresh} />
+          ? <AlertsPanel active={active} recent={recent} targets={targets} onRead={markRead} />
           : <div className="skeleton sk-card" role="status" aria-label="Loading alerts" />)}
       </div>
 
@@ -488,6 +492,8 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
       {tool === "discover" && <Discovery open focusHypervisor={focusHypervisor} notify={notify} onChanged={refresh}
         onOpenTopology={() => router.push("/tools/topology")} />}
       {tool === "reports" && <UptimeReport open />}
+      {tool === "network-tools" && <NetworkTools />}
+      {tool === "profile" && <UserProfile />}
       {tool === "notifications" && <Notifications open notify={notify} browser={browser} />}
       {tool === "settings" && <ThemeSettings />}
       {(tool === "manage" || tool === "settings") && <TargetManager key={tool} open

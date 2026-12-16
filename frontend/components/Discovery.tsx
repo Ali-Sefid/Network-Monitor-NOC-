@@ -13,11 +13,12 @@ import {
   startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
   type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanRecord, type ScanState, type TopoGraph,
 } from "@/lib/api";
-import { MAX_NEIGHBOR_DEVICES, addresses, cidrProblem, containsAddress, isPrivateCidr, parseCidr } from "@/lib/cidr";
+import { MAX_NEIGHBOR_DEVICES, addresses, cidrProblem, containsAddress, isPrivateCidr, parseCidr, parseIpv4Address } from "@/lib/cidr";
 import { download } from "@/lib/topology";
 
 const CONCURRENCY = [8, 16, 24, 48, 64];
 const TIMEOUTS = [1, 2, 3];
+const NEIGHBOR_TIMEOUTS = [5, 15, 30];
 const TOP_PORTS = [25, 100, 500, 1000];
 const TIMINGS = [{ v: 1, label: "T1 · gentle" }, { v: 2, label: "T2 · polite" }, { v: 3, label: "T3 · normal" }];
 const DEEP_BUDGETS = [{ v: 0, label: "Auto" }, { v: 300, label: "5 min" }, { v: 900, label: "15 min" },
@@ -69,16 +70,39 @@ function portLabel(p: OpenPort): string {
   return p.service ? `${p.port} · ${p.service}` : `${p.port}/${p.protocol}`;
 }
 
-/** One device, a CIDR or a start-end range — validated the way the backend will. */
-function neighborSpec(raw: string): { hosts: number | null; problem: string | null } {
-  const problem = cidrProblem(raw);
-  if (problem) return { hosts: null, problem };
-  const info = parseCidr(raw);
-  if (!info) return { hosts: null, problem: "Enter a device IP, CIDR or start–end range" };
-  if (info.hosts > MAX_NEIGHBOR_DEVICES) {
-    return { hosts: info.hosts, problem: `Neighbor queries cap at ${MAX_NEIGHBOR_DEVICES} devices — this range has ${info.hosts}` };
+function neighborSpec(raw: string): { hosts: number; problem: string | null; private: boolean } {
+  const invalid = (problem: string) => ({ hosts: 0, private: true, problem });
+  if (!raw.trim()) return invalid("Enter an IP, comma-separated IPs, CIDR or range.");
+  if (raw.includes(",")) {
+    const addresses = raw.split(",").map((address) => address.trim());
+    if (addresses.length > MAX_NEIGHBOR_DEVICES) return invalid(`Limit of ${MAX_NEIGHBOR_DEVICES} devices per query.`);
+    if (addresses.some((address) => parseIpv4Address(address) === null)) {
+      return invalid("Use full IPv4 addresses separated by commas.");
+    }
+    return { hosts: new Set(addresses).size, private: addresses.every(isPrivateCidr), problem: null };
   }
-  return { hosts: info.hosts, problem: null };
+  const info = parseCidr(raw);
+  if (!info) return invalid(cidrProblem(raw) ?? "Enter a valid IPv4 address or range.");
+  if (info.hosts > MAX_NEIGHBOR_DEVICES) {
+    return invalid(`Limit of ${MAX_NEIGHBOR_DEVICES} devices per query. This range has ${info.hosts}.`);
+  }
+  return { hosts: info.hosts, private: info.private, problem: null };
+}
+
+function NeighborQueryFeedback({ scan, protocol }: { scan: CDPState; protocol: "CDP" | "LLDP" }) {
+  const partial = scan.status === "done" && !!scan.error;
+  const timeout = /no snmp response|timed? out|timeout/i.test(scan.error ?? "");
+  const hint = scan.status === "cancelled" && scan.scanned < scan.total
+    ? "Run the query again and let it finish to see the device response or timeout."
+    : timeout && scan.mode === "snmp"
+      ? `Check SNMPv2c, the read-only community and whether the switch permits UDP ${scan.port} from this computer.`
+      : scan.status === "done" && !scan.found && !partial && scan.mode === "snmp"
+        ? `SNMP responded with no ${protocol} entries. Check whether ${protocol} is enabled on the switch ports and the neighbor MIB is visible to this community.`
+        : null;
+  return <>
+    {scan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{scan.error}</div>}
+    {hint && <p className="hint-text"><Icon name="info" size={14} />{hint}</p>}
+  </>;
 }
 
 /** Neighbor rows arrive sorted by reporting device; group them so a range reads clearly. */
@@ -132,6 +156,7 @@ export default function Discovery({
   const [showCdp, setShowCdp] = useState(false);
   const [cdpDevice, setCdpDevice] = useState("");
   const [cdpCommunity, setCdpCommunity] = useState("public");
+  const [cdpTimeout, setCdpTimeout] = useState(NEIGHBOR_TIMEOUTS[0]);
   const [cdpMock, setCdpMock] = useState(false);
   const [cdpAuthorized, setCdpAuthorized] = useState(false);
   const [cdpAllowPublic, setCdpAllowPublic] = useState(false);
@@ -140,6 +165,7 @@ export default function Discovery({
   const [showLldp, setShowLldp] = useState(false);
   const [lldpDevice, setLldpDevice] = useState("");
   const [lldpCommunity, setLldpCommunity] = useState("public");
+  const [lldpTimeout, setLldpTimeout] = useState(NEIGHBOR_TIMEOUTS[0]);
   const [lldpMock, setLldpMock] = useState(false);
   const [lldpAuthorized, setLldpAuthorized] = useState(false);
   const [lldpAllowPublic, setLldpAllowPublic] = useState(false);
@@ -250,6 +276,8 @@ export default function Discovery({
   const lldpRunning = lldpScan?.status === "running";
   const cdpSpec = neighborSpec(cdpDevice);
   const lldpSpec = neighborSpec(lldpDevice);
+  const cdpReady = !busy && !cdpRunning && cdpAuthorized && !cdpSpec.problem && (cdpSpec.private || cdpAllowPublic);
+  const lldpReady = !busy && !lldpRunning && lldpAuthorized && !lldpSpec.problem && (lldpSpec.private || lldpAllowPublic);
   const cdpPct = cdpScan?.total ? Math.round((cdpScan.scanned / cdpScan.total) * 100) : 0;
   const lldpPct = lldpScan?.total ? Math.round((lldpScan.scanned / lldpScan.total) * 100) : 0;
   const cdpGroups = useMemo(() => groupByDevice(cdpNeighbors), [cdpNeighbors]);
@@ -332,11 +360,11 @@ export default function Discovery({
   };
 
   const startCdp = async () => {
-    if (cdpSpec.problem) { setError(cdpSpec.problem); return; }
+    if (!cdpReady) return;
     setBusy(true); setError(null);
     try {
       const s = await startCDP(cdpDevice.trim(), {
-        community: cdpCommunity.trim() || undefined, mock: cdpMock, allow_public: cdpAllowPublic,
+        community: cdpCommunity.trim() || undefined, mock: cdpMock, timeout: cdpTimeout, allow_public: cdpAllowPublic,
       });
       setCdpScan(s); setShowCdp(true);
       notify(`Querying CDP on ${s.device} · ${plural(s.total, "device")} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
@@ -355,11 +383,11 @@ export default function Discovery({
   };
 
   const startLldp = async () => {
-    if (lldpSpec.problem) { setError(lldpSpec.problem); return; }
+    if (!lldpReady) return;
     setBusy(true); setError(null);
     try {
       const s = await startLLDP(lldpDevice.trim(), {
-        community: lldpCommunity.trim() || undefined, mock: lldpMock, allow_public: lldpAllowPublic,
+        community: lldpCommunity.trim() || undefined, mock: lldpMock, timeout: lldpTimeout, allow_public: lldpAllowPublic,
       });
       setLldpScan(s); setShowLldp(true);
       notify(`Querying LLDP on ${s.device} · ${plural(s.total, "device")} · ${s.mode === "mock" ? "mock" : "SNMP"}`, "info");
@@ -610,6 +638,124 @@ export default function Discovery({
           <SweepHistory refreshKey={historyKey} highlightId={newScanId} busy={busy || running}
             notify={notify} onRerun={rerun} onLoadSettings={loadSettings} />
 
+          <div className="dis-results-head">
+            <h3><Icon name="grid" size={16} />Discovered hosts<span className="dis-count">{hosts.length}</span></h3>
+            <div className="dis-results-actions">
+              {selectedHosts.length > 0 && (
+                <button className="btn small success" onClick={() => addMany(selectedHosts)} disabled={busy}>
+                  <Icon name="plus" size={14} />Add selected ({selectedHosts.length})
+                </button>
+              )}
+              <button className="btn small ghost" onClick={() => addMany(newHosts)} disabled={busy || newHosts.length === 0}>
+                <Icon name="plus" size={14} />Add all new ({newHosts.length})
+              </button>
+              <button className="btn small ghost" onClick={() => exportCsv(hosts)} disabled={hosts.length === 0}>
+                <Icon name="download" size={14} />CSV
+              </button>
+              {confirmClear ? (
+                <>
+                  <button className="btn small danger" onClick={clearAll} disabled={busy}><Icon name="trash" size={14} />Confirm clear</button>
+                  <button className="btn small ghost" onClick={() => setConfirmClear(false)} disabled={busy}><Icon name="x" size={14} />Cancel</button>
+                </>
+              ) : (
+                <button className="btn small ghost" onClick={() => setConfirmClear(true)} disabled={busy || hosts.length === 0}>
+                  <Icon name="trash" size={14} />Clear list
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="dis-toolbar">
+            <label className="search dis-search">
+              <Icon name="search" size={16} />
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter by IP or hostname…" aria-label="Filter hosts" />
+            </label>
+            <button className={`chip ${hideMonitored ? "active" : ""}`} onClick={() => setHideMonitored((v) => !v)}>
+              <Icon name="eye-off" size={13} />Hide monitored
+            </button>
+            <div className="select-wrap">
+              <select value={sortBy} onChange={(e) => setSortBy(e.target.value as SortKey)} aria-label="Sort hosts">
+                <option value="ip">Sort: IP</option>
+                <option value="hostname">Sort: Hostname</option>
+                <option value="latency">Sort: Latency</option>
+              </select>
+              <span className="chev"><Icon name="chevron-down" size={16} /></span>
+            </div>
+          </div>
+
+          {hosts.length === 0 ? (
+            <div className="empty dis-empty">
+              <span className="e-ico"><Icon name="radar" size={22} /></span>
+              {running ? "Sweeping the range — live hosts will appear here as they reply." : "No hosts discovered yet. Enter a CIDR or range above and start a sweep."}
+            </div>
+          ) : (
+            <div className="dis-table" role="table" aria-label="Discovered hosts">
+              <div className="dis-row dis-head" role="row">
+                <span className="dis-cell dis-check">
+                  <input type="checkbox" checked={allSelected} onChange={toggleAll} aria-label="Select all new hosts" disabled={newVisible.length === 0} />
+                </span>
+                <span className="dis-cell dis-ip">IP address</span>
+                <span className="dis-cell dis-host">Hostname</span>
+                <span className="dis-cell dis-svc">Services / OS</span>
+                <span className="dis-cell dis-lat">Latency</span>
+                <span className="dis-cell dis-seen">Last seen</span>
+                <span className="dis-cell dis-state">State</span>
+                <span className="dis-cell dis-act">Actions</span>
+              </div>
+              <div className="dis-body">
+                {visible.map((h) => (
+                  <div key={h.ip} className={`dis-row ${h.monitored ? "monitored" : ""} ${selected.has(h.ip) ? "sel" : ""}`} role="row">
+                    <span className="dis-cell dis-check">
+                      {!h.monitored && <input type="checkbox" checked={selected.has(h.ip)} onChange={() => toggle(h.ip)} aria-label={`Select ${h.ip}`} />}
+                    </span>
+                    <span className="dis-cell dis-ip mono">{h.ip}</span>
+                    <span className="dis-cell dis-host" title={h.hostname || undefined}>{h.hostname || <span className="dis-none">—</span>}</span>
+                    <span className="dis-cell dis-svc">
+                      {h.open_ports && h.open_ports.length > 0 ? (
+                        <span className="dis-svc-wrap">
+                          <span className="dis-ports">
+                            {h.open_ports.slice(0, 4).map((p) => (
+                              <span key={`${p.protocol}-${p.port}`} className="dis-port"
+                                title={[p.product, p.version].filter(Boolean).join(" ") || p.service || `${p.port}/${p.protocol}`}>
+                                {portLabel(p)}
+                              </span>
+                            ))}
+                            {h.open_ports.length > 4 && <span className="dis-port more">+{h.open_ports.length - 4}</span>}
+                          </span>
+                          {h.os_guess && <span className="dis-os" title={h.os_guess}><Icon name="cpu" size={11} />{h.os_guess}</span>}
+                        </span>
+                      ) : h.deep_scanned_at ? (
+                        <span className="dis-none">No open ports</span>
+                      ) : (
+                        <span className="dis-none">—</span>
+                      )}
+                    </span>
+                    <span className="dis-cell dis-lat mono">{h.latency_ms != null ? `${h.latency_ms.toFixed(1)} ms` : "—"}</span>
+                    <span className="dis-cell dis-seen mono">{fmtTime(h.last_seen)}</span>
+                    <span className="dis-cell dis-state">
+                      {h.monitored
+                        ? <span className="badge up"><span className="bdot" />Monitored</span>
+                        : <span className="dis-new">New</span>}
+                    </span>
+                    <span className="dis-cell dis-act">
+                      {!h.monitored && (
+                        <button className="btn small ghost" onClick={() => addOne(h)} disabled={busy} title="Add as a ping target">
+                          <Icon name="plus" size={14} />Monitor
+                        </button>
+                      )}
+                      <button className="icon-btn dis-del" onClick={() => removeHost(h.ip)} aria-label={`Remove ${h.ip}`} title="Remove from results">
+                        <Icon name="trash" size={14} />
+                      </button>
+                    </span>
+                  </div>
+                ))}
+                {visible.length === 0 && (
+                  <div className="dis-no-match"><Icon name="search" size={16} />No hosts match your filter.</div>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="dis-deep">
             <div className="dis-deep-head">
               <span className="dis-deep-ico"><Icon name="crosshair" size={18} /></span>
@@ -732,7 +878,7 @@ export default function Discovery({
               <span className="dis-deep-ico cdp-ico"><Icon name="network" size={18} /></span>
               <div className="dis-deep-title">
                 <h3>CDP neighbors <span className="dis-deep-badge cdp-badge">Cisco</span></h3>
-                <p>Read the CDP cache of a device or range over SNMP (read-only)</p>
+                <p>Read CDP neighbors from switches over SNMPv2c</p>
               </div>
               <button className={`chip ${showCdp ? "active" : ""}`} onClick={() => setShowCdp((v) => !v)} aria-expanded={showCdp}>
                 <Icon name="sliders" size={13} />{showCdp ? "Hide options" : "Options"}
@@ -746,15 +892,15 @@ export default function Discovery({
 
               <div className="dis-deep-opts cdp-opts">
                 <div className="field">
-                  <label htmlFor="cdp-device">Device IP, CIDR or range</label>
+                  <label htmlFor="cdp-device">Device IPs, CIDR or range</label>
                   <input id="cdp-device" className="input" value={cdpDevice} onChange={(e) => setCdpDevice(e.target.value)}
-                    placeholder="10.0.0.1 · 10.0.0.0/26 · 10.0.0.1-10" spellCheck={false} disabled={cdpRunning}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !cdpRunning && cdpAuthorized) startCdp(); }} />
+                    placeholder="e.g. 10.0.0.1, 10.0.0.8" spellCheck={false} disabled={cdpRunning}
+                    onKeyDown={(e) => { if (e.key === "Enter" && cdpReady) void startCdp(); }} />
                   <p className="hint-text">
                     <Icon name={cdpSpec.problem ? "alert-triangle" : "info"} size={14} />
                     {cdpSpec.problem ?? `${addresses(cdpSpec.hosts ?? 0)} · up to ${MAX_NEIGHBOR_DEVICES} devices per query`}
                   </p>
-                  {!isPrivateCidr(cdpDevice) && (
+                  {!cdpSpec.private && (
                     <label className="dis-deep-auth">
                       <input type="checkbox" checked={cdpAllowPublic} onChange={(e) => setCdpAllowPublic(e.target.checked)} disabled={cdpRunning} />
                       Allow public range — I am authorized to query it
@@ -767,8 +913,14 @@ export default function Discovery({
                 <div className="field">
                   <label htmlFor="cdp-community">SNMP community</label>
                   <input id="cdp-community" className="input" value={cdpCommunity} onChange={(e) => setCdpCommunity(e.target.value)}
-                    placeholder="public" spellCheck={false} disabled={cdpRunning} />
+                    type="password" autoComplete="off" placeholder="public" spellCheck={false} disabled={cdpRunning} />
                 </div>
+                <label className="field">
+                  SNMP timeout per attempt
+                  <select className="input" value={cdpTimeout} onChange={(e) => setCdpTimeout(Number(e.target.value))} disabled={cdpRunning || cdpMock}>
+                    {NEIGHBOR_TIMEOUTS.map((seconds) => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+                  </select>
+                </label>
                 <label className="dis-deep-check"><input type="checkbox" checked={cdpMock} onChange={(e) => setCdpMock(e.target.checked)} disabled={cdpRunning} />Mock mode <span className="dis-flag">no device needed</span></label>
               </div>
             )}
@@ -778,7 +930,7 @@ export default function Discovery({
                 <div className="dis-progress-top">
                   <span className={`dis-status ${cdpScan.status}`}>
                     {cdpRunning && <span className="dis-radar" aria-hidden="true" />}
-                    <span className="dot" />{statusLabel(cdpScan.status)}
+                    <span className="dot" />{cdpScan.status === "done" && cdpScan.error ? "Partial" : statusLabel(cdpScan.status)}
                   </span>
                   <span className="dis-cidr-tag"><Icon name="network" size={13} />{cdpScan.device}</span>
                   <span className={`dis-mode ${cdpScan.mode}`}>{cdpScan.mode === "mock" ? "mock" : "snmp"}</span>
@@ -788,10 +940,10 @@ export default function Discovery({
                 </div>
                 <div className="dis-bar"><span style={{ width: `${cdpPct}%` }} /></div>
                 <div className="dis-progress-foot">
-                  <span>{cdpScan.scanned} / {cdpScan.total} devices queried</span>
+                  <span>{cdpScan.scanned} / {cdpScan.total} devices read successfully</span>
                   <span>{cdpPct}%</span>
                 </div>
-                {cdpScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{cdpScan.error}</div>}
+                <NeighborQueryFeedback scan={cdpScan} protocol="CDP" />
               </div>
             )}
 
@@ -803,7 +955,7 @@ export default function Discovery({
               {cdpRunning ? (
                 <button className="btn danger" onClick={cancelCdp}><Icon name="pause" size={16} />Cancel CDP query</button>
               ) : (
-                <button className="btn success" onClick={startCdp} disabled={busy || !cdpDevice.trim() || !cdpAuthorized || !!cdpSpec.problem}>
+                <button className="btn success" onClick={startCdp} disabled={!cdpReady}>
                   <Icon name="network" size={16} />Query CDP
                 </button>
               )}
@@ -896,7 +1048,7 @@ export default function Discovery({
               <span className="dis-deep-ico lldp-ico"><Icon name="network" size={18} /></span>
               <div className="dis-deep-title">
                 <h3>LLDP neighbors <span className="dis-deep-badge lldp-badge">802.1AB</span></h3>
-                <p>Read the LLDP remote table of a device or range over SNMP (read-only)</p>
+                <p>Read LLDP neighbors from switches over SNMPv2c</p>
               </div>
               <button className={`chip ${showLldp ? "active" : ""}`} onClick={() => setShowLldp((v) => !v)} aria-expanded={showLldp}>
                 <Icon name="sliders" size={13} />{showLldp ? "Hide options" : "Options"}
@@ -910,15 +1062,15 @@ export default function Discovery({
 
               <div className="dis-deep-opts lldp-opts">
                 <div className="field">
-                  <label htmlFor="lldp-device">Device IP, CIDR or range</label>
+                  <label htmlFor="lldp-device">Device IPs, CIDR or range</label>
                   <input id="lldp-device" className="input" value={lldpDevice} onChange={(e) => setLldpDevice(e.target.value)}
-                    placeholder="10.0.0.1 · 10.0.0.0/26 · 10.0.0.1-10" spellCheck={false} disabled={lldpRunning}
-                    onKeyDown={(e) => { if (e.key === "Enter" && !lldpRunning && lldpAuthorized) startLldp(); }} />
+                    placeholder="e.g. 10.0.0.1, 10.0.0.8" spellCheck={false} disabled={lldpRunning}
+                    onKeyDown={(e) => { if (e.key === "Enter" && lldpReady) void startLldp(); }} />
                   <p className="hint-text">
                     <Icon name={lldpSpec.problem ? "alert-triangle" : "info"} size={14} />
                     {lldpSpec.problem ?? `${addresses(lldpSpec.hosts ?? 0)} · up to ${MAX_NEIGHBOR_DEVICES} devices per query`}
                   </p>
-                  {!isPrivateCidr(lldpDevice) && (
+                  {!lldpSpec.private && (
                     <label className="dis-deep-auth">
                       <input type="checkbox" checked={lldpAllowPublic} onChange={(e) => setLldpAllowPublic(e.target.checked)} disabled={lldpRunning} />
                       Allow public range — I am authorized to query it
@@ -931,8 +1083,14 @@ export default function Discovery({
                 <div className="field">
                   <label htmlFor="lldp-community">SNMP community</label>
                   <input id="lldp-community" className="input" value={lldpCommunity} onChange={(e) => setLldpCommunity(e.target.value)}
-                    placeholder="public" spellCheck={false} disabled={lldpRunning} />
+                    type="password" autoComplete="off" placeholder="public" spellCheck={false} disabled={lldpRunning} />
                 </div>
+                <label className="field">
+                  SNMP timeout per attempt
+                  <select className="input" value={lldpTimeout} onChange={(e) => setLldpTimeout(Number(e.target.value))} disabled={lldpRunning || lldpMock}>
+                    {NEIGHBOR_TIMEOUTS.map((seconds) => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+                  </select>
+                </label>
                 <label className="dis-deep-check"><input type="checkbox" checked={lldpMock} onChange={(e) => setLldpMock(e.target.checked)} disabled={lldpRunning} />Mock mode <span className="dis-flag">no device needed</span></label>
               </div>
             )}
@@ -942,7 +1100,7 @@ export default function Discovery({
                 <div className="dis-progress-top">
                   <span className={`dis-status ${lldpScan.status}`}>
                     {lldpRunning && <span className="dis-radar" aria-hidden="true" />}
-                    <span className="dot" />{statusLabel(lldpScan.status)}
+                    <span className="dot" />{lldpScan.status === "done" && lldpScan.error ? "Partial" : statusLabel(lldpScan.status)}
                   </span>
                   <span className="dis-cidr-tag"><Icon name="network" size={13} />{lldpScan.device}</span>
                   <span className={`dis-mode ${lldpScan.mode}`}>{lldpScan.mode === "mock" ? "mock" : "snmp"}</span>
@@ -952,10 +1110,10 @@ export default function Discovery({
                 </div>
                 <div className="dis-bar"><span style={{ width: `${lldpPct}%` }} /></div>
                 <div className="dis-progress-foot">
-                  <span>{lldpScan.scanned} / {lldpScan.total} devices queried</span>
+                  <span>{lldpScan.scanned} / {lldpScan.total} devices read successfully</span>
                   <span>{lldpPct}%</span>
                 </div>
-                {lldpScan.error && <div className="dis-err"><Icon name="alert-triangle" size={14} />{lldpScan.error}</div>}
+                <NeighborQueryFeedback scan={lldpScan} protocol="LLDP" />
               </div>
             )}
 
@@ -967,7 +1125,7 @@ export default function Discovery({
               {lldpRunning ? (
                 <button className="btn danger" onClick={cancelLldp}><Icon name="pause" size={16} />Cancel LLDP query</button>
               ) : (
-                <button className="btn success" onClick={startLldp} disabled={busy || !lldpDevice.trim() || !lldpAuthorized || !!lldpSpec.problem}>
+                <button className="btn success" onClick={startLldp} disabled={!lldpReady}>
                   <Icon name="network" size={16} />Query LLDP
                 </button>
               )}
@@ -1054,124 +1212,6 @@ export default function Discovery({
               </div>
             )}
           </div>
-
-          <div className="dis-results-head">
-            <h3><Icon name="grid" size={16} />Discovered hosts<span className="dis-count">{hosts.length}</span></h3>
-            <div className="dis-results-actions">
-              {selectedHosts.length > 0 && (
-                <button className="btn small success" onClick={() => addMany(selectedHosts)} disabled={busy}>
-                  <Icon name="plus" size={14} />Add selected ({selectedHosts.length})
-                </button>
-              )}
-              <button className="btn small ghost" onClick={() => addMany(newHosts)} disabled={busy || newHosts.length === 0}>
-                <Icon name="plus" size={14} />Add all new ({newHosts.length})
-              </button>
-              <button className="btn small ghost" onClick={() => exportCsv(hosts)} disabled={hosts.length === 0}>
-                <Icon name="download" size={14} />CSV
-              </button>
-              {confirmClear ? (
-                <>
-                  <button className="btn small danger" onClick={clearAll} disabled={busy}><Icon name="trash" size={14} />Confirm clear</button>
-                  <button className="btn small ghost" onClick={() => setConfirmClear(false)} disabled={busy}><Icon name="x" size={14} />Cancel</button>
-                </>
-              ) : (
-                <button className="btn small ghost" onClick={() => setConfirmClear(true)} disabled={busy || hosts.length === 0}>
-                  <Icon name="trash" size={14} />Clear list
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="dis-toolbar">
-            <label className="search dis-search">
-              <Icon name="search" size={16} />
-              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter by IP or hostname…" aria-label="Filter hosts" />
-            </label>
-            <button className={`chip ${hideMonitored ? "active" : ""}`} onClick={() => setHideMonitored((v) => !v)}>
-              <Icon name="eye-off" size={13} />Hide monitored
-            </button>
-            <div className="select-wrap">
-              <select value={sortBy} onChange={(e) => setSortBy(e.target.value as SortKey)} aria-label="Sort hosts">
-                <option value="ip">Sort: IP</option>
-                <option value="hostname">Sort: Hostname</option>
-                <option value="latency">Sort: Latency</option>
-              </select>
-              <span className="chev"><Icon name="chevron-down" size={16} /></span>
-            </div>
-          </div>
-
-          {hosts.length === 0 ? (
-            <div className="empty dis-empty">
-              <span className="e-ico"><Icon name="radar" size={22} /></span>
-              {running ? "Sweeping the range — live hosts will appear here as they reply." : "No hosts discovered yet. Enter a CIDR or range above and start a sweep."}
-            </div>
-          ) : (
-            <div className="dis-table" role="table" aria-label="Discovered hosts">
-              <div className="dis-row dis-head" role="row">
-                <span className="dis-cell dis-check">
-                  <input type="checkbox" checked={allSelected} onChange={toggleAll} aria-label="Select all new hosts" disabled={newVisible.length === 0} />
-                </span>
-                <span className="dis-cell dis-ip">IP address</span>
-                <span className="dis-cell dis-host">Hostname</span>
-                <span className="dis-cell dis-svc">Services / OS</span>
-                <span className="dis-cell dis-lat">Latency</span>
-                <span className="dis-cell dis-seen">Last seen</span>
-                <span className="dis-cell dis-state">State</span>
-                <span className="dis-cell dis-act">Actions</span>
-              </div>
-              <div className="dis-body">
-                {visible.map((h) => (
-                  <div key={h.ip} className={`dis-row ${h.monitored ? "monitored" : ""} ${selected.has(h.ip) ? "sel" : ""}`} role="row">
-                    <span className="dis-cell dis-check">
-                      {!h.monitored && <input type="checkbox" checked={selected.has(h.ip)} onChange={() => toggle(h.ip)} aria-label={`Select ${h.ip}`} />}
-                    </span>
-                    <span className="dis-cell dis-ip mono">{h.ip}</span>
-                    <span className="dis-cell dis-host" title={h.hostname || undefined}>{h.hostname || <span className="dis-none">—</span>}</span>
-                    <span className="dis-cell dis-svc">
-                      {h.open_ports && h.open_ports.length > 0 ? (
-                        <span className="dis-svc-wrap">
-                          <span className="dis-ports">
-                            {h.open_ports.slice(0, 4).map((p) => (
-                              <span key={`${p.protocol}-${p.port}`} className="dis-port"
-                                title={[p.product, p.version].filter(Boolean).join(" ") || p.service || `${p.port}/${p.protocol}`}>
-                                {portLabel(p)}
-                              </span>
-                            ))}
-                            {h.open_ports.length > 4 && <span className="dis-port more">+{h.open_ports.length - 4}</span>}
-                          </span>
-                          {h.os_guess && <span className="dis-os" title={h.os_guess}><Icon name="cpu" size={11} />{h.os_guess}</span>}
-                        </span>
-                      ) : h.deep_scanned_at ? (
-                        <span className="dis-none">No open ports</span>
-                      ) : (
-                        <span className="dis-none">—</span>
-                      )}
-                    </span>
-                    <span className="dis-cell dis-lat mono">{h.latency_ms != null ? `${h.latency_ms.toFixed(1)} ms` : "—"}</span>
-                    <span className="dis-cell dis-seen mono">{fmtTime(h.last_seen)}</span>
-                    <span className="dis-cell dis-state">
-                      {h.monitored
-                        ? <span className="badge up"><span className="bdot" />Monitored</span>
-                        : <span className="dis-new">New</span>}
-                    </span>
-                    <span className="dis-cell dis-act">
-                      {!h.monitored && (
-                        <button className="btn small ghost" onClick={() => addOne(h)} disabled={busy} title="Add as a ping target">
-                          <Icon name="plus" size={14} />Monitor
-                        </button>
-                      )}
-                      <button className="icon-btn dis-del" onClick={() => removeHost(h.ip)} aria-label={`Remove ${h.ip}`} title="Remove from results">
-                        <Icon name="trash" size={14} />
-                      </button>
-                    </span>
-                  </div>
-                ))}
-                {visible.length === 0 && (
-                  <div className="dis-no-match"><Icon name="search" size={16} />No hosts match your filter.</div>
-                )}
-              </div>
-            </div>
-          )}
 
           <div ref={hypervisorRef} tabIndex={-1}>
             <Hypervisor notify={notify} onChanged={onChanged} />

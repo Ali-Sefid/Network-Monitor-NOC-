@@ -22,6 +22,26 @@ def temp_db(tmp_path, monkeypatch):
     discovery._cancel = None
 
 
+def test_neighbor_device_list_queries_only_the_named_addresses():
+    hosts, label = discovery.parse_neighbor_devices(
+        "192.168.200.116, 192.168.200.253, 192.168.200.116",
+        protocol="LLDP", limit=64, allow_public=False,
+    )
+    assert hosts == ["192.168.200.116", "192.168.200.253"]
+    assert label == "192.168.200.116, 192.168.200.253"
+
+
+@pytest.mark.parametrize(("spec", "error"), [
+    ("10.0.0.1, 8.8.8.8", "not a private range"),
+    ("10.0.0.1, 10.0.0.2/30", "full IPv4 addresses"),
+    ("10.0.0.1,", "full IPv4 addresses"),
+    (",".join(f"10.0.0.{i}" for i in range(1, 66)), "cap at 64"),
+])
+def test_neighbor_device_list_preserves_validation(spec, error):
+    with pytest.raises(ValueError, match=error):
+        discovery.parse_neighbor_devices(spec, protocol="CDP", limit=64, allow_public=False)
+
+
 def test_parse_network_slash24():
     hosts = discovery.parse_network("192.168.1.0/24")
     assert len(hosts) == 254

@@ -36,7 +36,7 @@ import time
 
 from . import database as db
 from .config import settings
-from .discovery import parse_network, spec_is_private, spec_label
+from .discovery import parse_neighbor_devices
 
 log = logging.getLogger("lldp")
 
@@ -355,17 +355,9 @@ async def start_lldp_scan(device: str, *, community: str | None = None,
     global _state, _task, _cancel
     if _state and _state["status"] == "running":
         raise RuntimeError("An LLDP query is already running — cancel it first.")
-    spec = (device or "").strip()
-    hosts = parse_network(spec)
-    label = spec_label(spec)
-    if len(hosts) > MAX_DEVICES:
-        raise ValueError(
-            f"{label} covers {len(hosts)} devices. LLDP queries cap at {MAX_DEVICES} devices "
-            "per run — narrow the range or query it in batches.")
-    if not allow_public and not spec_is_private(spec):
-        raise ValueError(
-            f"{label} is not a private range. Only query devices you manage — tick "
-            "'allow public range' if you are authorized to query it.")
+    hosts, label = parse_neighbor_devices(
+        device, protocol="LLDP", limit=MAX_DEVICES, allow_public=allow_public,
+    )
     timeout = max(5, min(int(timeout), 120))
     _cancel = asyncio.Event()
     _state = {

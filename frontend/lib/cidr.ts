@@ -30,7 +30,18 @@ const PRIVATE_BLOCKS: Array<[string, number]> = [
 ];
 
 const toInt = (ip: string) => ip.split(".").reduce((n, o) => n * 256 + Number(o), 0);
-const fromInt = (n: number) => `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+export const formatIpv4 = (n: number) => `${(n >>> 24) & 255}.${(n >>> 16) & 255}.${(n >>> 8) & 255}.${n & 255}`;
+
+export function parseIpv4Block(raw: string): { start: number; size: number; prefix: number } | null {
+  const m = raw.trim().match(CIDR_RE);
+  if (!m) return null;
+  const parts = m.slice(1, 5).map(Number);
+  const prefix = m[5] === undefined ? 32 : Number(m[5]);
+  if (parts.some(part => part > 255) || prefix > 32) return null;
+  const size = 2 ** (32 - prefix);
+  const address = parts.reduce((value, part) => value * 256 + part, 0);
+  return { start: Math.floor(address / size) * size, size, prefix };
+}
 
 const BLOCKS = PRIVATE_BLOCKS.map(([ip, bits]) => ({
   base: toInt(ip),
@@ -45,6 +56,11 @@ function octets(ip: string): number[] | null {
   if (!m) return null;
   const o = m.slice(1).map(Number);
   return o.some((x) => x > 255) ? null : o;
+}
+
+export function parseIpv4Address(raw: string): number | null {
+  const parts = octets(raw.trim());
+  return parts ? parts.reduce((value, part) => value * 256 + part, 0) : null;
 }
 
 // A start-end range: full end address (192.168.200.1-192.168.200.10) or a
@@ -82,18 +98,13 @@ export function parseCidr(raw: string): CidrInfo | null {
     for (let n = r.start; n <= r.end; n++) {
       if (!isPrivateInt(n)) { priv = false; break; }
     }
-    return { network: `${fromInt(r.start)}-${fromInt(r.end)}`, hosts, private: priv };
+    return { network: `${formatIpv4(r.start)}-${formatIpv4(r.end)}`, hosts, private: priv };
   }
-  const m = v.match(CIDR_RE);
-  if (!m) return null;
-  const octets = m.slice(1, 5).map(Number);
-  const bits = m[5] === undefined ? 32 : Number(m[5]);
-  if (octets.some((o) => o > 255) || bits > 32) return null;
-  const size = 2 ** (32 - bits);
-  if (size > MAX_HOSTS) return null;
-  const base = Math.floor(octets.reduce((n, o) => n * 256 + o, 0) / size) * size;
+  const block = parseIpv4Block(v);
+  if (!block || block.size > MAX_HOSTS) return null;
+  const { start: base, size, prefix: bits } = block;
   return {
-    network: `${fromInt(base)}/${bits}`,
+    network: `${formatIpv4(base)}/${bits}`,
     hosts: bits >= 31 ? size : size - 2,
     private: BLOCKS.some((b) => b.bits <= bits && ((base & b.mask) >>> 0) === b.base),
   };
@@ -136,14 +147,8 @@ export function containsAddress(spec: string, ip: string): boolean {
     const r = rangeBounds(v);
     return !!r && n >= r.start && n <= r.end;
   }
-  const m = v.match(CIDR_RE);
-  if (!m) return false;
-  const oct = m.slice(1, 5).map(Number);
-  const bits = m[5] === undefined ? 32 : Number(m[5]);
-  if (oct.some((x) => x > 255) || bits > 32) return false;
-  const size = 2 ** (32 - bits);
-  const net = Math.floor(oct.reduce((a, b) => a * 256 + b, 0) / size) * size;
-  return n >= net && n < net + size;
+  const block = parseIpv4Block(v);
+  return !!block && n >= block.start && n < block.start + block.size;
 }
 
 // Malformed input reads as private so the opt-in stays hidden and the backend

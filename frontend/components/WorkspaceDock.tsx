@@ -2,7 +2,7 @@ import Link from "next/link";
 import Icon from "@/components/Icon";
 import { toolPages, type ToolPage } from "@/lib/tool-pages";
 
-const tools = ["discover", "topology", "reports", "manage", "settings", "notifications", "war-room"] as const satisfies readonly ToolPage[];
+const tools = ["discover", "topology", "reports", "network-tools", "manage", "settings", "notifications", "war-room", "profile"] as const satisfies readonly ToolPage[];
 
 export default function WorkspaceDock({ tool, onDashboardClick }: { tool?: ToolPage; onDashboardClick?: () => void }) {
   const destinations = [
