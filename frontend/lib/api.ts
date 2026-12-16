@@ -203,8 +203,8 @@ export interface Alert {
   notification_muted?: number;
 }
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, { cache: "no-store" });
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, { cache: "no-store", signal });
   if (!res.ok) throw new Error(`API ${path} -> ${res.status}`);
   return res.json() as Promise<T>;
 }
@@ -947,6 +947,20 @@ export interface TopoLink {
 }
 
 export interface TopoGraph { nodes: TopoNode[]; links: TopoLink[]; revision?: number }
+
+export type ReplayPortStatus = "up" | "down" | "unknown";
+export interface ReplayPort { key: string; role: string; status: ReplayPortStatus }
+export interface ReplayTarget { name: string; address: string; status: TopoStatus; ports: ReplayPort[] }
+
+export type ReplayEvent = { ts: number; target: string } & (
+  | { type: "target"; status: TopoStatus }
+  | { type: "port"; port: string; role: string; status: ReplayPortStatus }
+  | { type: "alert"; kind: string; message: string }
+);
+
+export interface IncidentReplay { start: number; end: number; targets: ReplayTarget[]; events: ReplayEvent[] }
+export const fetchIncidentReplay = (signal: AbortSignal) =>
+  get<IncidentReplay>("/api/topology/replay", signal);
 
 export interface TopologyBaseline { id: number; name: string; created_at: number }
 export interface TopologyChange {

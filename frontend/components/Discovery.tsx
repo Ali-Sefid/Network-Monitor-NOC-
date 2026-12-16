@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/components/Icon";
+import DeviceFinder from "@/components/DeviceFinder";
 import Hypervisor from "@/components/Hypervisor";
 import IloDiscovery from "@/components/IloDiscovery";
 import SavedRanges from "@/components/SavedRanges";
@@ -634,6 +635,8 @@ export default function Discovery({
               )}
             </div>
           )}
+
+          <DeviceFinder range={cidr} hosts={hosts} cdp={cdpNeighbors} lldp={lldpNeighbors} graph={mapGraph} />
 
           <SweepHistory refreshKey={historyKey} highlightId={newScanId} busy={busy || running}
             notify={notify} onRerun={rerun} onLoadSettings={loadSettings} />

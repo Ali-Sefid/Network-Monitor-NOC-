@@ -9,6 +9,13 @@ def port_key(port: str) -> str:
     return _short_port(port.strip()).casefold()
 
 
+def port_oper_code(interface: dict) -> int | None:
+    if "oper_code" in interface:
+        return interface["oper_code"]
+    status = interface.get("oper_status")
+    return 1 if status == "up" else 2 if status == "down" else None
+
+
 def inventory(device: str) -> list[dict]:
     rows: dict[str, dict] = {}
 

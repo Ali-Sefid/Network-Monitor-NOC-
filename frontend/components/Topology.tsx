@@ -6,10 +6,11 @@ import DeviceInventoryPanel from "@/components/DeviceInventoryPanel";
 import TopologyBaselines from "@/components/TopologyBaselines";
 import SwitchPortInventory from "@/components/SwitchPortInventory";
 import HandoverReport from "@/components/HandoverReport";
+import { ReplayEvents, ReplayTimeline, replayBindings, replayFrame, useTopologyReplay } from "@/components/TopologyReplay";
 import type { Notify } from "@/components/Toast";
 import {
   autoTopology, clearTopology, fetchTopology, saveTopology,
-  type Target, type TopoGraph, type TopoLink, type TopoLinkKind, type TopoNode, type TopoNodeType,
+  type ReplayEvent, type Target, type TopoGraph, type TopoLink, type TopoLinkKind, type TopoNode, type TopoNodeType,
 } from "@/lib/api";
 import {
   DEFAULT_CONTROLS, LINK_COLOR, LINK_KINDS, LINK_LABEL, NODE_ICON, NODE_LABEL, NODE_TYPES,
@@ -100,6 +101,8 @@ export default function Topology({
   const [addType, setAddType] = useState<TopoNodeType>("router");
   const [confirmClear, setConfirmClear] = useState(false);
   const [includeDiscovered, setIncludeDiscovered] = useState(false);
+  const [replaying, setReplaying] = useState(false);
+  const playback = useTopologyReplay(open && replaying);
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
@@ -108,6 +111,7 @@ export default function Topology({
   viewRef.current = view;
   const graphRef = useRef(graph);
   graphRef.current = graph;
+  const liveView = useRef(view);
 
   const fit = useCallback((g: TopoGraph) => {
     const el = wrapRef.current;
@@ -178,7 +182,7 @@ export default function Topology({
         else if (addOpen) setAddOpen(false);
         else if (sel) setSel(null);
       }
-      if ((e.key === "Delete" || e.key === "Backspace") && sel) {
+      if (!replaying && (e.key === "Delete" || e.key === "Backspace") && sel) {
         const el = document.activeElement;
         if (el && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA")) return;
         e.preventDefault();
@@ -188,7 +192,7 @@ export default function Topology({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, onClose, linkFrom, addOpen, sel]);
+  }, [open, onClose, linkFrom, addOpen, sel, replaying]);
 
   const zoomAt = useCallback((px: number, py: number, factor: number) => {
     setView((v) => {
@@ -218,13 +222,44 @@ export default function Topology({
     return () => el.removeEventListener("wheel", onWheel);
   }, [open, loaded, zoomAt]);
 
-  const byId = useMemo(() => new Map(graph.nodes.map((n) => [n.id, n])), [graph.nodes]);
+  const frame = useMemo(() => replayFrame(playback.data, playback.at), [playback.data, playback.at]);
+  const bindings = useMemo(() => replayBindings(graph.nodes, playback.data?.targets ?? []), [graph.nodes, playback.data]);
+  const mappedTargets = useMemo(() => new Set(bindings.values()), [bindings]);
+  const nodes = useMemo(() => replaying ? graph.nodes.map(node => ({
+    ...node, status: frame.get(bindings.get(node.id) ?? "")?.status ?? ("unknown" as const), latency_ms: null,
+  })) : graph.nodes, [graph.nodes, replaying, frame, bindings]);
+  const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const selNode = sel?.kind === "node" ? byId.get(sel.id) ?? null : null;
   const nodeMeta = useMemo(() => provenance(selNode?.meta), [selNode]);
   const selLink = sel?.kind === "link" ? graph.links.find((l) => l.id === sel.id) ?? null : null;
-  const upCount = graph.nodes.filter((n) => n.status === "up").length;
-  const downCount = graph.nodes.filter((n) => n.status === "down").length;
-  const pausedCount = graph.nodes.filter((n) => n.status === "paused").length;
+  const upCount = nodes.filter((n) => n.status === "up").length;
+  const downCount = nodes.filter((n) => n.status === "down").length;
+  const pausedCount = nodes.filter((n) => n.status === "paused").length;
+  const replayReady = Boolean(playback.data);
+
+  useEffect(() => {
+    if (replaying && loaded) fit(graphRef.current);
+  }, [replaying, replayReady, loaded, fit]);
+
+  const toggleReplay = () => {
+    setSel(null);
+    setLinkFrom(null);
+    setAddOpen(false);
+    setMode("select");
+    if (replaying) setView(liveView.current);
+    else liveView.current = view;
+    setReplaying(!replaying);
+  };
+
+  const jumpToEvent = (event: ReplayEvent) => {
+    playback.seek(event.ts);
+    const node = nodes.find(item => bindings.get(item.id) === event.target);
+    setSel(node ? { kind: "node", id: node.id } : null);
+    const canvas = wrapRef.current;
+    if (!node || !canvas) return;
+    const { width, height } = canvas.getBoundingClientRect();
+    setView(current => ({ ...current, x: width / 2 - node.x * current.k, y: height / 2 - node.y * current.k }));
+  };
 
   const zoomBy = (factor: number) => {
     const el = wrapRef.current;
@@ -272,6 +307,7 @@ export default function Topology({
   const onNodeDown = (e: RPointerEvent, n: TopoNode) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    if (replaying) { setSel({ kind: "node", id: n.id }); return; }
     capture(e);
     dragRef.current = { kind: "node", id: n.id, sx: e.clientX, sy: e.clientY, ox: n.x, oy: n.y, moved: false };
   };
@@ -415,15 +451,15 @@ export default function Topology({
   const fromNode = linkFrom ? byId.get(linkFrom) : null;
 
   return (
-    <div className="topo workspace-topology" role="region" aria-label="Topology map">
+    <div className={`topo workspace-topology${replaying ? " replaying" : ""}`} role="region" aria-label="Topology map">
       <div className="topo-bg" aria-hidden="true"><span className="tb b1" /><span className="tb b2" /><span className="tb b3" /></div>
 
       <header className="topo-top">
         <div className="topo-brand">
           <span className="topo-orb"><Icon name="share-2" size={20} strokeWidth={2} /></span>
           <div>
-            <div className="topo-title">Topology map</div>
-            <div className="topo-sub">Drag devices · connect links · live health</div>
+            <div className="topo-title">{replaying ? "Incident Replay" : "Topology map"}</div>
+            <div className="topo-sub">{replaying ? "Recorded monitoring history" : "Drag devices · connect links · live health"}</div>
           </div>
         </div>
         <div className="topo-stats">
@@ -445,12 +481,16 @@ export default function Topology({
             <span className="topo-fit-help" id="topo-fit-help" role="tooltip">Fit all devices on screen</span>
           </span>
         </div>
-        <button className={`btn small ${dirty ? "success" : "ghost"}`} onClick={doSave} disabled={busy || !dirty}>
+        {!replaying && <button className={`btn small ${dirty ? "success" : "ghost"}`} onClick={doSave} disabled={busy || !dirty}>
           <Icon name="save" size={15} />{dirty ? "Save changes" : "Saved"}
+        </button>}
+        <button className={`btn small ${replaying ? "" : "ghost"}`} onClick={toggleReplay} disabled={!loaded || busy}>
+          <Icon name="clock" size={15} />{replaying ? "Back to live map" : "Incident Replay"}
         </button>
         <button className="btn small ghost topo-exit" onClick={onClose}><Icon name="x" size={15} />Dashboard</button>
       </header>
 
+      {replaying && <ReplayTimeline playback={playback} onJump={jumpToEvent} />}
       <div className="topo-main">
         <div className="topo-canvas" ref={wrapRef}>
           <svg
@@ -481,7 +521,7 @@ export default function Topology({
                 const a = byId.get(l.source), b = byId.get(l.target);
                 if (!a || !b) return null;
                 const geo = linkGeometry(a, b, controls.curve);
-                const col = linkColor(l, graph.nodes, controls.colorMode);
+                const col = linkColor(l, [a, b], replaying ? "status" : controls.colorMode);
                 const down = a.status === "down" || b.status === "down";
                 const paused = a.status === "paused" || b.status === "paused";
                 const isSel = sel?.kind === "link" && sel.id === l.id;
@@ -489,15 +529,15 @@ export default function Topology({
                 return (
                   <g key={l.id} className={`topo-link ${isSel ? "sel" : ""}`}>
                     <path d={geo.d} fill="none" stroke={col} strokeWidth={controls.linkWidth} strokeOpacity={down ? 0.35 : 0.6} strokeLinecap="round" strokeDasharray={down ? "5 6" : undefined} />
-                    {controls.traffic && !down && !paused && (
+                    {!replaying && controls.traffic && !down && !paused && (
                       <path className="topo-flow" d={geo.d} fill="none" stroke={col} strokeWidth={Math.max(2, controls.linkWidth)} strokeLinecap="round" strokeDasharray="2 12" />
                     )}
                     {isSel && <path d={geo.d} fill="none" stroke="var(--ink)" strokeWidth={controls.linkWidth + 3} strokeOpacity={0.25} strokeLinecap="round" />}
-                    <path
+                    {!replaying && <path
                       className="topo-link-hit" d={geo.d} fill="none" stroke="transparent" strokeWidth={Math.max(16, controls.linkWidth + 12)}
                       onPointerDown={(e) => e.stopPropagation()}
                       onClick={(e) => { e.stopPropagation(); setSel({ kind: "link", id: l.id }); setAddOpen(false); }}
-                    />
+                    />}
                     {lbl && controls.showLabels && (
                       <text className="topo-link-label" x={geo.lx} y={geo.ly - 7} fill={col} fontSize={11} textAnchor="middle">{lbl}</text>
                     )}
@@ -509,9 +549,10 @@ export default function Topology({
                 <path d={`M ${fromNode.x} ${fromNode.y} L ${cursor.x} ${cursor.y}`} fill="none" stroke={TYPE_COLOR[fromNode.type]} strokeWidth={2} strokeDasharray="4 6" strokeOpacity={0.8} strokeLinecap="round" />
               )}
 
-              {graph.nodes.map((n) => {
-                const col = nodeColor(n, controls.colorMode);
+              {nodes.map((n) => {
+                const col = nodeColor(n, replaying ? "status" : controls.colorMode);
                 const st = STATUS_COLOR[n.status || "unknown"];
+                const downPorts = replaying ? frame.get(bindings.get(n.id) ?? "")?.ports.filter(port => port.status === "down") : undefined;
                 const isSel = sel?.kind === "node" && sel.id === n.id;
                 const isFrom = linkFrom === n.id;
                 const labelY = 30 * s + 15;
@@ -525,7 +566,12 @@ export default function Topology({
                         <Icon name={NODE_ICON[n.type]} size={26} strokeWidth={1.8} />
                       </g>
                       <circle cx={20} cy={-20} r={6} fill={st} stroke="var(--bg-0)" strokeWidth={2} />
-                      {n.status === "up" && <circle className="topo-pulse" cx={20} cy={-20} r={6} fill="none" stroke={st} strokeWidth={2} />}
+                      {!replaying && n.status === "up" && <circle className="topo-pulse" cx={20} cy={-20} r={6} fill="none" stroke={st} strokeWidth={2} />}
+                      {!!downPorts?.length && <g className="replay-port-badge" transform="translate(-22 -22)">
+                        <title>{downPorts.map(port => `${port.role} · ${port.key} down`).join(", ")}</title>
+                        <circle r={10} fill={STATUS_COLOR.down} stroke="var(--surface)" strokeWidth={2} />
+                        <text textAnchor="middle" dominantBaseline="central" fill="#fff" fontSize={10} fontWeight={700}>{downPorts.length}</text>
+                      </g>}
                     </g>
                     {controls.showLabels && (
                       <>
@@ -539,7 +585,7 @@ export default function Topology({
             </g>
           </svg>
 
-          <div className="topo-tools">
+          {!replaying && <div className="topo-tools">
             <div className="topo-seg">
               <button className={mode === "select" ? "on" : ""} onClick={() => { setMode("select"); setLinkFrom(null); }} title="Select & drag"><Icon name="move" size={15} />Select</button>
               <button className={mode === "connect" ? "on" : ""} onClick={() => { setMode("connect"); setSel(null); }} title="Connect two devices"><Icon name="link" size={15} />Connect</button>
@@ -572,12 +618,12 @@ export default function Topology({
                 </div>
               )}
             </div>
-          </div>
+          </div>}
 
           {mode === "connect" && (
             <div className="topo-hint linking"><Icon name="link" size={14} />{linkFrom ? "Now click the destination device" : "Click a source device to start a link"}</div>
           )}
-          {mode === "select" && graph.nodes.length > 0 && (
+          {!replaying && mode === "select" && graph.nodes.length > 0 && (
             <div className="topo-hint"><Icon name="move" size={14} />Drag devices to arrange · scroll to zoom · drag the background to pan</div>
           )}
 
@@ -585,12 +631,14 @@ export default function Topology({
             <div className="topo-empty">
               <span className="te-ico"><Icon name="share-2" size={26} /></span>
               <h3>Your map is empty</h3>
-              <p>Auto-build a starter topology from your monitored targets, then drag and connect to match your network.</p>
-              <button className="btn" onClick={doAuto} disabled={busy}><Icon name="zap" size={16} />Build from {targets.length} target{targets.length === 1 ? "" : "s"}</button>
+              <p>{replaying ? "Incident events are available in the event list." : "Auto-build a starter topology from your monitored targets, then drag and connect to match your network."}</p>
+              {!replaying && <button className="btn" onClick={doAuto} disabled={busy}><Icon name="zap" size={16} />Build from {targets.length} target{targets.length === 1 ? "" : "s"}</button>}
             </div>
           )}
         </div>
 
+        {replaying ? <ReplayEvents data={playback.data} at={playback.at} mappedTargets={mappedTargets} onJump={jumpToEvent}
+          selected={selNode ? { label: selNode.label, reading: frame.get(bindings.get(selNode.id) ?? "") } : null} /> :
         <aside className="topo-side">
           <section className="ts-sec">
             <div className="ts-head"><Icon name="layers" size={15} />Layout</div>
@@ -741,7 +789,7 @@ export default function Topology({
               {LINK_KINDS.map((k) => <span key={k} className="ts-leg"><span className="ts-leg-line" style={{ background: LINK_COLOR[k] }} />{LINK_LABEL[k]}</span>)}
             </div>
           </section>
-        </aside>
+        </aside>}
       </div>
     </div>
   );

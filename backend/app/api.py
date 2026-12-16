@@ -21,6 +21,7 @@ from . import bandwidth
 from . import cdp
 from . import discovery
 from . import ilo
+from . import incident_replay
 from . import lldp
 from . import nmap_scan
 from . import notifications
@@ -1105,6 +1106,11 @@ def _topology_result(graph: dict) -> dict:
 def get_topology():
     with _topology_lock:
         return _topology_result(topology.get_graph())
+
+
+@router.get("/topology/replay")
+def get_incident_replay():
+    return incident_replay.last_hour()
 
 
 @router.put("/topology")
