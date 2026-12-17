@@ -1,7 +1,7 @@
 "use client";
 
 import MonitoringProfiles from "./MonitoringProfiles";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   createTarget, deleteTarget, fetchSettings, inspectIloCertificate, restoreTarget, updateSettings, updateTarget,
   SNMP_AUTH_PROTOCOLS, SNMP_PRIV_PROTOCOLS, SNMP_PROTOCOLS,
@@ -89,11 +89,51 @@ function snmpProblem(f: TargetInput, stored?: Target): string | null {
   return null;
 }
 
+function TargetFormFrame({ target, busy, onClose, dialogRef, nameRef, children }: {
+  target: string | null;
+  busy: boolean;
+  onClose: () => void;
+  dialogRef: RefObject<HTMLDialogElement | null>;
+  nameRef: RefObject<HTMLInputElement | null>;
+  children: ReactNode;
+}) {
+  const isEditing = target !== null;
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current;
+    if (!isEditing || !dialog) return;
+    dialog.showModal();
+    nameRef.current?.focus({ preventScroll: true });
+    return () => dialog.close();
+  }, [isEditing, dialogRef, nameRef]);
+
+  if (!isEditing) return children;
+
+  return (
+    <dialog ref={dialogRef} className="target-edit-dialog" aria-labelledby="target-edit-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}>
+      <header className="modal-head">
+        <div className="mh-left">
+          <span className="mh-ico"><Icon name="pencil" size={18} /></span>
+          <h2 id="target-edit-title">Edit target: {target}</h2>
+        </div>
+        <button type="button" className="icon-btn" onClick={onClose} disabled={busy} aria-label="Close target editor">
+          <Icon name="x" size={18} />
+        </button>
+      </header>
+      {children}
+    </dialog>
+  );
+}
+
 export default function TargetManager({
-  open, onClose, targets, onChanged, onRetarget, notify, editTarget,
-}: { open: boolean; onClose: () => void; targets: Target[]; onChanged: () => void;
-     onRetarget: (oldName: string, newName?: string) => void; notify: Notify; editTarget?: string | null }) {
-  const [tab, setTab] = useState<"targets" | "settings">("targets");
+  open, targets, onChanged, onRetarget, notify, editTarget, section,
+}: { open: boolean; targets: Target[]; onChanged: () => void;
+     onRetarget: (oldName: string, newName?: string) => void; notify: Notify; editTarget?: string | null; section: "targets" | "settings" }) {
+  const tab = section;
   const [form, setForm] = useState<TargetInput>(BLANK);
   const [submitted, setSubmitted] = useState(false);
   const [editing, setEditing] = useState<string | null>(null);
@@ -106,7 +146,7 @@ export default function TargetManager({
   const [certificateBusy, setCertificateBusy] = useState(false);
   const [certificateError, setCertificateError] = useState<string | null>(null);
   const certificateRequest = useRef(0);
-  const formRef = useRef<HTMLFormElement>(null);
+  const editorDialogRef = useRef<HTMLDialogElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
 
   const loadSettings = () => {
@@ -122,24 +162,22 @@ export default function TargetManager({
 
   useEffect(() => {
     if (open) {
-      setTab("targets");
       setError(null);
-      const target = editTarget ? targets.find((t) => t.name === editTarget) : undefined;
-      if (target) startEdit(target);
     }
     else {
       certificateRequest.current += 1;
       setForm(BLANK); setEditing(null); setConfirmDelete(null); setError(null); setSubmitted(false);
       setCertificate(null); setCertificateError(null); setCertificateBusy(false);
     }
-  }, [open, editTarget]);
+  }, [open]);
 
+  const requestedTarget = editTarget && targets.some(target => target.name === editTarget) ? editTarget : null;
   useEffect(() => {
-    if (editing && tab === "targets") {
-      formRef.current?.scrollIntoView({ block: "start" });
-      nameRef.current?.focus({ preventScroll: true });
+    if (open && tab === "targets" && requestedTarget) {
+      const target = targets.find(item => item.name === requestedTarget);
+      if (target) startEdit(target);
     }
-  }, [editing, tab]);
+  }, [open, tab, requestedTarget]);
 
   useEffect(() => {
     certificateRequest.current += 1;
@@ -180,6 +218,7 @@ export default function TargetManager({
 
   const startEdit = (t: Target) => {
     setSubmitted(false);
+    setConfirmDelete(null);
     setEditing(t.name);
     setForm({
       name: t.name, type: t.type, address: t.address,
@@ -193,6 +232,16 @@ export default function TargetManager({
       kind: t.kind, moid: t.moid, instance_uuid: t.instance_uuid,
       hypervisor: t.hypervisor, vm_name: t.vm_name,
     });
+    setError(null);
+  };
+
+  const closeEditor = () => {
+    certificateRequest.current += 1;
+    editorDialogRef.current?.close();
+    setEditing(null);
+    setConfirmDelete(null);
+    setForm(BLANK);
+    setSubmitted(false);
     setError(null);
   };
 
@@ -236,7 +285,7 @@ export default function TargetManager({
         notify(`Updated “${payload.name}”`);
       }
       else { await createTarget(payload); notify(`Added “${payload.name}”`); }
-      setForm(BLANK); setEditing(null); setSubmitted(false);
+      closeEditor();
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Save failed");
@@ -249,7 +298,7 @@ export default function TargetManager({
       await deleteTarget(name);
       onRetarget(name);
       setConfirmDelete(null);
-      if (editing === name) { setEditing(null); setForm(BLANK); setSubmitted(false); }
+      if (editing === name) closeEditor();
       onChanged();
       // The server keeps the deleted row and its samples, alerts and uptime hours for a
       // short while, so Restore gives the device back with its chart — no credentials have
@@ -287,29 +336,19 @@ export default function TargetManager({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Manage monitor">
+    <div className="workspace-page">
+      <div className="modal">
         <div className="modal-head">
           <div className="mh-left">
             <span className="mh-ico"><Icon name="sliders" size={19} /></span>
             <div>
-              <h2>Manage monitor</h2>
-              <div className="mh-sub">Targets and collection settings — applied live</div>
+              <h2>{tab === "settings" ? "Monitoring settings" : "Targets"}</h2>
+              <div className="mh-sub">{tab === "settings" ? "Collection and alert defaults" : "Configure devices and services"}</div>
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" size={18} /></button>
         </div>
 
-        <div className="tabs">
-          <button className={`tab ${tab === "targets" ? "active" : ""}`} onClick={() => setTab("targets")}>
-            <Icon name="grid" size={16} /> Targets
-          </button>
-          <button className={`tab ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")}>
-            <Icon name="sliders" size={16} /> Settings
-          </button>
-        </div>
-
-        {error && <div className="error-banner"><Icon name="alert-triangle" size={18} />{error}</div>}
+        {!editing && error && <div className="error-banner" role="alert"><Icon name="alert-triangle" size={18} />{error}</div>}
 
         {tab === "targets" && (
           <div className="modal-body">
@@ -323,9 +362,17 @@ export default function TargetManager({
                     <span className="addr">{t.type} · {t.address || "local host"}</span>
                   </div>
                   <div className="mgr-actions">
-                    <button className="btn small ghost" onClick={() => startEdit(t)}><Icon name="pencil" size={14} />Edit</button>
+                    <button className="btn small ghost" disabled={busy && !editing} onClick={(event) => {
+                      event.currentTarget.focus({ preventScroll: true });
+                      startEdit(t);
+                    }}><Icon name="pencil" size={14} />Edit</button>
                     {confirmDelete === t.name ? (
-                      <button className="btn small danger" disabled={busy} onClick={() => remove(t.name)}><Icon name="trash" size={14} />Confirm?</button>
+                      <>
+                        <button className="btn small danger" disabled={busy} onClick={() => remove(t.name)}><Icon name="trash" size={14} />Confirm?</button>
+                        <button className="btn small ghost" disabled={busy} onClick={() => setConfirmDelete(null)} aria-label={`Cancel removing ${t.name}`}>
+                          <Icon name="x" size={14} />
+                        </button>
+                      </>
                     ) : (
                       <button className="btn small ghost" onClick={() => setConfirmDelete(t.name)} aria-label={`Delete ${t.name}`}><Icon name="trash" size={14} /></button>
                     )}
@@ -337,8 +384,9 @@ export default function TargetManager({
               )}
             </div>
 
-            <form ref={formRef} className="mgr-form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
-              <h3><span className="f-ico"><Icon name={editing ? "pencil" : "plus"} size={16} /></span>{editing ? `Edit: ${editing}` : "Add target"}</h3>
+            <TargetFormFrame target={editing} busy={busy} onClose={closeEditor} dialogRef={editorDialogRef} nameRef={nameRef}>
+            <form className="mgr-form" noValidate onSubmit={(event) => { event.preventDefault(); void save(); }}>
+              {!editing && <h3><span className="f-ico"><Icon name="plus" size={16} /></span>Add target</h3>}
               <div className="field">
                 <label htmlFor="tm-name">Name</label>
                 <input id="tm-name" ref={nameRef} className="input" value={form.name} onChange={(e) => set({ name: e.target.value })} placeholder="e.g. Office router" />
@@ -642,19 +690,26 @@ export default function TargetManager({
                 </div>
               )}
               {submitted && problem && <p className="form-problem" role="alert"><Icon name="alert-triangle" size={14} />{problem}</p>}
+              {editing && error && <p className="form-problem" role="alert"><Icon name="alert-triangle" size={14} />{error}</p>}
               <div className="form-actions">
                 <button type="submit" className="btn" disabled={busy}>
                   <Icon name={editing ? "check" : "plus"} size={16} />{editing ? "Save changes" : "Add target"}
                 </button>
-                {editing && <button type="button" className="btn ghost" onClick={() => { setEditing(null); setForm(BLANK); setSubmitted(false); setError(null); }}>Cancel</button>}
+                {editing && <button type="button" className="btn ghost" disabled={busy} onClick={closeEditor}>Cancel</button>}
                 {editing && isHv && form.kind === "vm" && (
                   <button type="button" className={`btn ${confirmDelete === editing ? "danger" : "ghost"}`} disabled={busy}
                     onClick={() => confirmDelete === editing ? void remove(editing) : setConfirmDelete(editing)}>
                     <Icon name="trash" size={14} />{confirmDelete === editing ? "Confirm stop monitoring" : "Stop monitoring VM"}
                   </button>
                 )}
+                {editing && isHv && form.kind === "vm" && confirmDelete === editing && (
+                  <button type="button" className="btn ghost" disabled={busy} onClick={() => setConfirmDelete(null)} aria-label="Cancel stopping VM monitoring">
+                    <Icon name="x" size={16} />
+                  </button>
+                )}
               </div>
             </form>
+            </TargetFormFrame>
           </div>
         )}
 

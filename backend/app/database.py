@@ -60,6 +60,31 @@ CREATE TABLE IF NOT EXISTS monitoring_pauses (
     PRIMARY KEY (target, ts)
 );
 
+CREATE TABLE IF NOT EXISTS census_snapshots (
+    scope TEXT PRIMARY KEY, imported_at REAL NOT NULL, leases TEXT NOT NULL, previous TEXT
+);
+CREATE TABLE IF NOT EXISTS census_owners (
+    scope TEXT NOT NULL, mac TEXT NOT NULL, owner TEXT NOT NULL, PRIMARY KEY(scope, mac)
+);
+CREATE TABLE IF NOT EXISTS census_seen (
+    scope TEXT NOT NULL, mac TEXT NOT NULL, first_seen REAL NOT NULL, PRIMARY KEY(scope, mac)
+);
+CREATE TABLE IF NOT EXISTS neighbor_capture (
+    id INTEGER PRIMARY KEY CHECK(id=1), captured_at REAL NOT NULL, neighbors TEXT NOT NULL, moves TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS service_catalog (
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    owner TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS service_dependencies (
+    service_id INTEGER NOT NULL, target TEXT NOT NULL, PRIMARY KEY(service_id, target)
+);
+CREATE INDEX IF NOT EXISTS idx_service_dependencies_target ON service_dependencies(target);
+CREATE TRIGGER IF NOT EXISTS rename_service_dependency AFTER UPDATE OF name ON targets BEGIN
+    UPDATE OR IGNORE service_dependencies SET target=NEW.name WHERE target=OLD.name;
+    DELETE FROM service_dependencies WHERE target=OLD.name AND OLD.name<>NEW.name;
+END;
+
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
@@ -103,6 +128,7 @@ CREATE TABLE IF NOT EXISTS alerts (
     notification_muted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(active);
+CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts);
 
 CREATE TABLE IF NOT EXISTS maintenance_windows (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,6 +211,7 @@ CREATE TABLE IF NOT EXISTS cdp_neighbors (
     version         TEXT NOT NULL DEFAULT '',
     capabilities    TEXT NOT NULL DEFAULT '[]',
     seen_at         REAL NOT NULL,
+    is_mock         INTEGER NOT NULL DEFAULT 0,
     UNIQUE(device, local_port, neighbor_device, neighbor_port)
 );
 CREATE INDEX IF NOT EXISTS idx_cdp_device ON cdp_neighbors(device);
@@ -207,6 +234,7 @@ CREATE TABLE IF NOT EXISTS lldp_neighbors (
     sys_desc        TEXT NOT NULL DEFAULT '',
     capabilities    TEXT NOT NULL DEFAULT '[]',
     seen_at         REAL NOT NULL,
+    is_mock         INTEGER NOT NULL DEFAULT 0,
     UNIQUE(device, local_port, neighbor_device, neighbor_port)
 );
 CREATE INDEX IF NOT EXISTS idx_lldp_device ON lldp_neighbors(device);
@@ -237,6 +265,10 @@ def get_conn():
 def init_db() -> None:
     with get_conn() as conn:
         conn.executescript(SCHEMA)
+        for table in ("cdp_neighbors", "lldp_neighbors"):
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            if "is_mock" not in columns:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN is_mock INTEGER NOT NULL DEFAULT 0")
         watch_cols = {row[1] for row in conn.execute("PRAGMA table_info(watched_ports)")}
         if "role" not in watch_cols:
             conn.execute("ALTER TABLE watched_ports ADD COLUMN role TEXT NOT NULL DEFAULT 'Uplink'")
@@ -1166,7 +1198,7 @@ def restore_discovered_hosts(hosts: list[dict]) -> int:
 
 # --- CDP neighbors (read-only SNMP cache of a device's directly-connected peers) ---
 
-def replace_cdp_neighbors(device: str, neighbors: list[dict]) -> None:
+def replace_cdp_neighbors(device: str, neighbors: list[dict], *, mock: bool = False) -> None:
     """Store a fresh CDP cache snapshot for one device (replace, not accumulate)."""
     now = time.time()
     with get_conn() as conn:
@@ -1174,10 +1206,10 @@ def replace_cdp_neighbors(device: str, neighbors: list[dict]) -> None:
         for n in neighbors:
             conn.execute(
                 "INSERT INTO cdp_neighbors(device, local_port, neighbor_device, neighbor_port, "
-                "neighbor_ip, platform, version, capabilities, seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                "neighbor_ip, platform, version, capabilities, seen_at, is_mock) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (device, n.get("local_port", ""), n.get("neighbor_device", ""),
                  n.get("neighbor_port", ""), n.get("neighbor_ip"), n.get("platform", ""),
-                 n.get("version", ""), json.dumps(n.get("capabilities", [])), now),
+                 n.get("version", ""), json.dumps(n.get("capabilities", [])), now, mock),
             )
 
 
@@ -1228,10 +1260,10 @@ def restore_cdp_neighbors(neighbors: list[dict]) -> int:
                 continue
             cur = conn.execute(
                 "INSERT OR IGNORE INTO cdp_neighbors(device, local_port, neighbor_device, neighbor_port, "
-                "neighbor_ip, platform, version, capabilities, seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                "neighbor_ip, platform, version, capabilities, seen_at, is_mock) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (device, local_port, name, str(n.get("neighbor_port") or ""), n.get("neighbor_ip"),
                  str(n.get("platform") or ""), str(n.get("version") or ""),
-                 json.dumps(n.get("capabilities") or []), n.get("seen_at") or time.time()),
+                 json.dumps(n.get("capabilities") or []), n.get("seen_at") or time.time(), bool(n.get("is_mock"))),
             )
             restored += cur.rowcount
     return restored
@@ -1239,7 +1271,7 @@ def restore_cdp_neighbors(neighbors: list[dict]) -> int:
 
 # --- LLDP neighbors (read-only SNMP cache of a device's directly-connected peers) ---
 
-def replace_lldp_neighbors(device: str, neighbors: list[dict]) -> None:
+def replace_lldp_neighbors(device: str, neighbors: list[dict], *, mock: bool = False) -> None:
     """Store a fresh LLDP remote-table snapshot for one device (replace, not accumulate)."""
     now = time.time()
     with get_conn() as conn:
@@ -1247,10 +1279,10 @@ def replace_lldp_neighbors(device: str, neighbors: list[dict]) -> None:
         for n in neighbors:
             conn.execute(
                 "INSERT INTO lldp_neighbors(device, local_port, neighbor_device, neighbor_port, "
-                "neighbor_ip, chassis_id, sys_desc, capabilities, seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                "neighbor_ip, chassis_id, sys_desc, capabilities, seen_at, is_mock) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (device, n.get("local_port", ""), n.get("neighbor_device", ""),
                  n.get("neighbor_port", ""), n.get("neighbor_ip"), n.get("chassis_id", ""),
-                 n.get("sys_desc", ""), json.dumps(n.get("capabilities", [])), now),
+                 n.get("sys_desc", ""), json.dumps(n.get("capabilities", [])), now, mock),
             )
 
 
@@ -1288,10 +1320,10 @@ def restore_lldp_neighbors(neighbors: list[dict]) -> int:
                 continue
             cur = conn.execute(
                 "INSERT OR IGNORE INTO lldp_neighbors(device, local_port, neighbor_device, neighbor_port, "
-                "neighbor_ip, chassis_id, sys_desc, capabilities, seen_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                "neighbor_ip, chassis_id, sys_desc, capabilities, seen_at, is_mock) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (device, local_port, name, str(n.get("neighbor_port") or ""), n.get("neighbor_ip"),
                  str(n.get("chassis_id") or ""), str(n.get("sys_desc") or ""),
-                 json.dumps(n.get("capabilities") or []), n.get("seen_at") or time.time()),
+                 json.dumps(n.get("capabilities") or []), n.get("seen_at") or time.time(), bool(n.get("is_mock"))),
             )
             restored += cur.rowcount
     return restored

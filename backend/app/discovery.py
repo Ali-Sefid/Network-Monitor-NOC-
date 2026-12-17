@@ -129,6 +129,39 @@ def spec_is_private(cidr: str) -> bool:
     return ipaddress.ip_network(cidr, strict=False).is_private
 
 
+def parse_neighbor_devices(
+    spec: str, *, protocol: str, limit: int, allow_public: bool,
+) -> tuple[list[str], str]:
+    """Resolve neighbor-query targets without expanding a list into a range."""
+    spec = spec.strip()
+    if "," in spec:
+        addresses = spec.split(",")
+        if len(addresses) > limit:
+            raise ValueError(f"{protocol} queries cap at {limit} devices per run.")
+        try:
+            ips = [ipaddress.IPv4Address(address.strip()) for address in addresses]
+        except ValueError as exc:
+            raise ValueError("Use full IPv4 addresses in a comma-separated device list.") from exc
+        hosts = list(dict.fromkeys(str(ip) for ip in ips))
+        label = ", ".join(hosts) if len(hosts) <= 3 else f"{len(hosts)} selected devices"
+        private = allow_public or all(ip.is_private for ip in ips)
+    else:
+        hosts = parse_network(spec)
+        label = spec_label(spec)
+        if len(hosts) > limit:
+            raise ValueError(
+                f"{label} covers {len(hosts)} devices. {protocol} queries cap at {limit} devices "
+                "per run — narrow the range or query it in batches."
+            )
+        private = allow_public or spec_is_private(spec)
+    if not private:
+        raise ValueError(
+            f"{label} is not a private range. Only query devices you manage — tick "
+            "'allow public range' if you are authorized to query it."
+        )
+    return hosts, label
+
+
 def spec_contains(cidr: str, ip: str) -> bool:
     """Whether an address falls inside the CIDR or range."""
     cidr = (cidr or "").strip()

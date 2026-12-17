@@ -28,3 +28,20 @@ def test_tci_subscription_requires_balance_date_and_can_be_archived(tmp_path, mo
     with db.get_conn() as conn:
         conn.execute("INSERT INTO isp_subscriptions VALUES(?,?)", ("legacy", '{"name":"Old TCI","provider":"TCI"}'))
     assert next(row for row in client.get(url).json() if row["id"] == "legacy")["category"] == "internet"
+
+
+def test_manual_subscription_details_and_pin_for_each_category(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "db_path", str(tmp_path / "calendar.db"))
+    db.init_db()
+    client = TestClient(app)
+    url = "/api/calendar/entries"
+    for category in ("internet", "vpn", "internal"):
+        payload = {"name": category, "category": category, "provider": "TCI" if category == "internet" else "Vendor",
+                   "starts_on": "2026-12-01", "expires_on": "2027-01-15", "notes": "Renew annually"}
+        assert client.post(url, json={**payload, "starts_on": "2027-01-16"}).status_code == 422
+        response = client.post(url, json=payload)
+        assert response.status_code == 201
+        row = response.json()
+        pin_url = f"{url}/{row['id']}/pin"
+        assert client.patch(pin_url, json={"pinned": True}).json() == {**row, "pinned": True}
+        assert client.patch(pin_url, json={"pinned": False}).json() == row

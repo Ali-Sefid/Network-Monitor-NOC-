@@ -58,9 +58,9 @@ function SecretInput({ id, value, set, placeholder, onChange }: {
 }
 
 export default function Notifications({
-  open, onClose, notify, browser,
+  open, notify, browser,
 }: {
-  open: boolean; onClose: () => void; notify: Notify;
+  open: boolean; notify: Notify;
   browser: { enabled: boolean; setEnabled: (v: boolean) => void; permission: NotifPermission; requestPermission: () => Promise<NotifPermission> };
 }) {
   const [config, setConfig] = useState<NotificationConfig | null>(null);
@@ -94,13 +94,6 @@ export default function Notifications({
     const id = setInterval(() => load(false), POLL_MS);
     return () => clearInterval(id);
   }, [open, load]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -236,8 +229,8 @@ export default function Notifications({
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal nt-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Notifications">
+    <div className="workspace-page">
+      <div className="modal nt-modal">
         <div className="modal-head">
           <div className="mh-left">
             <span className="mh-ico nt-mh-ico"><Icon name="bell-ring" size={19} /></span>
@@ -246,7 +239,6 @@ export default function Notifications({
               <div className="mh-sub">Alert delivery — reach yourself on every channel</div>
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" size={18} /></button>
         </div>
 
         <div className="modal-body">

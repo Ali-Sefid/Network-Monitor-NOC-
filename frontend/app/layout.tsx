@@ -1,30 +1,28 @@
 import type { Metadata, Viewport } from "next";
+import { SyncTheme } from "@/components/ThemeSettings";
+import { THEME_KEY } from "@/lib/theme";
 import "./globals.css";
+import "./corbel.css";
 
 export const metadata: Metadata = {
   title: "Network Monitor — Aurora NOC",
-  description: "Live network & host monitoring dashboard with a glassmorphic NOC interface.",
+  description: "Live network monitoring, device inventory, and incident tracking in Aurora NOC.",
+  other: { "page-type": "software", "site-kind": "software" },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#04060f",
   width: "device-width",
   initialScale: 1,
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" data-type="software" suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: `try { if (localStorage.getItem(${JSON.stringify(THEME_KEY)}) === "aurora") document.documentElement.dataset.theme = "aurora"; } catch {}` }} />
+      </head>
       <body>
-        <div className="aurora" aria-hidden="true">
-          <div className="blob b1" />
-          <div className="blob b2" />
-          <div className="blob b3" />
-          <div className="blob b4" />
-          <div className="grid" />
-          <div className="grain" />
-          <div className="vignette" />
-        </div>
+        <SyncTheme />
         {children}
       </body>
     </html>

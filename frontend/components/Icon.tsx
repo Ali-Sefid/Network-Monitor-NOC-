@@ -1,7 +1,7 @@
 import type { ReactNode, SVGProps } from "react";
 
 export type IconName =
-  | "activity" | "server" | "globe" | "radio" | "cpu" | "bell" | "sliders"
+  | "home" | "activity" | "server" | "globe" | "radio" | "cpu" | "bell" | "sliders"
   | "plus" | "pencil" | "trash" | "x" | "search" | "chevron-down" | "check"
   | "check-circle" | "alert-triangle" | "arrow-right" | "clock" | "grid"
   | "arrow-up" | "arrow-down" | "refresh" | "info" | "undo" | "shield-check"
@@ -9,9 +9,13 @@ export type IconName =
   | "send" | "mail" | "link" | "hash" | "message-circle" | "bell-ring" | "power" | "key"
   | "radar" | "share-2" | "shuffle" | "save" | "image" | "braces" | "move" | "zoom-in" | "zoom-out"
   | "crosshair" | "layers" | "git-branch" | "router" | "switch" | "shield" | "cloud" | "wifi" | "box"
-  | "eye" | "eye-off";
+  | "eye" | "eye-off" | "menu" | "calculator" | "user";
 
 const P: Record<IconName, ReactNode> = {
+  user: <><circle cx="12" cy="8" r="3.5" /><path d="M5 21v-2a7 5 0 0 1 14 0v2" /></>,
+  calculator: <><rect x="5" y="2.5" width="14" height="19" rx="3" /><path d="M8.5 7h7M9 11h.01M15 11h.01M9 14.5h.01M15 14.5h.01M9 18h.01M15 18h.01" /></>,
+  home: <path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2Z" />,
+  menu: <path d="M4 6h16M4 12h16M4 18h16" />,
   activity: <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
   server: <><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01" /></>,
   globe: <><circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a15 15 0 0 1 0 18 15 15 0 0 1 0-18Z" /></>,

@@ -29,7 +29,7 @@ function GlassTooltip({ active, payload, label, unit }: TipProps) {
   );
 }
 
-const HUES = { latency: "#22d3ee", cpu: "#34d399", mem: "#a78bfa", temperature: "#fbbf24", power: "#22d3ee" };
+const HUES = { latency: "var(--chart-primary)", cpu: "var(--chart-cpu)", mem: "var(--chart-secondary)", temperature: "var(--chart-temperature)", power: "var(--chart-primary)" };
 
 export default function HistoryChart({ samples, type }: { samples: Sample[]; type: TargetType }) {
   if (samples.length === 0) {
@@ -91,20 +91,20 @@ export default function HistoryChart({ samples, type }: { samples: Sample[]; typ
                 <stop offset="100%" stopColor={HUES.power} stopOpacity={0} />
               </linearGradient>
             </defs>
-            <CartesianGrid stroke="rgba(255,255,255,0.06)" strokeDasharray="4 6" vertical={false} />
-            <XAxis dataKey="time" tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={44} dy={8} />
-            {isIlo && <YAxis yAxisId="temperature" tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} unit="°C" width={46} domain={[0, "auto"]} />}
-            {isIlo && <YAxis yAxisId="power" orientation="right" tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} unit="W" width={52} domain={[0, "auto"]} />}
-            {!isIlo && <YAxis tick={{ fill: "#97a3c7", fontSize: 11 }} axisLine={false} tickLine={false} unit={unit} width={46}
+            <CartesianGrid stroke="var(--stroke-2)" strokeDasharray="4 6" vertical={false} />
+            <XAxis dataKey="time" tick={{ fill: "var(--muted)", fontSize: 11 }} axisLine={false} tickLine={false} minTickGap={44} dy={8} />
+            {isIlo && <YAxis yAxisId="temperature" tick={{ fill: "var(--muted)", fontSize: 11 }} axisLine={false} tickLine={false} unit="°C" width={46} domain={[0, "auto"]} />}
+            {isIlo && <YAxis yAxisId="power" orientation="right" tick={{ fill: "var(--muted)", fontSize: 11 }} axisLine={false} tickLine={false} unit="W" width={52} domain={[0, "auto"]} />}
+            {!isIlo && <YAxis tick={{ fill: "var(--muted)", fontSize: 11 }} axisLine={false} tickLine={false} unit={unit} width={46}
               domain={isHost ? [0, 100] : [0, "auto"]} />}
-            <Tooltip content={<GlassTooltip unit={unit} />} cursor={{ stroke: "rgba(255,255,255,0.18)", strokeWidth: 1 }} />
+            <Tooltip content={<GlassTooltip unit={unit} />} cursor={{ stroke: "var(--stroke)", strokeWidth: 1 }} />
             {/* Flat children: recharts 2.15's memoized child scan drops graphical
                 items wrapped in a Fragment when another chart renders in the same pass. */}
-            {isHost && <Area type="monotone" dataKey="cpu" name="CPU" stroke={HUES.cpu} fill="url(#gCpu)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
-            {isHost && <Area type="monotone" dataKey="mem" name="Memory" stroke={HUES.mem} fill="url(#gMem)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
-            {isIlo && <Area yAxisId="temperature" type="monotone" dataKey="temperature" name="Max temperature" stroke={HUES.temperature} fill="url(#gTemp)" strokeWidth={2.2} dot={gaps || data.length === 1 ? { r: 2 } : false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
-            {isIlo && <Area yAxisId="power" type="monotone" dataKey="power" name="Power draw" stroke={HUES.power} fill="url(#gPower)" strokeWidth={2.2} dot={gaps || data.length === 1 ? { r: 2 } : false} activeDot={{ r: 4, strokeWidth: 2, stroke: "#04060f" }} />}
-            {!isHost && !isIlo && <Area type="monotone" dataKey="latency" name="Latency" stroke={HUES.latency} fill="url(#gLat)" strokeWidth={2.4} dot={false} activeDot={{ r: 4.5, strokeWidth: 2, stroke: "#04060f" }} />}
+            {isHost && <Area type="monotone" dataKey="cpu" name="CPU" stroke={HUES.cpu} fill="url(#gCpu)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--bg-0)" }} />}
+            {isHost && <Area type="monotone" dataKey="mem" name="Memory" stroke={HUES.mem} fill="url(#gMem)" strokeWidth={2.2} dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--bg-0)" }} />}
+            {isIlo && <Area yAxisId="temperature" type="monotone" dataKey="temperature" name="Max temperature" stroke={HUES.temperature} fill="url(#gTemp)" strokeWidth={2.2} dot={gaps || data.length === 1 ? { r: 2 } : false} activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--bg-0)" }} />}
+            {isIlo && <Area yAxisId="power" type="monotone" dataKey="power" name="Power draw" stroke={HUES.power} fill="url(#gPower)" strokeWidth={2.2} dot={gaps || data.length === 1 ? { r: 2 } : false} activeDot={{ r: 4, strokeWidth: 2, stroke: "var(--bg-0)" }} />}
+            {!isHost && !isIlo && <Area type="monotone" dataKey="latency" name="Latency" stroke={HUES.latency} fill="url(#gLat)" strokeWidth={2.4} dot={false} activeDot={{ r: 4.5, strokeWidth: 2, stroke: "var(--bg-0)" }} />}
           </AreaChart>
         </ResponsiveContainer>
       </div>

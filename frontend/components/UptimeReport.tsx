@@ -32,15 +32,21 @@ function fmtPct(p: number | null): string {
 
 interface Cell { pct: number | null; samples: number; t: number }
 
-function buildCells(hours: UptimeHour[]): Cell[] {
-  if (hours.length <= MAX_CELLS) return hours.map((h) => ({ pct: h.pct, samples: h.samples, t: h.t }));
-  const size = Math.ceil(hours.length / MAX_CELLS);
+function buildCells(hours: UptimeHour[], windowHours: number, generatedAt: number): Cell[] {
+  const hourSeconds = 3600;
+  const start = (Math.floor(generatedAt / hourSeconds) - windowHours + 1) * hourSeconds;
+  const recorded = new Map(hours.map(hour => [hour.t, hour]));
+  const timeline = Array.from({ length: windowHours }, (_, index) => {
+    const t = start + index * hourSeconds;
+    return recorded.get(t) ?? { t, samples: 0, pct: null };
+  });
+  const size = Math.ceil(windowHours / MAX_CELLS);
   const cells: Cell[] = [];
-  for (let i = 0; i < hours.length; i += size) {
-    const grp = hours.slice(i, i + size).filter((h) => h.samples > 0);
+  for (let i = 0; i < timeline.length; i += size) {
+    const grp = timeline.slice(i, i + size).filter((h) => h.samples > 0);
     const samples = grp.reduce((s, h) => s + h.samples, 0);
     const weighted = grp.reduce((s, h) => s + (h.pct ?? 0) * h.samples, 0);
-    cells.push({ pct: samples ? weighted / samples : null, samples, t: hours[i].t });
+    cells.push({ pct: samples ? weighted / samples : null, samples, t: timeline[i].t });
   }
   return cells;
 }
@@ -53,7 +59,7 @@ function cellSpan(hours: number): string {
 }
 
 function cellClass(pct: number | null, sla: number): string {
-  if (pct == null) return "empty";
+  if (pct == null) return "missing";
   if (pct >= sla) return "met";
   if (pct >= sla - 5) return "warn";
   return "bad";
@@ -76,8 +82,10 @@ function exportCsv(report: Report) {
   download(`uptime-${report.hours}h-${new Date().toISOString().slice(0, 10)}.csv`, lines.join("\n"), "text/csv;charset=utf-8");
 }
 
-function TargetRow({ t, sla }: { t: TargetUptime; sla: number }) {
-  const cells = useMemo(() => buildCells(t.hours), [t.hours]);
+function TargetRow({ t, sla, windowHours, generatedAt }: {
+  t: TargetUptime; sla: number; windowHours: number; generatedAt: number;
+}) {
+  const cells = useMemo(() => buildCells(t.hours, windowHours, generatedAt), [t.hours, windowHours, generatedAt]);
   const met = t.sla_met;
   const hasData = t.uptime_pct != null;
   const fill = t.uptime_pct ?? 0;
@@ -114,7 +122,7 @@ function TargetRow({ t, sla }: { t: TargetUptime; sla: number }) {
   );
 }
 
-export default function UptimeReport({ open, onClose }: { open: boolean; onClose: () => void }) {
+export default function UptimeReport({ open }: { open: boolean; }) {
   const [hours, setHours] = useState(24);
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -146,13 +154,6 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
     return () => clearInterval(id);
   }, [open, load]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const sla = report?.sla_target_pct ?? 99.9;
@@ -160,8 +161,8 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
   const windowLabel = WINDOWS.find((w) => w.hours === hours)?.label ?? `${hours}h`;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal up-modal" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true" aria-label="Uptime and SLA report">
+    <div className="workspace-page">
+      <div className="modal up-modal">
         <div className="modal-head">
           <div className="mh-left">
             <span className="mh-ico up-mh-ico"><Icon name="report" size={19} /></span>
@@ -170,14 +171,13 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
               <div className="mh-sub">Availability rolled up hourly · last {windowLabel}</div>
             </div>
           </div>
-          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" size={18} /></button>
         </div>
 
         <div className="modal-body">
           <div className="up-toolbar">
-            <div className="seg" role="group" aria-label="Reporting window">
+            <div className="fleet-segments" role="group" aria-label="Reporting window">
               {WINDOWS.map((w) => (
-                <button key={w.hours} className={hours === w.hours ? "active" : ""}
+                <button key={w.hours} type="button" aria-pressed={hours === w.hours}
                   onClick={() => { if (w.hours !== hours) { setReport(null); setError(null); setHours(w.hours); } }}>{w.label}</button>
               ))}
             </div>
@@ -203,25 +203,21 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
             <>
               <div className="up-fleet">
                 <div className="up-kpi k-uptime">
-                  <span className="k-glow" />
                   <div className="k-label"><Icon name="activity" size={15} />Fleet uptime</div>
                   <div className="k-n">{fmtPct(report.fleet.uptime_pct)}<small>%</small></div>
                   <div className="k-foot">{report.fleet.samples.toLocaleString()} samples · {windowLabel}</div>
                 </div>
                 <div className="up-kpi k-sla">
-                  <span className="k-glow" />
                   <div className="k-label"><Icon name="shield-check" size={15} />Meeting SLA</div>
                   <div className="k-n">{report.fleet.meeting_sla}<small>/{report.fleet.total}</small></div>
                   <div className="k-foot">targets at ≥ {sla}%</div>
                 </div>
                 <div className="up-kpi k-down">
-                  <span className="k-glow" />
                   <div className="k-label"><Icon name="clock" size={15} />Total downtime</div>
                   <div className="k-n">{fmtDuration(report.fleet.downtime_seconds)}</div>
                   <div className="k-foot">across all targets</div>
                 </div>
                 <div className="up-kpi k-out">
-                  <span className="k-glow" />
                   <div className="k-label"><Icon name="alert-triangle" size={15} />Outages</div>
                   <div className="k-n">{totalOutages}</div>
                   <div className="k-foot">up → down transitions</div>
@@ -232,12 +228,12 @@ export default function UptimeReport({ open, onClose }: { open: boolean; onClose
                 <span className="li"><span className="sw met" />Met SLA</span>
                 <span className="li"><span className="sw warn" />Within 5% of SLA</span>
                 <span className="li"><span className="sw bad" />Breached</span>
-                <span className="li"><span className="sw empty" />No data yet</span>
+                <span className="li"><span className="sw missing" />No data yet</span>
                 <span className="li up-legend-note"><Icon name="info" size={13} />Each cell ≈ {cellSpan(report.hours)}; history accrues as the monitor runs.</span>
               </div>
 
               <div className="up-list">
-                {report.targets.map((t) => <TargetRow key={t.name} t={t} sla={sla} />)}
+                {report.targets.map((t) => <TargetRow key={t.name} t={t} sla={sla} windowHours={report.hours} generatedAt={report.generated_at} />)}
                 {report.targets.length === 0 && (
                   <div className="empty"><span className="e-ico"><Icon name="report" size={22} /></span>No targets to report on — add some in Manage.</div>
                 )}

@@ -2,7 +2,7 @@
 import json
 
 from . import bandwidth, database as db, notifications
-from .ports import port_key
+from .ports import port_key, port_oper_code
 
 DEFAULT_PORT = {"utilization": 85, "mbps": 100, "duration": 600}
 
@@ -51,7 +51,7 @@ def evaluate_ports(name, watches, policy, interval, active):
         port = watch["port"]
         iface = interfaces.get(port, {})
         label = f"{watch['role']} · {iface.get('name') or port}"
-        code = iface.get("oper_code") if "oper_code" in iface else {"up": 1, "down": 2}.get(iface.get("oper_status"))
+        code = port_oper_code(iface)
         if code in (1, 2, 7):
             transition(name, port, "link", code != 1, f"{name} · {label} link down", active, label)
         if not watch["traffic_alerts"]:

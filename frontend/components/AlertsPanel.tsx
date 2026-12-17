@@ -1,8 +1,10 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
-import { acknowledgeAlert, createMaintenance, endMaintenance, fetchMaintenance, type Alert, type MaintenanceWindow, type Target } from "@/lib/api";
+import { createMaintenance, endMaintenance, fetchMaintenance, type Alert, type MaintenanceWindow, type Target } from "@/lib/api";
 import Icon, { type IconName } from "@/components/Icon";
+
+const NEW_ALERT_MS = 60 * 60 * 1000;
 
 function fmt(ts: number): string {
   return new Date(ts * 1000).toLocaleString([], {
@@ -17,36 +19,49 @@ function kindIcon(kind: string): IconName {
   return "bell";
 }
 
-export default function AlertsPanel({ active, recent, targets, onChanged }: {
-  active: Alert[]; recent: Alert[]; targets: Target[]; onChanged: () => Promise<void>;
+export default function AlertsPanel({ active, recent, targets, onRead }: {
+  active: Alert[]; recent: Alert[]; targets: Target[]; onRead: (alerts: Alert[]) => void;
 }) {
   const [view, setView] = useState<"active" | "recent" | "maintenance">("active");
-  const [ack, setAck] = useState<number | null>(null);
-  const [operator, setOperator] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [now, setNow] = useState(Date.now);
   const items = view === "active" ? active : recent;
 
-  async function confirm(event: FormEvent, id: number) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      await acknowledgeAlert(id, operator);
-      await onChanged();
-      setAck(null);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not acknowledge the alert.");
-    } finally {
-      setBusy(false);
-    }
-  }
+  useEffect(() => {
+    if (view === "maintenance" || !items.length) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const refresh = () => {
+      const current = Date.now();
+      setNow(current);
+      let nextChange = Infinity;
+      for (const { ts } of items) {
+        const raised = ts * 1000;
+        const expires = raised + NEW_ALERT_MS;
+        if (raised > current) nextChange = Math.min(nextChange, raised);
+        else if (expires > current) nextChange = Math.min(nextChange, expires);
+      }
+      if (Number.isFinite(nextChange)) {
+        timer = setTimeout(refresh, Math.min(NEW_ALERT_MS, Math.ceil(nextChange - current)));
+      }
+    };
+    refresh();
+    return () => clearTimeout(timer);
+  }, [items, view]);
+
+  useEffect(() => {
+    if (view === "maintenance") return;
+    const markVisible = () => {
+      if (document.visibilityState === "visible") onRead(items);
+    };
+    markVisible();
+    document.addEventListener("visibilitychange", markVisible);
+    return () => document.removeEventListener("visibilitychange", markVisible);
+  }, [items, onRead, view]);
 
   return (
     <div className="panel reveal" style={{ animationDelay: "120ms" }}>
       <div className="panel-head">
         <div className="left">
-          <span className="p-ico" style={{ color: "var(--amber)", background: "rgba(251,191,36,0.12)", borderColor: "rgba(251,191,36,0.26)" }}>
+          <span className="p-ico" style={{ color: "var(--amber)", background: "color-mix(in srgb, var(--amber) 12%, transparent)", borderColor: "color-mix(in srgb, var(--amber) 26%, transparent)" }}>
             <Icon name="bell" size={17} />
           </span>
           <h2>Alerts</h2>
@@ -75,20 +90,14 @@ export default function AlertsPanel({ active, recent, targets, onChanged }: {
             <div key={a.id} className={`alert-item ${a.active ? "active" : ""}`}>
               <div className="msg">{a.message}</div>
               <div className="meta">
-                <span className="kind"><Icon name={kindIcon(a.kind)} size={12} />{a.kind}{a.active ? "" : " · resolved"}</span>
+                <span className="alert-labels">
+                  <span className="kind"><Icon name={kindIcon(a.kind)} size={12} />{a.kind}{a.active ? "" : " · resolved"}</span>
+                  {a.ts * 1000 <= now && now < a.ts * 1000 + NEW_ALERT_MS &&
+                    <span className="kind alert-new" title="Raised in the past hour">New</span>}
+                </span>
                 <span className="time">{fmt(a.ts)}</span>
               </div>
               {!!a.notification_muted && <span className="hint">Muted during maintenance</span>}
-              {a.acknowledged_at ? <p className="hint">Acknowledged by {a.acknowledged_by} · {fmt(a.acknowledged_at)}</p>
-                : !!a.active && (ack === a.id ? (
-                  <form className="noc-controls" onSubmit={(event) => confirm(event, a.id)}>
-                    <label className="field">Operator name<input className="input" required maxLength={100}
-                      value={operator} onChange={(event) => setOperator(event.target.value)} /></label>
-                    <button className="btn small primary" disabled={busy || !operator.trim()}>Confirm acknowledgement</button>
-                    <button type="button" className="btn small ghost" disabled={busy} onClick={() => setAck(null)}>Cancel</button>
-                    {error && <p role="alert">{error}</p>}
-                  </form>
-                ) : <button className="btn small ghost" onClick={() => { setAck(a.id); setError(""); }}>Acknowledge</button>)}
             </div>
           ))}
         </div>
