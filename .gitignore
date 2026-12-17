@@ -22,3 +22,5 @@ out/
 Thumbs.db
 .idea/
 .vscode/
+# Dedicated TCI browser profiles and local sign-in state
+tci-chrome/

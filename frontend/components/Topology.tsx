@@ -6,11 +6,12 @@ import DeviceInventoryPanel from "@/components/DeviceInventoryPanel";
 import TopologyBaselines from "@/components/TopologyBaselines";
 import SwitchPortInventory from "@/components/SwitchPortInventory";
 import HandoverReport from "@/components/HandoverReport";
+import ServiceImpact, { ReplayServiceImpact } from "@/components/ServiceImpact";
 import { ReplayEvents, ReplayTimeline, replayBindings, replayFrame, useTopologyReplay } from "@/components/TopologyReplay";
 import type { Notify } from "@/components/Toast";
 import {
-  autoTopology, clearTopology, fetchTopology, saveTopology,
-  type ReplayEvent, type Target, type TopoGraph, type TopoLink, type TopoLinkKind, type TopoNode, type TopoNodeType,
+  autoTopology, clearTopology, fetchServices, fetchTopology, saveTopology,
+  type MonitoredService, type ReplayEvent, type Target, type TopoGraph, type TopoLink, type TopoLinkKind, type TopoNode, type TopoNodeType, type TopoStatus,
 } from "@/lib/api";
 import {
   DEFAULT_CONTROLS, LINK_COLOR, LINK_KINDS, LINK_LABEL, NODE_ICON, NODE_LABEL, NODE_TYPES,
@@ -102,6 +103,10 @@ export default function Topology({
   const [confirmClear, setConfirmClear] = useState(false);
   const [includeDiscovered, setIncludeDiscovered] = useState(false);
   const [replaying, setReplaying] = useState(false);
+  const [services, setServices] = useState<MonitoredService[]>([]);
+  const [serviceError, setServiceError] = useState(false);
+  const [serviceReload, setServiceReload] = useState(0);
+  const [selectedService, setSelectedService] = useState<number | null>(null);
   const playback = useTopologyReplay(open && replaying);
 
   const wrapRef = useRef<HTMLDivElement>(null);
@@ -119,6 +124,18 @@ export default function Topology({
     const r = el.getBoundingClientRect();
     setView(fitView(g.nodes, r.width, r.height));
   }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const request = new AbortController();
+    setServiceError(false);
+    fetchServices(request.signal).then(result => {
+      if (!request.signal.aborted) setServices(result);
+    }).catch(() => {
+      if (!request.signal.aborted) setServiceError(true);
+    });
+    return () => request.abort();
+  }, [open, serviceReload]);
 
   const removeSelected = useCallback(() => {
     setSel((cur) => {
@@ -223,8 +240,31 @@ export default function Topology({
   }, [open, loaded, zoomAt]);
 
   const frame = useMemo(() => replayFrame(playback.data, playback.at), [playback.data, playback.at]);
-  const bindings = useMemo(() => replayBindings(graph.nodes, playback.data?.targets ?? []), [graph.nodes, playback.data]);
+  const boundTargets = replaying ? playback.data?.targets ?? targets : targets;
+  const bindings = useMemo(() => replayBindings(graph.nodes, boundTargets), [graph.nodes, boundTargets]);
   const mappedTargets = useMemo(() => new Set(bindings.values()), [bindings]);
+  const serviceStates = useMemo(() => {
+    const states = new Map<string, TopoStatus>();
+    if (replaying) {
+      for (const [name, reading] of frame) states.set(name, reading.status);
+    } else {
+      for (const target of targets) {
+        states.set(target.name, target.paused ? "paused" : !target.latest ? "unknown" : target.latest.up ? "up" : "down");
+      }
+    }
+    return states;
+  }, [replaying, frame, targets]);
+  const selectedDependencies = useMemo(() => new Set(
+    services.find(service => service.id === selectedService && !service.archived)?.targets ?? [],
+  ), [services, selectedService]);
+
+  function selectService(id: number) {
+    const service = services.find(item => item.id === id);
+    setSelectedService(selectedService === id ? null : id);
+    if (!service || selectedService === id) return;
+    const nodes = graph.nodes.filter(node => service.targets.includes(bindings.get(node.id) ?? ""));
+    if (nodes.length) fit({ nodes, links: [] });
+  }
   const nodes = useMemo(() => replaying ? graph.nodes.map(node => ({
     ...node, status: frame.get(bindings.get(node.id) ?? "")?.status ?? ("unknown" as const), latency_ms: null,
   })) : graph.nodes, [graph.nodes, replaying, frame, bindings]);
@@ -555,10 +595,13 @@ export default function Topology({
                 const downPorts = replaying ? frame.get(bindings.get(n.id) ?? "")?.ports.filter(port => port.status === "down") : undefined;
                 const isSel = sel?.kind === "node" && sel.id === n.id;
                 const isFrom = linkFrom === n.id;
+                const inService = selectedDependencies.has(bindings.get(n.id) ?? "");
                 const labelY = 30 * s + 15;
                 return (
-                  <g key={n.id} className={`topo-node ${isSel ? "sel" : ""} ${isFrom ? "from" : ""} st-${n.status || "unknown"}`} transform={`translate(${n.x} ${n.y})`} onPointerDown={(e) => onNodeDown(e, n)}>
+                  <g key={n.id} className={`topo-node ${isSel ? "sel" : ""} ${isFrom ? "from" : ""} ${inService ? "service-dependency" : ""} st-${n.status || "unknown"}`} transform={`translate(${n.x} ${n.y})`} onPointerDown={(e) => onNodeDown(e, n)}>
                     <g transform={`scale(${s})`}>
+                      {inService && <rect x={-38} y={-38} width={76} height={76} rx={22} fill="none"
+                        stroke="var(--cyan)" strokeWidth={3} strokeDasharray="5 4" />}
                       {controls.glow > 0 && <circle r={38} fill={col} opacity={0.5 * controls.glow} filter="url(#topo-soft)" />}
                       {(isSel || isFrom) && <rect className="topo-ring" x={-33} y={-33} width={66} height={66} rx={19} fill="none" stroke={isFrom ? TYPE_COLOR[n.type] : col} strokeWidth={2} />}
                       <rect x={-28} y={-28} width={56} height={56} rx={16} fill="url(#topo-card)" stroke={col} strokeWidth={2} />
@@ -638,8 +681,11 @@ export default function Topology({
         </div>
 
         {replaying ? <ReplayEvents data={playback.data} at={playback.at} mappedTargets={mappedTargets} onJump={jumpToEvent}
+          impact={playback.data && <ReplayServiceImpact services={services} states={serviceStates} selected={selectedService} onSelect={selectService} />}
           selected={selNode ? { label: selNode.label, reading: frame.get(bindings.get(selNode.id) ?? "") } : null} /> :
         <aside className="topo-side">
+          <ServiceImpact services={services} states={serviceStates} targets={targets} selected={selectedService}
+            onSelect={selectService} onChange={setServices} error={serviceError} onRetry={() => setServiceReload(value => value + 1)} />
           <section className="ts-sec">
             <div className="ts-head"><Icon name="layers" size={15} />Layout</div>
             <div className="ts-layouts">

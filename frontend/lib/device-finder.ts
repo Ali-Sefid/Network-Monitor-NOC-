@@ -1,5 +1,5 @@
 import { containsAddress, parseIpv4Address } from "./cidr";
-import type { CDPNeighbor, DiscoveredHost, LLDPNeighbor, TopoGraph } from "./api";
+import type { CDPNeighbor, CensusSnapshot, DiscoveredHost, LLDPNeighbor, TopoGraph } from "./api";
 
 export const deviceRoles = {
   router: "Router",
@@ -12,7 +12,7 @@ export const deviceRoles = {
   host: "Host",
 } as const;
 export type DeviceRole = keyof typeof deviceRoles;
-type Source = "CDP" | "LLDP" | "Topology" | "Sweep" | "Hostname hint";
+type Source = "CDP" | "LLDP" | "Topology" | "Sweep" | "Hostname hint" | "DHCP";
 type Evidence = { source: Source; detail: string; seenAt?: number };
 type Finding = { role: DeviceRole; source: Source };
 export type FoundDevice = { ip: string; name: string; roles: Finding[]; evidence: Evidence[] };
@@ -33,10 +33,10 @@ const hostnameHints: Array<[DeviceRole, RegExp]> = [
   ["ap", /(?:^|[-_])(?:ap|wap|access-point)\d*(?:$|[-_])/i],
   ["server", /(?:^|[-_])(?:server|srv|nas|esxi)\d*(?:$|[-_])/i],
 ];
-const sourcePriority: Record<Source, number> = { CDP: 0, LLDP: 0, Topology: 1, "Hostname hint": 2, Sweep: 3 };
+const sourcePriority: Record<Source, number> = { CDP: 0, LLDP: 0, Topology: 1, "Hostname hint": 2, Sweep: 3, DHCP: 3 };
 
 export function findDevices(
-  range: string, hosts: DiscoveredHost[], cdp: CDPNeighbor[], lldp: LLDPNeighbor[], graph: TopoGraph,
+  range: string, hosts: DiscoveredHost[], cdp: CDPNeighbor[], lldp: LLDPNeighbor[], graph: TopoGraph, census: CensusSnapshot | null,
 ): FoundDevice[] {
   const devices = new Map<string, FoundDevice>();
 
@@ -64,14 +64,21 @@ export function findDevices(
     record(row.neighbor_ip?.trim() || null, row.neighbor_device, { source, detail, seenAt: row.seen_at }, roles);
   }
 
-  for (const row of lldp) addNeighbor("LLDP", row, row.sys_desc);
-  for (const row of cdp) addNeighbor("CDP", row, row.platform);
+  for (const row of lldp) if (!row.is_mock) addNeighbor("LLDP", row, row.sys_desc);
+  for (const row of cdp) if (!row.is_mock) addNeighbor("CDP", row, row.platform);
   for (const node of graph.nodes) {
     const role = savedRoles[node.type];
     if (node.address) record(node.address.trim(), node.label, { source: "Topology", detail: node.label }, role ? [role] : []);
   }
   for (const host of hosts) {
     record(host.ip, host.hostname, { source: "Sweep", detail: host.hostname ?? "", seenAt: host.last_seen });
+  }
+  for (const lease of census?.leases ?? []) {
+    if (lease.change === "ambiguous") continue;
+    record(lease.ip, lease.hostname, {
+      source: "DHCP", detail: [lease.mac, lease.hostname, lease.owner].filter(Boolean).join(" · "),
+      seenAt: census?.imported_at ?? undefined,
+    });
   }
   for (const device of devices.values()) {
     // A station/host advertisement does not establish whether the machine is a server.

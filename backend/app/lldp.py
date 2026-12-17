@@ -397,7 +397,7 @@ async def _run(hosts: list[str], community: str | None, port: int | None,
             # Each device lands as it finishes, so a cancel keeps what was read.
             # Written inline (a few rows, WAL) so the counters cannot drift from
             # the stored rows when a cancel arrives mid-write.
-            db.replace_lldp_neighbors(ip, rows)
+            db.replace_lldp_neighbors(ip, rows, mock=mock)
             _state["found"] += len(rows)
             _state["scanned"] += 1
 

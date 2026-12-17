@@ -340,6 +340,14 @@
 :root:not([data-theme="aurora"]) .corbel-workspace :is(.dis-deep-warn,.hv-confirm,.hv-pin,.sx-trunc) { color: var(--warning-foreground); background: var(--warning-surface); }
 :root:not([data-theme="aurora"]) .corbel-workspace :is(.form-problem,.error-banner,.hv-err,.ilo-health-critical,.sx-error,.sx-error span) { color: var(--destructive); background: color-mix(in srgb, var(--destructive) 10%, var(--card)); }
 :root:not([data-theme="aurora"]) .corbel-workspace :is(.hv-facts-head,.ilo-facts-head,.hv-badge,.hv-detected.esxi,.hv-host-name svg) { color: var(--muted); }
+:root:not([data-theme="aurora"]) .corbel-workspace .internet-traffic-ring { background: conic-gradient(var(--theme-strong) var(--traffic-fill), var(--fleet-track) 0); }
+:root:not([data-theme="aurora"]) .corbel-workspace .internet-traffic-ring > div { background: var(--theme-panel); }
+:root:not([data-theme="aurora"]) .corbel-workspace .calendar-category[aria-pressed="true"] {
+  background: var(--theme-strong); color: var(--theme-on-strong);
+}
+:root:not([data-theme="aurora"]) .corbel-workspace .calendar-category[aria-pressed="true"] .hint {
+  color: var(--theme-on-strong-muted);
+}
 :root:not([data-theme="aurora"]) .corbel-workspace .workspace-topology { background: #eeeee9; }
 :root:not([data-theme="aurora"]) .corbel-workspace :is(.topo-seg,.topo-top,.topo-side,.topo-hint) { background: var(--theme-panel); color: var(--ink); }
 :root:not([data-theme="aurora"]) .corbel-workspace :is(.topo-label,.topo-addr,.topo-link-label) { stroke: #f2f2ef; }

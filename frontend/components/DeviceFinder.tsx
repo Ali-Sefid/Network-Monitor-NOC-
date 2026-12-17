@@ -2,25 +2,26 @@
 
 import { useMemo, useState } from "react";
 import Icon from "@/components/Icon";
-import type { CDPNeighbor, DiscoveredHost, LLDPNeighbor, TopoGraph } from "@/lib/api";
+import type { CDPNeighbor, CensusSnapshot, DiscoveredHost, LLDPNeighbor, TopoGraph } from "@/lib/api";
 import { parseCidr } from "@/lib/cidr";
 import { deviceRoles, findDevices, type DeviceRole } from "@/lib/device-finder";
 
 const PAGE_SIZE = 30;
 type RoleFilter = "all" | "unclassified" | DeviceRole;
 
-export default function DeviceFinder({ range, hosts, cdp, lldp, graph }: {
+export default function DeviceFinder({ range, hosts, cdp, lldp, graph, census }: {
   range: string;
   hosts: DiscoveredHost[];
   cdp: CDPNeighbor[];
   lldp: LLDPNeighbor[];
   graph: TopoGraph;
+  census: CensusSnapshot | null;
 }) {
   const [filter, setFilter] = useState<RoleFilter>("all");
   const [limit, setLimit] = useState(PAGE_SIZE);
   const network = parseCidr(range);
-  const devices = useMemo(() => parseCidr(range) ? findDevices(range, hosts, cdp, lldp, graph) : [],
-    [range, hosts, cdp, lldp, graph]);
+  const devices = useMemo(() => parseCidr(range) ? findDevices(range, hosts, cdp, lldp, graph, census) : [],
+    [range, hosts, cdp, lldp, graph, census]);
   const filtered = devices.filter(device => filter === "all" ||
     (filter === "unclassified" ? device.roles.length === 0 : device.roles.some(item => item.role === filter)));
 
@@ -29,7 +30,7 @@ export default function DeviceFinder({ range, hosts, cdp, lldp, graph }: {
       <span className="dis-deep-ico"><Icon name="network" size={18} /></span>
       <div className="dis-deep-title">
         <h3 id="device-finder-title">Device finder</h3>
-        <p>Find infrastructure in the range above using sweeps, saved neighbor reports, and topology.</p>
+        <p>Find infrastructure in the range above using sweeps, neighbor reports, topology, and DHCP leases.</p>
       </div>
     </div>
     {!network ? <p className="hint-text">Enter a valid IPv4 address, CIDR, or range to view devices.</p> :

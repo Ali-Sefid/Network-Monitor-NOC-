@@ -10,6 +10,8 @@ import math
 import socket
 import threading
 import time
+from datetime import date
+from uuid import UUID, uuid4
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
@@ -18,18 +20,23 @@ from .location import source_address as _source_address, target_source, failure_
 
 from . import database as db
 from . import bandwidth
+from . import cable_history
 from . import cdp
 from . import discovery
+from . import discovery_coverage
 from . import ilo
 from . import incident_replay
 from . import lldp
 from . import nmap_scan
+from . import network_census
 from . import notifications
 from . import monitor_rules
 from . import ports
 from . import ranges
 from . import runtime
+from . import service_impact
 from . import snmp
+from . import tci_browser, tci_refresh
 from . import topology
 from . import vmware
 from .config import settings
@@ -429,6 +436,146 @@ def end_maintenance(window_id: int):
     db.end_maintenance(window_id)
 
 
+def _require_local_calendar_browser(request: Request):
+    # This optional feature opens a window on the machine running the collector.
+    origins = {"http://localhost:3000", "http://127.0.0.1:3000"}
+    if (not request.client or request.client.host not in {"127.0.0.1", "::1"}
+            or request.url.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or request.headers.get("origin") not in origins):
+        raise HTTPException(403, "Use the local Aurora dashboard to connect to the TCI portal.")
+
+
+class TCIOpen(BaseModel):
+    entry_id: UUID | None = None
+
+
+@router.post("/calendar/tci/session")
+async def open_tci_session(request: Request, payload: TCIOpen):
+    _require_local_calendar_browser(request)
+    entry_id = str(payload.entry_id) if payload.entry_id else None
+    if entry_id and not tci_refresh.enabled(tci_refresh.get_entry(entry_id)):
+        raise HTTPException(409, "Save the TCI entry with daily refresh enabled first.")
+    try:
+        return {"session": await tci_browser.portal.open(entry_id)}
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except Exception:
+        raise HTTPException(502, "Could not open the TCI portal. Check that Google Chrome is installed and the portal is reachable.") from None
+
+
+class TCISession(BaseModel):
+    session: str = Field(min_length=30, max_length=80)
+
+
+@router.post("/calendar/tci/preview")
+async def preview_tci_session(request: Request, payload: TCISession):
+    _require_local_calendar_browser(request)
+    try:
+        preview, _ = await tci_browser.portal.preview(payload.session)
+        return preview
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except Exception:
+        raise HTTPException(502, "Could not read the TCI fields. Reopen the service details and try again.") from None
+
+
+@router.post("/calendar/tci/confirm", status_code=204)
+async def confirm_tci_session(request: Request, payload: TCISession):
+    _require_local_calendar_browser(request)
+    try:
+        preview, entry_id = await tci_browser.portal.confirmed_preview(payload.session)
+        if not entry_id or not tci_refresh.record(entry_id, "current", preview=preview):
+            raise HTTPException(409, "Daily refresh is no longer enabled for this entry.")
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ImportError:
+        raise HTTPException(503, "Install the updated optional TCI dependencies.") from None
+    await tci_browser.portal.close(payload.session)
+
+
+@router.post("/calendar/tci/close", status_code=204)
+async def close_tci_session(request: Request, payload: TCISession):
+    _require_local_calendar_browser(request)
+    await tci_browser.portal.close(payload.session)
+
+
+class CalendarEntry(BaseModel):
+    category: Literal["internet", "vpn", "internal"] = "internet"
+    name: str = Field(min_length=1, max_length=80)
+    provider: str = Field(default="", max_length=80)
+    starts_on: date | None = None
+    notes: str = Field(default="", max_length=1000)
+    expires_on: date
+    reset_on: date | None = None
+    remaining_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    low_gb: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    checked_on: date | None = None
+    archived: bool = False
+    auto_refresh: bool = False
+    pinned: bool = False
+    total_gb: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+
+
+@router.get("/calendar/entries")
+def calendar_entries():
+    with db.get_conn() as conn:
+        return [{"id": row["id"], "category": "internet", **json.loads(row["data"])}
+                for row in conn.execute("SELECT id,data FROM isp_subscriptions")]
+
+
+@router.post("/calendar/entries", status_code=201)
+@router.put("/calendar/entries/{subscription_id}")
+def save_calendar_entry(payload: CalendarEntry, subscription_id: UUID | None = None):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(422, "Enter a service name.")
+    if payload.remaining_gb is not None and payload.checked_on is None:
+        raise HTTPException(422, "Enter the date you checked the traffic balance.")
+    if payload.category == "internet" and payload.provider not in {"TCI", "Shatel", "Asiatech", "Pishgaman", "Irancell", "Other"}:
+        raise HTTPException(422, "Choose an internet provider.")
+    if payload.category != "internet" and any(v is not None for v in
+            (payload.reset_on, payload.remaining_gb, payload.low_gb, payload.checked_on)):
+        raise HTTPException(422, "Traffic balance fields apply to Internet subscriptions.")
+    if payload.auto_refresh and (payload.provider != "TCI" or payload.category != "internet"):
+        raise HTTPException(422, "Daily browser refresh is available for TCI Internet subscriptions.")
+    if payload.category != "internet" and payload.total_gb is not None:
+        raise HTTPException(422, "Plan allowance applies to Internet subscriptions.")
+    if payload.starts_on and payload.starts_on > payload.expires_on:
+        raise HTTPException(422, "The start date must be on or before the renewal date.")
+    key = str(subscription_id or uuid4())
+    data = {**payload.model_dump(mode="json"), "name": name}
+    with db.get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT data FROM isp_subscriptions WHERE id=?", (key,)).fetchone()
+        previous = json.loads(row[0]) if row else {}
+        if tci_refresh.enabled(data):
+            data["refresh_status"] = previous.get("refresh_status") or "sign_in"
+            data["last_refresh_attempt"] = previous.get("last_refresh_attempt")
+        encoded = json.dumps(data)
+        if subscription_id is None:
+            conn.execute("INSERT INTO isp_subscriptions(id,data) VALUES(?,?)", (key, encoded))
+        elif not conn.execute("UPDATE isp_subscriptions SET data=? WHERE id=?", (encoded, key)).rowcount:
+            raise HTTPException(404, "Subscription not found.")
+    return {"id": key, **data}
+
+
+class CalendarPin(BaseModel):
+    pinned: bool
+
+
+@router.patch("/calendar/entries/{subscription_id}/pin")
+def pin_calendar_entry(subscription_id: UUID, payload: CalendarPin):
+    key = str(subscription_id)
+    with db.get_conn() as conn:
+        row = conn.execute(
+            "UPDATE isp_subscriptions SET data=json_patch(data, ?) WHERE id=? RETURNING data",
+            (json.dumps({"pinned": payload.pinned}), key),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Subscription not found.")
+        return {"id": key, "category": "internet", **json.loads(row["data"])}
+
+
 class MonitoringProfile(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     failures: int = Field(ge=1, le=100)
@@ -660,6 +807,62 @@ async def start_discovery(payload: DiscoverPayload):
 @router.get("/discovery")
 def get_discovery():
     return discovery.status()
+
+
+class CensusImport(BaseModel):
+    range: str = Field(max_length=100)
+    csv: str = Field(max_length=network_census.MAX_CSV)
+
+
+class CensusOwner(BaseModel):
+    range: str = Field(max_length=100)
+    mac: str = Field(max_length=30)
+    owner: str = Field(max_length=120)
+
+
+@router.get("/discovery/census")
+def census_snapshot(range: str):
+    try:
+        return network_census.get(range)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/discovery/census")
+def import_census(payload: CensusImport):
+    try:
+        return network_census.import_csv(payload.range, payload.csv)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.put("/discovery/census/owner")
+def save_census_owner(payload: CensusOwner):
+    try:
+        return network_census.set_owner(payload.range, payload.mac, payload.owner.strip())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.get("/discovery/cable-moves")
+def cable_moves():
+    return cable_history.get()
+
+
+@router.get("/discovery/coverage")
+def get_discovery_coverage(range: str):
+    try:
+        return discovery_coverage.report(range)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/discovery/cable-moves")
+def capture_neighbor_locations():
+    try:
+        return cable_history.capture()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post("/discovery/cancel")
@@ -1111,6 +1314,40 @@ def get_topology():
 @router.get("/topology/replay")
 def get_incident_replay():
     return incident_replay.last_hour()
+
+
+class ServicePayload(BaseModel):
+    name: str = Field(max_length=100)
+    owner: str = Field(default="", max_length=120)
+    targets: list[str] = Field(min_length=1, max_length=1024)
+
+
+class ServiceArchive(BaseModel):
+    archived: bool
+
+
+@router.get("/topology/services")
+def topology_services():
+    return service_impact.get()
+
+
+@router.post("/topology/services")
+@router.put("/topology/services/{service_id}")
+def save_topology_service(payload: ServicePayload, service_id: int | None = None):
+    try:
+        return service_impact.save(service_id, payload.name, payload.owner, payload.targets)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@router.put("/topology/services/{service_id}/archived")
+def archive_topology_service(service_id: int, payload: ServiceArchive):
+    try:
+        return service_impact.set_archived(service_id, payload.archived)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 @router.put("/topology")

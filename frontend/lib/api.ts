@@ -523,6 +523,35 @@ export interface DiscoveredHost {
   deep_scanned_at?: number | null;
 }
 
+export interface CensusLease {
+  ip: string; mac: string; hostname: string; owner: string;
+  change: "baseline" | "new" | "moved" | "ambiguous" | "unchanged" | "returned";
+  previous_ip: string | null;
+}
+export interface CensusSnapshot { range: string; imported_at: number | null; leases: CensusLease[] }
+export const fetchCensus = (range: string, signal?: AbortSignal) =>
+  get<CensusSnapshot>(`/api/discovery/census?range=${encodeURIComponent(range)}`, signal);
+export const importCensus = (range: string, csv: string) =>
+  send<CensusSnapshot>("POST", "/api/discovery/census", { range, csv });
+export const saveCensusOwner = (range: string, mac: string, owner: string) =>
+  send<CensusSnapshot>("PUT", "/api/discovery/census/owner", { range, mac, owner });
+
+interface CableLocation { device: string; port: string; seen_at: number }
+export interface CableHistory {
+  captured_at: number | null;
+  neighbors: number;
+  moves: { name: string; before: CableLocation; after: CableLocation }[];
+}
+export const fetchCableHistory = (signal?: AbortSignal) => get<CableHistory>("/api/discovery/cable-moves", signal);
+export const captureCableHistory = () => send<CableHistory>("POST", "/api/discovery/cable-moves");
+
+export interface DiscoveryCoverageRow {
+  range: string; label: string; total: number; swept: number; last_sweep: number | null;
+  sweep_seen: number; dhcp_seen: number; neighbor_seen: number; observed: number;
+}
+export const fetchDiscoveryCoverage = (range: string, signal?: AbortSignal) =>
+  get<DiscoveryCoverageRow[]>(`/api/discovery/coverage?range=${encodeURIComponent(range)}`, signal);
+
 export type ScanStatus = "running" | "done" | "cancelled" | "partial" | "error";
 
 export interface ScanState {
@@ -573,6 +602,7 @@ export interface CDPNeighbor {
   version: string;
   capabilities: string[];
   seen_at: number;
+  is_mock?: number;
 }
 
 export interface CDPState {
@@ -600,6 +630,7 @@ export interface LLDPNeighbor {
   sys_desc: string;
   capabilities: string[];
   seen_at: number;
+  is_mock?: number;
 }
 
 export interface LLDPState {
@@ -962,6 +993,17 @@ export interface IncidentReplay { start: number; end: number; targets: ReplayTar
 export const fetchIncidentReplay = (signal: AbortSignal) =>
   get<IncidentReplay>("/api/topology/replay", signal);
 
+export interface MonitoredService {
+  id: number; name: string; owner: string; archived: number; targets: string[];
+}
+export type ServiceInput = Pick<MonitoredService, "name" | "owner" | "targets">;
+export const fetchServices = (signal?: AbortSignal) => get<MonitoredService[]>("/api/topology/services", signal);
+export const saveService = (id: number | null, service: ServiceInput) => id == null
+  ? send<MonitoredService[]>("POST", "/api/topology/services", service)
+  : send<MonitoredService[]>("PUT", `/api/topology/services/${id}`, service);
+export const archiveService = (id: number, archived: boolean) =>
+  send<MonitoredService[]>("PUT", `/api/topology/services/${id}/archived`, { archived });
+
 export interface TopologyBaseline { id: number; name: string; created_at: number }
 export interface TopologyChange {
   kind: "device" | "link";
@@ -1020,3 +1062,44 @@ export const assignProfile = (profile: string | null, targets: string[]) =>
   send<Profiles>("PUT", "/api/monitoring-profiles/assignment", {profile, targets});
 export const watchPort = (device: string, target: string, port: string, enabled: boolean, role?: PortRole, traffic_alerts?: boolean) =>
   send<void>("PUT", "/api/switch-ports/watch", {device, target, port, enabled, role, traffic_alerts});
+
+export const ISP_PROVIDERS = ["TCI", "Shatel", "Asiatech", "Pishgaman", "Irancell", "Other"] as const;
+export const CALENDAR_CATEGORIES = {
+  internet: "Internet subscription",
+  vpn: "VPN subscription",
+  internal: "Internal apps",
+} as const;
+export type CalendarCategory = keyof typeof CALENDAR_CATEGORIES;
+export interface CalendarEntry {
+  auto_refresh?: boolean;
+  refresh_status?: "current" | "sign_in" | "failed";
+  pinned?: boolean;
+  total_gb?: number | null;
+  category: CalendarCategory;
+  id: string;
+  name: string;
+  provider: string;
+  starts_on?: string | null;
+  notes?: string;
+  expires_on: string;
+  reset_on: string | null;
+  remaining_gb: number | null;
+  low_gb: number | null;
+  checked_on: string | null;
+  archived: boolean;
+}
+export const fetchCalendarEntries = () => get<CalendarEntry[]>("/api/calendar/entries");
+export const saveCalendarEntry = ({id, ...data}: CalendarEntry) => id
+  ? send<CalendarEntry>("PUT", `/api/calendar/entries/${encodeURIComponent(id)}`, data)
+  : send<CalendarEntry>("POST", "/api/calendar/entries", data);
+export const pinCalendarEntry = (id: string, pinned: boolean) =>
+  send<CalendarEntry>("PATCH", `/api/calendar/entries/${encodeURIComponent(id)}/pin`, {pinned});
+
+export const openTCISession = (entry_id?: string) =>
+  send<{ session: string }>("POST", "/api/calendar/tci/session", { entry_id });
+export const confirmTCISession = (session: string) =>
+  send<void>("POST", "/api/calendar/tci/confirm", { session });
+export const previewTCISession = (session: string) =>
+  send<{ remaining_gb: number; persian_end_date: string }>("POST", "/api/calendar/tci/preview", { session });
+export const closeTCISession = (session: string) =>
+  send<void>("POST", "/api/calendar/tci/close", { session });

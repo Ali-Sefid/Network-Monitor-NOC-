@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from . import tci_browser, tci_refresh
 from . import database as db
 from . import cdp
 from . import discovery
@@ -34,15 +35,18 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(vmware.enroll_saved_inventory)
     stop = asyncio.Event()
     task = asyncio.create_task(collection_loop(stop))
+    refresh_task = asyncio.create_task(tci_refresh.refresh_loop())
     try:
         yield
     finally:
         stop.set()
+        refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)
         # Every step gets its own guard: one failure here used to skip the rest, leaving a
         # sweep that never reached its finally block — an archive row stuck at 'running'
         # and a Discover panel no Cancel can unlock.
         for step in (lambda: task, discovery.shutdown, nmap_scan.shutdown, cdp.shutdown,
-                     lldp.shutdown, vmware.shutdown):
+                     lldp.shutdown, vmware.shutdown, tci_browser.portal.close):
             try:
                 await step()
             except Exception:

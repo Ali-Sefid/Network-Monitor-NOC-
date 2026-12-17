@@ -3,6 +3,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Icon from "@/components/Icon";
 import DeviceFinder from "@/components/DeviceFinder";
+import CableMoveHistory from "@/components/CableMoveHistory";
+import DiscoveryCoverage from "@/components/DiscoveryCoverage";
+import NetworkCensus from "@/components/NetworkCensus";
 import Hypervisor from "@/components/Hypervisor";
 import IloDiscovery from "@/components/IloDiscovery";
 import SavedRanges from "@/components/SavedRanges";
@@ -11,7 +14,7 @@ import type { Notify } from "@/components/Toast";
 import {
   cancelCDP, cancelDeepScan, cancelDiscovery, cancelLLDP, clearCDP, clearDiscovered, clearLLDP, createTarget,
   deleteDiscovered, fetchDiscovery, fetchTopology, importNeighbors, restoreCDP, restoreDiscovered, restoreLLDP,
-  startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type DeepScanState,
+  startCDP, startDeepScan, startDiscovery, startLLDP, type CDPNeighbor, type CDPState, type CensusSnapshot, type DeepScanState,
   type DiscoveredHost, type LLDPNeighbor, type LLDPState, type OpenPort, type ScanRecord, type ScanState, type TopoGraph,
 } from "@/lib/api";
 import { MAX_NEIGHBOR_DEVICES, addresses, cidrProblem, containsAddress, isPrivateCidr, parseCidr, parseIpv4Address } from "@/lib/cidr";
@@ -129,6 +132,7 @@ export default function Discovery({
     }
   }, [open, focusHypervisor]);
   const [cidr, setCidr] = useState("192.168.1.0/24");
+  const [census, setCensus] = useState<CensusSnapshot | null>(null);
   const [allowPublic, setAllowPublic] = useState(false);
   const [concurrency, setConcurrency] = useState(24);
   const [timeout, setTimeoutS] = useState(1);
@@ -272,6 +276,7 @@ export default function Discovery({
   useEffect(() => { setAllowPublic(false); setAuthorized(false); setError(null); setDeepScope("range"); }, [cidr]);
 
   const running = scan?.status === "running";
+  const censusRange = parseCidr(cidr)?.network;
   const deepRunning = deepScan?.status === "running";
   const cdpRunning = cdpScan?.status === "running";
   const lldpRunning = lldpScan?.status === "running";
@@ -636,7 +641,11 @@ export default function Discovery({
             </div>
           )}
 
-          <DeviceFinder range={cidr} hosts={hosts} cdp={cdpNeighbors} lldp={lldpNeighbors} graph={mapGraph} />
+          <DeviceFinder range={cidr} hosts={hosts} cdp={cdpNeighbors} lldp={lldpNeighbors} graph={mapGraph}
+            census={census?.range === censusRange ? census : null} />
+          {censusRange && <NetworkCensus key={censusRange} range={censusRange} onSnapshot={setCensus} />}
+          {censusRange && <DiscoveryCoverage range={censusRange} sweeping={running} onSelect={setCidr}
+            revision={`${historyKey}:${census?.imported_at}:${cdpScan?.finished_at}:${lldpScan?.finished_at}`} />}
 
           <SweepHistory refreshKey={historyKey} highlightId={newScanId} busy={busy || running}
             notify={notify} onRerun={rerun} onLoadSettings={loadSettings} />
@@ -1219,6 +1228,7 @@ export default function Discovery({
           <div ref={hypervisorRef} tabIndex={-1}>
             <Hypervisor notify={notify} onChanged={onChanged} />
           </div>
+          <CableMoveHistory querying={cdpRunning || lldpRunning} />
           <IloDiscovery notify={notify} onChanged={onChanged} />
         </div>
       </div>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import Icon from "@/components/Icon";
 import { fetchIncidentReplay, type IncidentReplay, type ReplayEvent, type ReplayTarget, type TopoNode } from "@/lib/api";
 
@@ -81,7 +81,7 @@ export function replayFrame(data: IncidentReplay | null, at: number): Map<string
   return frame;
 }
 
-export function replayBindings(nodes: TopoNode[], targets: ReplayTarget[]): Map<string, string> {
+export function replayBindings(nodes: TopoNode[], targets: Pick<ReplayTarget, "address" | "name">[]): Map<string, string> {
   const byAddress = new Map<string, string | null>();
   for (const target of targets) {
     const address = target.address.trim().toLowerCase();
@@ -139,12 +139,13 @@ function description(event: ReplayEvent) {
   return `${event.target} · ${state}`;
 }
 
-export function ReplayEvents({ data, at, mappedTargets, selected, onJump }: {
+export function ReplayEvents({ data, at, mappedTargets, selected, onJump, impact }: {
   data: IncidentReplay | null;
   at: number;
   mappedTargets: Set<string>;
   selected: { label: string; reading?: ReplayTarget } | null;
   onJump: (event: ReplayEvent) => void;
+  impact?: ReactNode;
 }) {
   const [filter, setFilter] = useState<EventFilter>("all");
   const [limit, setLimit] = useState(PAGE_SIZE);
@@ -154,6 +155,7 @@ export function ReplayEvents({ data, at, mappedTargets, selected, onJump }: {
   }), [data, filter]);
 
   return <aside className="topo-side replay-side" aria-label="Incident events">
+    {impact}
     {selected && <section className="ts-sec replay-device">
       <h3>{selected.label}</h3>
       <p className="hint">Device state · {selected.reading?.status ?? "unknown"}</p>

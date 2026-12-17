@@ -22,6 +22,8 @@ import TargetCard from "@/components/TargetCard";
 import TargetManager from "@/components/TargetManager";
 import ThemeSettings from "@/components/ThemeSettings";
 import Topology from "@/components/Topology";
+import InternetTrafficCards from "@/components/InternetTrafficCards";
+import RenewalCalendar from "@/components/RenewalCalendar";
 import UptimeReport from "@/components/UptimeReport";
 import WarRoom from "@/components/WarRoom";
 import Icon from "@/components/Icon";
@@ -340,6 +342,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
             onAlerts={() => showDashboardView("alerts", true)}
             counts={{total: targets.length, up: upCount, down: downCount, paused: pausedCount,
               awaiting, alerts: active.length, types: typeCount}} />
+          <InternetTrafficCards />
         </>}
       </div>
       <div role="tabpanel" id="dashboard-view-targets" aria-labelledby="dashboard-tab-targets"
@@ -491,6 +494,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
       {tool === "topology" && <Topology open onClose={home} notify={notify} targets={targets} />}
       {tool === "discover" && <Discovery open focusHypervisor={focusHypervisor} notify={notify} onChanged={refresh}
         onOpenTopology={() => router.push("/tools/topology")} />}
+      {tool === "calendar" && <RenewalCalendar />}
       {tool === "reports" && <UptimeReport open />}
       {tool === "network-tools" && <NetworkTools />}
       {tool === "profile" && <UserProfile />}
