@@ -21,6 +21,7 @@ import SnmpExplorer from "@/components/SnmpExplorer";
 import TargetCard from "@/components/TargetCard";
 import TargetManager from "@/components/TargetManager";
 import ThemeSettings from "@/components/ThemeSettings";
+import WorkspaceBackup from "@/components/WorkspaceBackup";
 import Topology from "@/components/Topology";
 import InternetTrafficCards from "@/components/InternetTrafficCards";
 import RenewalCalendar from "@/components/RenewalCalendar";
@@ -499,7 +500,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
       {tool === "network-tools" && <NetworkTools />}
       {tool === "profile" && <UserProfile />}
       {tool === "notifications" && <Notifications open notify={notify} browser={browser} />}
-      {tool === "settings" && <ThemeSettings />}
+      {tool === "settings" && <><ThemeSettings /><WorkspaceBackup /></>}
       {(tool === "manage" || tool === "settings") && <TargetManager key={tool} open
         section={tool === "settings" ? "settings" : "targets"} editTarget={editTarget}
         targets={targets} onChanged={refresh} onRetarget={retarget} notify={notify} />}

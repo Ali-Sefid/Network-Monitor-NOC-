@@ -56,6 +56,7 @@ A project that bridges **IT infrastructure** (networking, servers) with
 - **Bandwidth & latency graphs** — per-interface in/out throughput derived from SNMP counter deltas (with wrap/reboot handling), plus latency min/avg/max and selectable time windows. See [Bandwidth & latency](#bandwidth--latency-graphs).
 - **Live dashboard** — target cards, a 60-minute history chart, summary counters, and an alerts panel; polls every 5s.
 - **Manage everything in-app** — add/edit/delete targets and tune collection, alerting & SLA settings live from the dashboard's **Manage** panel, no restart. The database is the source of truth; a TOML file only seeds the first run, so the same build adapts to any company/lab.
+- **Workspace backup** — move targets, Discover history, and your topology to another computer through **Settings → Workspace backup**. See the [transfer steps](COMMANDS.md#9-back-up-or-restore-the-monitoring-database).
 - **Docker Compose** one-command deployment and **GitHub Actions** CI (tests + typecheck + build).
 
 ## Architecture

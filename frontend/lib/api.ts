@@ -1,5 +1,23 @@
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
+export interface WorkspaceBackupStatus {
+  folder: string;
+  backups: string[];
+  restored_workspace: boolean;
+  restart_required: boolean;
+  original_selected: boolean;
+}
+
+const WORKSPACE_BACKUPS = "/api/workspace-backups";
+export const fetchWorkspaceBackups = (signal?: AbortSignal) =>
+  get<WorkspaceBackupStatus>(WORKSPACE_BACKUPS, signal);
+export const createWorkspaceBackup = () =>
+  send<WorkspaceBackupStatus & { filename: string }>("POST", WORKSPACE_BACKUPS);
+export const stageWorkspaceRestore = (filename: string) =>
+  send<WorkspaceBackupStatus>("POST", `${WORKSPACE_BACKUPS}/restore`, { filename });
+export const selectOriginalWorkspace = () =>
+  send<WorkspaceBackupStatus>("POST", `${WORKSPACE_BACKUPS}/original`);
+
 export type TargetType = "ping" | "http" | "host" | "snmp" | "service" | "vmware" | "ilo";
 
 export interface SnmpInterface {

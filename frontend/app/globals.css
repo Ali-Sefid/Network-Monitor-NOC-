@@ -2316,3 +2316,12 @@ body:has(.calendar-dialog[open]) { overflow: hidden; }
   .workspace-topology.replaying { height: max(880px, 100dvh); }
   .replaying .replay-side { flex-basis: min(320px, 38vh); max-height: min(320px, 38vh); }
 }
+.workspace-backup {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.workspace-backup p { margin: 0; }
+.workspace-backup code { overflow-wrap: anywhere; }
+.workspace-backup .ts-btn-row { flex-wrap: wrap; }
+.workspace-backup select { min-width: 0; max-width: 100%; }

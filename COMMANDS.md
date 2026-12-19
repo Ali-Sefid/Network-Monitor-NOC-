@@ -247,7 +247,21 @@ and must never be deleted or committed. Backend restarts do not touch it.
 
 ## 9. Back up or restore the monitoring database
 
-Run these commands from `backend/`. On Windows, use `.venv/Scripts/python.exe`
+For a transfer between computers, open **Settings → Workspace backup** and click
+**Save workspace backup**. Open the same panel on the destination computer to
+find its backup folder. Copy the saved `.db` file there, click **Refresh files**,
+then select it and click **Prepare restore → Confirm restore**. Restart the backend
+and refresh the dashboard. The restored workspace is a separate database. Use
+**Use original workspace** and restart to switch back.
+
+The file includes targets, monitoring history, Discover records and saved ranges,
+topology devices and links, baselines, and database settings. It also contains
+saved credentials. Transfer it privately and use a trusted backup. Browser-only
+preferences (including topology display styling), the TCI Chrome profile, and
+`.env` settings stay on their original computer. Save any pending topology edits
+before creating a snapshot.
+
+For a command-line backup, run these commands from `backend/`. On Windows, use `.venv/Scripts/python.exe`
 in place of `.venv/bin/python`.
 
 ```bash

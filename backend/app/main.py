@@ -5,7 +5,9 @@ and stops it cleanly on shutdown.
 """
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,6 +20,7 @@ from . import lldp
 from . import nmap_scan
 from . import notifications
 from . import vmware
+from . import workspace_backup
 from .api import router
 from .config import settings
 from .scheduler import collection_loop
@@ -29,9 +32,30 @@ log = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    original = settings.db_path
+    workspaces = workspace_backup.WorkspaceBackups(Path(original))
+    app.state.workspace_backups = workspaces
+    settings.db_path = str(workspaces.active)
+    try:
+        async with _monitor_lifespan(restored=workspaces.active != workspaces.original):
+            yield
+    finally:
+        settings.db_path = original
+
+
+@asynccontextmanager
+async def _monitor_lifespan(*, restored: bool):
     db.init_db()
     # TOML is only a first-run seed; afterwards the DB (edited in-app) is the source of truth.
-    db.seed_targets_if_empty(load_targets())
+    if not restored:
+        db.seed_targets_if_empty(load_targets())
+    else:
+        # A copied sweep has its recorded results, but no worker to finish it.
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE scans SET status='cancelled', finished_at=?, error=? WHERE status='running'",
+                (time.time(), "Interrupted by workspace transfer."),
+            )
     await asyncio.to_thread(vmware.enroll_saved_inventory)
     stop = asyncio.Event()
     task = asyncio.create_task(collection_loop(stop))
@@ -66,3 +90,4 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.include_router(router)
+app.include_router(workspace_backup.router)
