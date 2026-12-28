@@ -30,7 +30,7 @@ export default function CableMoveHistory({ querying }: { querying: boolean }) {
 
   return <details className="dis-deep network-intelligence">
     <summary>Cable Move History</summary>
-    <p className="hint">Refresh CDP or LLDP on the relevant switches, then capture their port reports. Aurora keeps up to 100 moves seen between captures.</p>
+    <p className="hint">Compare saved CDP or LLDP port reports. Aurora keeps up to 100 moves seen between captures.</p>
     <div className="intel-controls">
       <button className="btn small" disabled={busy || querying} onClick={() => void capture()}>Capture neighbor locations</button>
       {history?.captured_at != null && <span className="hint">{history.neighbors} uniquely located · {date(history.captured_at)}</span>}

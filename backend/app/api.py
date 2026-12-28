@@ -27,6 +27,7 @@ from . import discovery_coverage
 from . import ilo
 from . import incident_replay
 from . import lldp
+from . import neighbor_discovery
 from . import nmap_scan
 from . import network_census
 from . import notifications
@@ -807,6 +808,27 @@ async def start_discovery(payload: DiscoverPayload):
 @router.get("/discovery")
 def get_discovery():
     return discovery.status()
+
+
+class NeighborDiscoveryPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    address: IPvAnyAddress
+    authorized: Literal[True]
+
+
+@router.get("/discovery/neighbors")
+def get_local_neighbors():
+    return neighbor_discovery.status()
+
+
+@router.post("/discovery/neighbors")
+def find_local_neighbors(payload: NeighborDiscoveryPayload):
+    try:
+        return neighbor_discovery.find_neighbors(payload.name, str(payload.address))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 class CensusImport(BaseModel):

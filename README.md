@@ -29,14 +29,6 @@ A project that bridges **IT infrastructure** (networking, servers) with
 |---|
 | ![Deep scan](docs/screenshots/06-deepscan.png) |
 
-| CDP neighbors — Cisco Layer-2 adjacency |
-|---|
-| ![CDP neighbors](docs/screenshots/07-cdp.png) |
-
-| LLDP neighbors — vendor-neutral Layer-2 adjacency |
-|---|
-| ![LLDP neighbors](docs/screenshots/08-lldp.png) |
-
 ---
 
 ## Features
@@ -50,8 +42,7 @@ A project that bridges **IT infrastructure** (networking, servers) with
 - **War-room mode** — a full-screen wall display that auto-rotates a spotlight across targets with live KPIs, an alert ticker, and pause/fullscreen controls.
 - **Subnet discovery** — ping-sweep a CIDR range to find live hosts, then promote them to monitored targets in one click. See [Subnet discovery](#subnet-discovery).
 - **Deep-scan discovery (nmap)** — opt-in port / service / OS enrichment layered on the ping sweep: safe defaults (top ports, connect scan, polite timing, no aggressive scripts), an authorization gate, and a mock mode when nmap isn't installed. See [Deep-scan discovery](#deep-scan-discovery-nmap).
-- **CDP neighbor discovery (Cisco)** — read a device's Cisco Discovery Protocol cache over read-only SNMP (CISCO-CDP-MIB) to see what each port is plugged into: local ↔ remote port, neighbor device/IP, platform, and decoded capabilities. Single-device, authorization-gated, with a mock topology. See [CDP neighbor discovery](#cdp-neighbor-discovery-cisco).
-- **LLDP neighbor discovery (IEEE 802.1AB)** — the vendor-neutral counterpart to CDP: read a device's LLDP remote table over read-only SNMP (LLDP-MIB) for local ↔ remote port, neighbor name/mgmt IP, chassis id, and decoded capabilities across any vendor. Single-device, authorization-gated, with a multi-vendor mock topology. See [LLDP neighbor discovery](#lldp-neighbor-discovery-ieee-8021ab).
+- **Neighbor discovery** — find Cisco, MikroTik, and other devices through CDP, MNDP, and LLDP. See [Neighbor discovery](#neighbor-discovery).
 - **Interactive topology map** — drag, connect, and style your network on a live SVG canvas with four auto-layouts, per-device inspectors, and SVG/PNG/JSON export. See [Topology map](#topology-map).
 - **Bandwidth & latency graphs** — per-interface in/out throughput derived from SNMP counter deltas (with wrap/reboot handling), plus latency min/avg/max and selectable time windows. See [Bandwidth & latency](#bandwidth--latency-graphs).
 - **Live dashboard** — target cards, a 60-minute history chart, summary counters, and an alerts panel; polls every 5s.
@@ -119,7 +110,7 @@ restarts the backend on its own, and `Ctrl+C` stops both. It refuses to start if
 
 ### Option B — Docker (one command, no local toolchains)
 
-Needs the Docker engine running (Docker Desktop started); `docker version` confirms it.
+For local use, start Docker Engine or Docker Desktop and run:
 
 ```bash
 docker compose up --build
@@ -127,6 +118,44 @@ docker compose up --build
 
 - Dashboard: http://localhost:3000
 - API docs (Swagger): http://localhost:8000/docs
+
+#### Ubuntu server, with LAN neighbor discovery
+
+Install Docker Engine and the current Docker Compose plugin, and enable Docker
+at boot. Run these commands from the Aurora project folder on Ubuntu:
+
+```bash
+sudo systemctl enable --now docker
+docker compose -f docker-compose.yml -f compose.ubuntu.yml up -d --build
+docker compose -f docker-compose.yml -f compose.ubuntu.yml ps
+```
+
+By default both web ports listen on the server's loopback address. Open the
+dashboard from your computer through an SSH tunnel:
+
+```bash
+ssh -N -L 3000:127.0.0.1:3000 -L 8000:127.0.0.1:8000 user@ubuntu-server
+```
+
+Then open http://localhost:3000. If you prefer direct access from a trusted LAN,
+set both variables in a root `.env` file before building, using your server's IP:
+
+```dotenv
+AURORA_BIND_IP=192.168.10.20
+AURORA_BROWSER_HOST=192.168.10.20
+```
+
+Then open `http://192.168.10.20:3000` using your own server IP. Aurora has no
+built-in login. Keep ports 3000 and 8000 on your management network. Allow
+UDP 5678 on the selected LAN interface if the Ubuntu firewall blocks MNDP.
+
+The Ubuntu override gives the collector access to the host's LAN interfaces for
+neighbor discovery. The backend image includes tcpdump for CDP and LLDP and nmap
+for Deep scan. The default container bridge cannot see these LAN announcements.
+Both services restart automatically unless stopped manually, and the
+`monitor-data` volume preserves the SQLite workspace when the containers are
+recreated. To stop the service without removing its data, use
+`docker compose -f docker-compose.yml -f compose.ubuntu.yml down`.
 
 ### Option C — Run locally, two terminals
 
@@ -430,88 +459,27 @@ scan modes, bounding a dual-use tool with safe defaults, and computing enrichmen
 
 ---
 
-## CDP neighbor discovery (Cisco)
+## Neighbor discovery
 
-Deep scan tells you what a host *is*; **CDP** tells you what it's *plugged into*. Cisco's
-**CDP (Cisco Discovery Protocol)** is a Layer-2 protocol: neighbors periodically multicast
-small advertisements (~every 60s) out of each interface, and each device keeps them in a
-**CDP cache**. Because it runs at Layer 2 (multicast MAC `01:00:0C:CC:CC:CC`, not IP), you
-can't "scan" for CDP across a subnet — instead you **read a device's cache over SNMP**.
+Open **Discover → Neighbor discovery**, choose a network interface on the Aurora
+server, confirm authorization, and click **Find neighbors**. Aurora sends one
+local IPv4 MNDP broadcast (UDP 5678), and passively listens for Cisco CDP and
+standard LLDP announcements for about a minute. Results show the reporting
+protocol, identity, MAC address and any advertised IP and device details.
+**Add to map** saves a device without guessing cable links. The most recent
+result is stored in the workspace database.
 
-Open **Discover → CDP neighbors**, enter the device's management IP and a read-only SNMP
-community, tick the authorization box, then **Query CDP**. The backend walks the
-**CISCO-CDP-MIB** `cdpCacheTable` and joins it to IF-MIB `ifDescr` so each row shows the
-*local port name*, not just an interface index:
-
-| Data | OID | MIB |
-|---|---|---|
-| CDP cache (indexed by local ifIndex + neighbor) | `1.3.6.1.4.1.9.9.23.1.2.1.1` | CISCO-CDP-MIB |
-| Local port name (join) | `1.3.6.1.2.1.2.2.1.2` | IF-MIB |
-
-Each neighbor row shows **local port ↔ remote port**, the neighbor's device id, management
-IP, platform (e.g. `Cisco C9300`), software version, and decoded **capabilities** (Router,
-Switch, Phone, Host…) from the CDP capabilities bitmask — a ready-made adjacency table for
-drawing or verifying your physical topology.
-
-**Read-only and safe by design:**
-
-- **GET / walk only** — never an SNMP SET; CDP itself is never written or spoofed.
-- **Single device** — the query targets one management IP; CIDR ranges are rejected, so it
-  can't accidentally sweep a whole network.
-- **Authorization gate** — the Query button stays disabled until you confirm you manage the device.
-- **Mock mode** — a deterministic five-neighbor topology (edge router, two access switches,
-  an IP phone, an AP) so the feature is demonstrable with no Cisco hardware.
-
-Under the hood, `backend/app/cdp.py` walks seven `cdpCacheTable` columns plus `ifDescr` with
-pysnmp 7, decodes the raw address octets (IPv4/IPv6) and the capabilities bitmask, and stores
-rows in a `cdp_neighbors` table keyed by (device, local port, neighbor, remote port).
-
-Concepts worth stealing: reading a Layer-2 protocol's cache over SNMP instead of packet
-capture, joining two MIB tables on an index, and decoding bitmask capabilities.
-
----
-
-## LLDP neighbor discovery (IEEE 802.1AB)
-
-CDP only works between Cisco gear. **LLDP (Link Layer Discovery Protocol)** is the
-**vendor-neutral IEEE 802.1AB** standard that does the same job across any mix of switches,
-routers, APs, phones, and servers — Arista, Juniper, Cisco, Ubiquiti, Linux `lldpd`, and so
-on. Like CDP it is Layer 2 (multicast MAC `01:80:C2:00:00:0E`, advertisements ~every 30s),
-so you can't sweep for it across a subnet; you **read a device's LLDP remote table over SNMP**.
-
-Open **Discover → LLDP neighbors**, enter the device's management IP and a read-only SNMP
-community, tick the authorization box, then **Query LLDP**. The backend walks the standard
-**LLDP-MIB** and joins three tables so each row is a full adjacency, not just raw indices:
-
-| Data | OID | MIB |
-|---|---|---|
-| Remote neighbors (indexed by timeMark · localPortNum · remIndex) | `1.0.8802.1.1.2.1.4.1.1` | LLDP-MIB `lldpRemTable` |
-| Local port name (join on localPortNum) | `1.0.8802.1.1.2.1.3.7.1.4` | LLDP-MIB `lldpLocPortTable` |
-| Neighbor management IP (join on timeMark · localPortNum) | `1.0.8802.1.1.2.1.4.2.1.2` | LLDP-MIB `lldpRemManAddrTable` |
-
-Each neighbor row shows **local port ↔ remote port**, the neighbor's system name, management
-IP, **chassis id** (decoded from its subtype — MAC, network address, or text), and decoded
-**capabilities** (Bridge, Router, WLAN AP, Telephone, Station…) from the LLDP capabilities
-bitmask. The management IP lives in a *separate* table keyed by the first two index components,
-so it's correlated back to each neighbor rather than read inline.
-
-**Read-only and safe by design** (same guardrails as CDP):
-
-- **GET / walk only** — never an SNMP SET; LLDP itself is never written or spoofed.
-- **Single device** — the query targets one management IP; CIDR ranges are rejected.
-- **Authorization gate** — the Query button stays disabled until you confirm you manage the device.
-- **Mock mode** — a deterministic six-neighbor, multi-vendor topology (Arista core, Juniper
-  distribution, Cisco edge router, Ubiquiti AP, Poly phone, Linux `lldpd` server) so the feature
-  is demonstrable with no hardware and shows LLDP's vendor-neutral reach.
-
-Under the hood, `backend/app/lldp.py` walks eight `lldpRemTable` columns plus the local-port
-and management-address tables with pysnmp 7, decodes chassis/port ids by subtype (MAC, IPv4/IPv6
-network address, or printable text) and the capabilities bitmask, and stores rows in an
-`lldp_neighbors` table keyed by (device, local port, neighbor, remote port).
-
-Concepts worth stealing: reading a standards-based Layer-2 protocol over SNMP, correlating a
-management-address table by a *partial* index match, and decoding subtype-tagged identifiers
-(the same field can be a MAC, an IP, or a hostname depending on a subtype byte).
+CDP and LLDP require tcpdump and permission to capture on the selected interface.
+Use the Ubuntu Docker configuration above for these protocols. On a native Mac
+or other host where the local account lacks capture permission, Aurora displays
+a warning and still tries MNDP. The selected interface must be able to see the
+announcements. Switches generally do not forward LLDP off the direct link, and
+none of these protocols discovers hosts across routers or every device on a subnet.
+Use the sweep and Deep scan for hosts that do not advertise a neighbor protocol.
+Existing SNMP neighbor records, topology links, and compatibility APIs are retained.
+[Cisco CDP](https://www.cisco.com/c/en/us/support/docs/network-management/discovery-protocol-cdp/118736-technote-cdp-00.html),
+[LLDP](https://wiki.wireshark.org/LinkLayerDiscoveryProtocol),
+[MikroTik MNDP](https://manual.mikrotik.com/docs/system-information-and-utilities/neighbor-discovery/).
 
 ---
 

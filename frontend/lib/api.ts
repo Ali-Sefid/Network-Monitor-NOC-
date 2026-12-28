@@ -1,5 +1,28 @@
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
 
+export interface NeighborInterface { name: string; address: string; subnet: string }
+export interface LocalNeighbor {
+  mac: string;
+  ip: string | null;
+  identity: string;
+  platform: string;
+  board: string;
+  version: string;
+  interface: string;
+  protocols?: ("CDP" | "LLDP" | "MNDP")[];
+}
+export interface LocalNeighborResult {
+  network: NeighborInterface;
+  checked_at: number;
+  neighbors: LocalNeighbor[];
+  limit_reached: boolean;
+  warnings?: string[];
+}
+export const fetchLocalNeighbors = (signal?: AbortSignal) =>
+  get<{ enabled: boolean; interfaces: NeighborInterface[]; listen_seconds: number; result: LocalNeighborResult | null }>("/api/discovery/neighbors", signal);
+export const findLocalNeighbors = ({ name, address }: NeighborInterface) =>
+  send<LocalNeighborResult>("POST", "/api/discovery/neighbors", { name, address, authorized: true });
+
 export interface WorkspaceBackupStatus {
   folder: string;
   backups: string[];

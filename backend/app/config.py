@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     # SNMP defaults (override per-target in targets.toml; keep community read-only)
     snmp_community: str = "public"
     snmp_port: int = 161
+    mndp_enabled: bool = True
     # --- Alert delivery channels ("alerting that reaches you") ---
     # Secrets live in env / .env (never in the repo). The in-app editor stores
     # config in the local DB and treats secret fields as write-only.

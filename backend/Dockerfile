@@ -2,8 +2,8 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# iputils-ping provides the `ping` binary used by the ICMP collector.
-RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping \
+# ICMP monitoring, deep scan enrichment, and passive CDP/LLDP listening.
+RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping nmap tcpdump \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

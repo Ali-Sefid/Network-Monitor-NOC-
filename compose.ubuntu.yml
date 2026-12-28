@@ -1,0 +1,11 @@
+# Use with docker-compose.yml on Linux to give discovery the server's LAN interfaces.
+services:
+  backend:
+    network_mode: host
+    cap_add:
+      - NET_RAW
+    ports: !reset []
+    command: ["uvicorn", "app.main:app", "--host", "${AURORA_BIND_IP:-127.0.0.1}", "--port", "8000"]
+    environment:
+      MONITOR_MNDP_ENABLED: "true"
+      AURORA_HEALTH_HOST: "${AURORA_BIND_IP:-127.0.0.1}"
