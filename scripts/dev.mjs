@@ -269,7 +269,7 @@ if (mode === 'frontend' || mode === 'both') {
 
 if (mode === 'both') {
   console.log(
-    `\n  dashboard http://localhost:${WEB_PORT}   api http://127.0.0.1:${API_PORT}/docs\n` +
+    `\n  dashboard http://localhost:${WEB_PORT}   health http://localhost:${WEB_PORT}/api/health\n` +
       '  Ctrl+C stops both; edits under backend/app restart the api on their own.\n' +
       '  Keep next dev and `npm run build` apart.\n',
   );

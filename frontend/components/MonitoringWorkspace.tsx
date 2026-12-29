@@ -6,7 +6,7 @@ import FleetOverview from "@/components/FleetOverview";
 import { download } from "@/lib/topology";
 import WorkspaceDock from "@/components/WorkspaceDock";
 import TargetDetailsSummary from "@/components/TargetDetailsSummary";
-import { toolPages, type ToolPage } from "@/lib/tool-pages";
+import { administratorPages, toolPages, type ToolPage } from "@/lib/tool-pages";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import AlertsPanel from "@/components/AlertsPanel";
 import ProbeLocations from "@/components/ProbeLocations";
@@ -30,6 +30,8 @@ import WarRoom from "@/components/WarRoom";
 import Icon from "@/components/Icon";
 import NetworkTools from "@/components/NetworkTools";
 import UserProfile from "@/components/UserProfile";
+import Users from "@/components/Users";
+import { AccountProfile, roleNames, useSession } from "@/components/AuthGate";
 import { Toasts, useToasts } from "@/components/Toast";
 import { useBrowserNotifications } from "@/lib/useBrowserNotifications";
 import { useUnreadAlerts } from "@/lib/useUnreadAlerts";
@@ -58,6 +60,9 @@ function dashboardViewFromUrl(): DashboardView {
 }
 
 export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
+  const { account } = useSession();
+  const administrator = account.role === "admin";
+  const restrictedPage = tool && administratorPages.has(tool) && !administrator;
   const router = useRouter();
   const home = useCallback(() => router.push("/"), [router]);
   const [targets, setTargets] = useState<Target[]>([]);
@@ -281,7 +286,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
       <a href="#workspace-main" className="workspace-skip">Skip to content</a>
       <header className="corbel-title-row" id="workspace-content" tabIndex={-1}>
         <h1>{tool ? toolPages[tool].label : "Dashboard"}</h1>
-        <WorkspaceDock tool={tool}
+        <WorkspaceDock tool={tool} administrator={administrator}
           onDashboardClick={!tool && dashboardView !== "overview" ? () => showDashboardView("overview") : undefined} />
         <span role="status" className={`live-pill ${connected ? "on" : loaded ? "off" : ""}`}>
           <span className={`dot ${connected ? "" : "err"}`} aria-hidden="true" />
@@ -297,6 +302,10 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
         </div>
       )}
 
+      {restrictedPage && <p className="panel" role="status">An administrator account is required for this page.</p>}
+      {!restrictedPage && !administrator && <p className="hint account-role">
+        Signed in as {account.username} · {roleNames[account.role]}
+      </p>}
       {!tool && <>
       <div className="corbel-overview-toolbar">
         <div className="fleet-segments" role="tablist" aria-label="Dashboard sections">
@@ -332,7 +341,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
         )}
         <div className="corbel-clock"><Icon name="clock" size={15} /><DashboardClock /></div>
         <div className="corbel-overview-actions">
-          <Link href="/tools/manage" className="btn ghost"><Icon name="plus" size={16} />Manage targets</Link>
+          {administrator && <Link href="/tools/manage" className="btn ghost"><Icon name="plus" size={16} />Manage targets</Link>}
           <button type="button" className="btn" disabled={!targets.length} onClick={exportTargets}><Icon name="download" size={16} />Export</button>
         </div>
       </div>
@@ -354,7 +363,7 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
           <div className="dashboard-section-heading">
             <h2 id="dashboard-targets" tabIndex={-1}>Monitored targets</h2>
             <span>{visibleTargets.length} of {targets.length}</span>
-            {hasHypervisorTargets && (
+            {hasHypervisorTargets && administrator && (
               <Link className="btn ghost small" href="/tools/discover?hypervisor=1">
                 <Icon name="server" size={15} />Manage VMs
               </Link>
@@ -412,9 +421,9 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
           <span className="p-ico"><Icon name="grid" size={21} /></span>
           <div>
             <h2 id="dashboard-targets" tabIndex={-1}>Start monitoring</h2>
-            <p>Add a device or service by address, or discover devices on your network.</p>
+            <p>{administrator ? "Add a device or service by address, or discover devices on your network." : "An administrator can add targets to this workspace."}</p>
             <div className="dashboard-onboarding-actions">
-              <Link className="btn" href="/tools/manage">Add a target</Link>
+              {administrator && <Link className="btn" href="/tools/manage">Add a target</Link>}
               <Link className="btn ghost" href="/tools/discover">Discover devices</Link>
             </div>
           </div>
@@ -444,14 +453,14 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
                       </button>
                     ))}
                   </div>
-                  <Link className="btn ghost small" href={`/tools/manage?target=${encodeURIComponent(selectedTarget.name)}`}>
+                  {administrator && <><Link className="btn ghost small" href={`/tools/manage?target=${encodeURIComponent(selectedTarget.name)}`}>
                     <Icon name="pencil" size={14} />Edit monitor
                   </Link>
                   <button type="button" className="btn ghost small" disabled={changingMonitoring !== null}
                     onClick={() => void toggleMonitoring(selectedTarget)}>
                     <Icon name={selectedTarget.paused ? "play" : "pause"} size={14} />
                     {changingMonitoring === selectedTarget.name ? "Saving…" : selectedTarget.paused ? "Resume monitoring" : "Pause monitoring"}
-                  </button>
+                  </button></>}
                 </div>
               </div>
               <TargetDetailsSummary key={`summary:${selectedTarget.name}`} target={selectedTarget} alerts={active} />
@@ -498,10 +507,11 @@ export default function MonitoringWorkspace({tool}: {tool?: ToolPage}) {
       {tool === "calendar" && <RenewalCalendar />}
       {tool === "reports" && <UptimeReport open />}
       {tool === "network-tools" && <NetworkTools />}
-      {tool === "profile" && <UserProfile />}
-      {tool === "notifications" && <Notifications open notify={notify} browser={browser} />}
-      {tool === "settings" && <><ThemeSettings /><WorkspaceBackup /></>}
-      {(tool === "manage" || tool === "settings") && <TargetManager key={tool} open
+      {tool === "profile" && <><AccountProfile /><UserProfile /></>}
+      {tool === "users" && administrator && <Users />}
+      {tool === "notifications" && administrator && <Notifications open notify={notify} browser={browser} />}
+      {tool === "settings" && administrator && <><ThemeSettings /><WorkspaceBackup /></>}
+      {administrator && (tool === "manage" || tool === "settings") && <TargetManager key={tool} open
         section={tool === "settings" ? "settings" : "targets"} editTarget={editTarget}
         targets={targets} onChanged={refresh} onRetarget={retarget} notify={notify} />}
       </div>

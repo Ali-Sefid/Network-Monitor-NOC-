@@ -6,13 +6,17 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping nmap tcpdump \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements-runtime.txt .
+RUN pip install --no-cache-dir -r requirements-runtime.txt
 
 COPY app ./app
-COPY targets.toml .
+# A distributable image always starts with an empty seed. Source deployments
+# can mount their own targets.toml, as the development Compose file does.
+RUN printf 'targets = []\n' > targets.toml && mkdir -p /app/data
 
-ENV MONITOR_DB_PATH=/app/data/monitor.db
+ENV MONITOR_DB_PATH=/app/data/monitor.db \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 EXPOSE 8000
 
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

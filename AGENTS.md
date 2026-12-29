@@ -21,8 +21,8 @@ A self-hosted network-operations dashboard:
 - **Frontend:** Next.js 15 (App Router) + React 19 + TypeScript, recharts graphs,
   no CSS framework (hand-written `globals.css`, dark "aurora" theme).
 
-Everything is local-first. There is no cloud dependency and no auth layer — the
-trust boundary is "the operator is on their own LAN and authorized to scan it".
+Everything is local-first. Aurora uses server-side accounts and sessions.
+Access to the dashboard does not replace the operator's authorization to scan a network.
 
 ## 2. Repository map
 
@@ -135,7 +135,8 @@ probe awaited so a straggler never mutates the next run.
 - `components/SnmpExplorer.tsx` — read-only OID GET/walk with typed values + copy.
 - `components/Topology.tsx`, `WarRoom.tsx`, `UptimeReport.tsx`, `AlertsPanel.tsx`,
   `Notifications.tsx`, `Toast.tsx`, `Icon.tsx`.
-- `lib/api.ts` — typed fetch client; `API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"`.
+- `lib/api.ts` — typed same-origin fetch client. `app/api/[...path]/route.ts` forwards
+  requests to the private backend at the server-side `AURORA_API_URL`.
 - `lib/cidr.ts` — **mirror of backend `discovery.py` validation** (CIDR + start–end
   ranges, `MAX_HOSTS`, private-block table, `containsAddress`). Keep the two in sync.
 
@@ -233,8 +234,7 @@ via the matching `.../restore` endpoint. Target delete uses a server-side tombst
   send behind that pin comparison). All vSphere calls run via `asyncio.to_thread`;
   a mock read opens no TLS session at all, which is why `mode="mock"` reports
   `pin: "0"*64` instead of a fingerprint.
-- **`next@15.1.6` carries CVE-2025-66478.** Known and deliberately accepted for now;
-  do not "fix" it by upgrading without asking the operator.
+- Next.js is pinned to `15.5.31`. Upgrade only when the operator requests it.
 - **No ESLint config** — `npm run lint` is a trap; skip it.
 - SQLite WAL produces `*.db-wal` / `*.db-shm`; all gitignored. `backend/data/` is
   gitignored — the DB never belongs in git.
@@ -291,8 +291,8 @@ the dashboard's largest 6h chart window),
 (webhook/Telegram/Slack/ntfy/SMTP) which belong in env/.env, never in git.
 
 `backend/targets.toml` seeds targets **only on first run** (empty DB). Afterwards the
-DB — edited via the in-app Manage panel — is the source of truth. Frontend backend
-URL: `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`).
+DB — edited via the in-app Manage panel — is the source of truth. The frontend
+proxies API requests to `AURORA_API_URL` (default `http://127.0.0.1:8000`).
 
 ## 12. Git & release workflow
 
@@ -307,7 +307,6 @@ URL: `NEXT_PUBLIC_API_URL` (default `http://localhost:8000`).
 
 ## 13. Open / deferred items
 
-- `next@15.1.6` CVE-2025-66478 accepted (see §9); upgrade only on request.
 - `collector.ping_host` passes `timeout * 1000` to `ping -W` on Darwin, but BSD/macOS
   `-W` units are documented inconsistently (seconds vs milliseconds). Harmless on the
   operator's Windows host and bounded by `subprocess.run(timeout + 2)`, so left alone

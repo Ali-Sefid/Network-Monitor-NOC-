@@ -63,11 +63,11 @@ explicitly so the server cannot quietly move.
 | URL | What |
 |---|---|
 | http://localhost:3000 | Dashboard (Next.js dev server) |
-| http://127.0.0.1:8000/docs | Swagger / OpenAPI |
+| http://localhost:3000/api/health | Health through the dashboard proxy |
 | http://127.0.0.1:8000/api/health | `{"status":"ok","interval_seconds":15}` |
 
-The API binds to loopback only. The dashboard calls it directly — there is no Next.js
-proxy, so `http://localhost:3000/api/...` returning 404 is expected, not a bug.
+The API binds to loopback only. The browser calls `http://localhost:3000/api/...`
+and Next.js forwards those requests to the backend.
 
 ---
 
@@ -80,7 +80,7 @@ proxy, so `http://localhost:3000/api/...` returning 404 is expected, not a bug.
 → backend  …\backend\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 → frontend node.exe next dev --port 3000
 
-  dashboard http://localhost:3000   api http://127.0.0.1:8000/docs
+  dashboard http://localhost:3000   health http://localhost:3000/api/health
   Ctrl+C stops both; edits under backend/app restart the api on their own.
   Keep next dev and `npm run build` apart.
 

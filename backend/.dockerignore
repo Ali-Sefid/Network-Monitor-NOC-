@@ -1,7 +1,8 @@
-.venv
-.pytest_cache
+*
+!Dockerfile
+!requirements-runtime.txt
+!app/
+!app/**
 **/__pycache__
-data
-.env
-.env.*
-tests
+**/.env*
+**/*.db*

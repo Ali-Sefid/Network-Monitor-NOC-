@@ -1,0 +1,63 @@
+name: aurora-noc
+
+x-runtime: &runtime
+  network_mode: host
+  pull_policy: never
+  restart: unless-stopped
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-health: &health
+  interval: 15s
+  timeout: 5s
+  retries: 4
+  start_period: 15s
+
+services:
+  backend:
+    <<: *runtime
+    image: aurora-noc/backend:${AURORA_VERSION:?Set AURORA_VERSION in .env}
+    command: ["uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000"]
+    cap_add:
+      - NET_RAW
+      - SETGID
+      - SETUID
+    environment:
+      MONITOR_CORS_ORIGINS: "${AURORA_WEB_ORIGIN:-http://localhost:3000},http://localhost:3000,http://127.0.0.1:3000"
+      MONITOR_AUTH_SECURE_COOKIES: "${AURORA_SECURE_COOKIES:-false}"
+      MONITOR_MNDP_ENABLED: "${AURORA_MNDP_ENABLED:-true}"
+    volumes:
+      - monitor-data:/app/data
+    stop_grace_period: 45s
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3).close()"]
+
+  frontend:
+    <<: *runtime
+    image: aurora-noc/frontend:${AURORA_VERSION:?Set AURORA_VERSION in .env}
+    environment:
+      HOSTNAME: "127.0.0.1"
+      PORT: "3000"
+      AURORA_API_URL: "http://127.0.0.1:8000"
+      AURORA_WEB_ORIGIN: "${AURORA_WEB_ORIGIN:-http://localhost:3000}"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      <<: *health
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health', { signal: AbortSignal.timeout(3000) }).then(response => { if (!response.ok) process.exitCode = 1 }).catch(() => { process.exitCode = 1 })"]
+
+volumes:
+  monitor-data:

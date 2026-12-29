@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { SyncTheme } from "@/components/ThemeSettings";
+import AuthGate from "@/components/AuthGate";
 import { THEME_KEY } from "@/lib/theme";
 import "./globals.css";
 import "./corbel.css";
@@ -23,7 +24,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       </head>
       <body>
         <SyncTheme />
-        {children}
+        <AuthGate>{children}</AuthGate>
       </body>
     </html>
   );

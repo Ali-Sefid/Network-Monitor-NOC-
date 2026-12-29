@@ -49,6 +49,7 @@ A project that bridges **IT infrastructure** (networking, servers) with
 - **Manage everything in-app** — add/edit/delete targets and tune collection, alerting & SLA settings live from the dashboard's **Manage** panel, no restart. The database is the source of truth; a TOML file only seeds the first run, so the same build adapts to any company/lab.
 - **Workspace backup** — move targets, Discover history, and your topology to another computer through **Settings → Workspace backup**. See the [transfer steps](COMMANDS.md#9-back-up-or-restore-the-monitoring-database).
 - **Docker Compose** one-command deployment and **GitHub Actions** CI (tests + typecheck + build).
+- **Local user management** — sign in with administrator, operator, or viewer accounts. The browser uses the dashboard URL for both the UI and API.
 
 ## Architecture
 
@@ -91,7 +92,7 @@ npm run dev
 ```
 
 - Dashboard: http://localhost:3000
-- API docs (Swagger): http://127.0.0.1:8000/docs
+- Health check: http://localhost:3000/api/health
 
 `scripts/dev.mjs` has no dependencies and starts both services in one terminal: uvicorn and
 `next dev`, each line of output prefixed `[api]` or `[web]`. Editing a file under `backend/app/`
@@ -110,14 +111,20 @@ restarts the backend on its own, and `Ctrl+C` stops both. It refuses to start if
 
 ### Option B — Docker (one command, no local toolchains)
 
+For an offline Ubuntu installation, use the versioned image package and follow
+the [Ubuntu deployment guide](deploy/ubuntu/README.md). A build machine with
+Docker can create it with `sh scripts/package-docker.sh VERSION linux/amd64`
+or `linux/arm64` to match the server.
+
 For local use, start Docker Engine or Docker Desktop and run:
 
 ```bash
-docker compose up --build
+docker compose up -d --build
+docker compose exec backend python -m app.auth setup-code
 ```
 
 - Dashboard: http://localhost:3000
-- API docs (Swagger): http://localhost:8000/docs
+- Health check: http://localhost:3000/api/health
 
 #### Ubuntu server, with LAN neighbor discovery
 
@@ -127,27 +134,30 @@ at boot. Run these commands from the Aurora project folder on Ubuntu:
 ```bash
 sudo systemctl enable --now docker
 docker compose -f docker-compose.yml -f compose.ubuntu.yml up -d --build
+docker compose -f docker-compose.yml -f compose.ubuntu.yml exec backend python -m app.auth setup-code
 docker compose -f docker-compose.yml -f compose.ubuntu.yml ps
 ```
 
-By default both web ports listen on the server's loopback address. Open the
-dashboard from your computer through an SSH tunnel:
+The dashboard defaults to loopback, and the backend stays private. Open the
+dashboard from your computer through a single SSH tunnel:
 
 ```bash
-ssh -N -L 3000:127.0.0.1:3000 -L 8000:127.0.0.1:8000 user@ubuntu-server
+ssh -N -L 3000:127.0.0.1:3000 user@ubuntu-server
 ```
 
-Then open http://localhost:3000. If you prefer direct access from a trusted LAN,
-set both variables in a root `.env` file before building, using your server's IP:
+Then open http://localhost:3000. For a permanent HTTPS URL, put a TLS reverse
+proxy in front of the dashboard, preserve the original `Host`, and set the
+following in the root `.env`:
 
 ```dotenv
-AURORA_BIND_IP=192.168.10.20
-AURORA_BROWSER_HOST=192.168.10.20
+AURORA_WEB_ORIGIN=https://noc.example.com
+AURORA_SECURE_COOKIES=true
 ```
 
-Then open `http://192.168.10.20:3000` using your own server IP. Aurora has no
-built-in login. Keep ports 3000 and 8000 on your management network. Allow
-UDP 5678 on the selected LAN interface if the Ubuntu firewall blocks MNDP.
+Point the proxy at `127.0.0.1:3000` and use your actual HTTPS hostname in
+`AURORA_WEB_ORIGIN`. Keep port 8000 private. Allow UDP 5678 on the selected LAN
+interface if the Ubuntu firewall blocks MNDP. To send remote bearer-token probe
+reports through the frontend, use the HTTPS origin with the Ubuntu override.
 
 The Ubuntu override gives the collector access to the host's LAN interfaces for
 neighbor discovery. The backend image includes tcpdump for CDP and LLDP and nmap
@@ -174,9 +184,35 @@ uvicorn app.main:app --reload --reload-dir app --port 8000
 ```bash
 cd frontend
 npm install
-cp .env.example .env.local     # optional; defaults to http://localhost:8000
+cp .env.example .env.local     # optional server-side proxy configuration
 npm run dev
 ```
+
+### First sign-in and user management
+
+For a native installation, get your one-time setup code from `backend/`:
+
+```bash
+.venv/bin/python -m app.auth setup-code
+```
+
+On Windows, use `.venv/Scripts/python.exe`. Enter the code in **Set up Aurora NOC**
+on the dashboard and choose a password for `admin`. Aurora signs you in and
+disables the setup form after creating the account. Open **Users** to create accounts, change roles,
+disable access, or reset another user's password. Use **Profile** to sign out
+or change your own password.
+
+| Role | Access |
+|---|---|
+| Administrator | Manage workspace settings, monitoring configuration, backups, and accounts. |
+| Operator | Read monitoring, run subnet, neighbor, and deep discovery, edit topology, and acknowledge alerts. |
+| Viewer | Read monitoring data. |
+
+Use `python -m app.auth reset-admin-password admin` in the same backend
+environment to recover an administrator password. Account changes and password
+resets revoke the affected sessions. Accounts and sessions are stored in a
+separate SQLite file beside the configured database. Workspace backup and restore
+leave account access independent of the selected workspace.
 
 Open http://localhost:3000. Within a few seconds you'll see live samples.
 
@@ -683,7 +719,8 @@ network-monitor/
 | `POST /api/topology/auto` | Auto-build from targets `{include_discovered}` |
 | `DELETE /api/topology` | Clear the map |
 
-Interactive docs at `/docs` (auto-generated by FastAPI).
+Browser API requests use `/api` on the dashboard origin. The frontend proxies
+them to the private backend using its server-side `AURORA_API_URL`.
 
 ## Tests
 

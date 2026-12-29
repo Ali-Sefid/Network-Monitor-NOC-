@@ -1,4 +1,43 @@
-export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+export const SESSION_EXPIRED = "aurora-session-expired";
+
+export type AccountRole = "admin" | "operator" | "viewer";
+export interface AuroraAccount {
+  id: number;
+  username: string;
+  role: AccountRole;
+  enabled: boolean;
+  created_at: number;
+}
+
+export async function fetchSession(signal?: AbortSignal): Promise<AuroraAccount | null> {
+  const response = await fetch("/api/auth/session", { cache: "no-store", signal });
+  if (response.status === 401) return null;
+  if (!response.ok) throw new Error("Could not reach Aurora’s sign-in service.");
+  return response.json();
+}
+
+export const signIn = (username: string, password: string) =>
+  send<AuroraAccount>("POST", "/api/auth/login", { username, password });
+export const fetchSetupStatus = (signal?: AbortSignal) =>
+  get<{ required: boolean }>("/api/auth/setup", signal);
+export const createFirstAdmin = (code: string, password: string) =>
+  send<AuroraAccount>("POST", "/api/auth/setup", { code, password });
+export const signOut = () => send<void>("POST", "/api/auth/logout");
+export const changeOwnPassword = (current_password: string, password: string) =>
+  send<void>("PUT", "/api/auth/password", { current_password, password });
+export const fetchAccounts = (signal?: AbortSignal) => get<AuroraAccount[]>("/api/auth/users", signal);
+export const createAccount = (username: string, password: string, role: AccountRole) =>
+  send<AuroraAccount>("POST", "/api/auth/users", { username, password, role });
+export const updateAccountAccess = (id: number, role: AccountRole, enabled: boolean) =>
+  send<AuroraAccount>("PUT", `/api/auth/users/${id}`, { role, enabled });
+export const resetAccountPassword = (id: number, password: string) =>
+  send<void>("PUT", `/api/auth/users/${id}/password`, { password });
+
+function reportExpired(response: Response, path: string) {
+  if (response.status === 401 && !path.startsWith("/api/auth/") && typeof window !== "undefined") {
+    window.dispatchEvent(new Event(SESSION_EXPIRED));
+  }
+}
 
 export interface NeighborInterface { name: string; address: string; subnet: string }
 export interface LocalNeighbor {
@@ -245,17 +284,19 @@ export interface Alert {
 }
 
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, { cache: "no-store", signal });
+  const res = await fetch(path, { cache: "no-store", signal });
+  reportExpired(res, path);
   if (!res.ok) throw new Error(`API ${path} -> ${res.status}`);
   return res.json() as Promise<T>;
 }
 
 async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
+  const res = await fetch(path, {
     method,
     headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  reportExpired(res, path);
   if (!res.ok) {
     let detail = `API ${path} -> ${res.status}`;
     try {

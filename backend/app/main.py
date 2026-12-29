@@ -9,9 +9,13 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from . import auth, auth_api
 from . import tci_browser, tci_refresh
 from . import database as db
 from . import cdp
@@ -33,6 +37,8 @@ log = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     original = settings.db_path
+    app.state.accounts = auth.Accounts(auth.account_path(original))
+    app.state.accounts.initialize()
     workspaces = workspace_backup.WorkspaceBackups(Path(original))
     app.state.workspace_backups = workspaces
     settings.db_path = str(workspaces.active)
@@ -82,12 +88,22 @@ async def _monitor_lifespan(*, restored: bool):
             log.exception("Notification queue drain failed")
 
 
-app = FastAPI(title="Network Monitor", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="Network Monitor", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.cors_origins.split(",")],
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.include_router(router)
-app.include_router(workspace_backup.router)
+app.include_router(router, dependencies=[Depends(auth_api.require_monitor_access)])
+app.include_router(workspace_backup.router, dependencies=[Depends(auth_api.require_admin)])
+app.include_router(auth_api.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def validate_request(request: Request, exc: RequestValidationError):
+    if request.url.path == "/api/auth/setup":
+        return JSONResponse({"detail": "Enter the setup code and a password of 12–256 characters."}, status_code=422)
+    if request.url.path.startswith("/api/auth/"):
+        return JSONResponse({"detail": "Check the username, password length, and account role."}, status_code=422)
+    return await request_validation_exception_handler(request, exc)

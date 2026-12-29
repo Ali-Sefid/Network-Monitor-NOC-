@@ -2315,3 +2315,18 @@ body:has(.calendar-dialog[open]) { overflow: hidden; }
 .workspace-backup code { overflow-wrap: anywhere; }
 .workspace-backup .ts-btn-row { flex-wrap: wrap; }
 .workspace-backup select { min-width: 0; max-width: 100%; }
+.account-entry {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  min-height: 100dvh;
+}
+.account-entry .account-panel { width: min(100%, 430px); }
+.account-panel { display: grid; gap: 12px; margin-bottom: 16px; }
+.account-panel p { margin: 0; overflow-wrap: anywhere; }
+.account-panel summary { cursor: pointer; }
+.account-form { display: grid; gap: 12px; margin-top: 8px; }
+.account-row { display: grid; gap: 10px; padding: 12px 0; border-top: 1px solid var(--stroke-2); }
+.account-access { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.account-panel :is(button, input, select) { max-width: 100%; }
+.account-role { margin: 0 0 12px; }

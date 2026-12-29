@@ -1,13 +1,12 @@
 services:
   backend:
     build: ./backend
-    ports:
-      - "${AURORA_BIND_IP:-127.0.0.1}:8000:8000"
     environment:
       MONITOR_INTERVAL_SECONDS: "10"
       MONITOR_LATENCY_THRESHOLD_MS: "500"
       MONITOR_DOWN_AFTER_SAMPLES: "3"
-      MONITOR_CORS_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,http://${AURORA_BROWSER_HOST:-localhost}:3000"
+      MONITOR_CORS_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,${AURORA_WEB_ORIGIN:-http://localhost:3000}"
+      MONITOR_AUTH_SECURE_COOKIES: "${AURORA_SECURE_COOKIES:-false}"
       MONITOR_MNDP_ENABLED: "false"
     volumes:
       - monitor-data:/app/data
@@ -22,13 +21,11 @@ services:
       start_period: 15s
 
   frontend:
-    build:
-      context: ./frontend
-      args:
-        # The browser talks to the backend via the published host port:
-        NEXT_PUBLIC_API_URL: "http://${AURORA_BROWSER_HOST:-localhost}:8000"
+    build: ./frontend
     environment:
       HOSTNAME: "0.0.0.0"
+      AURORA_API_URL: "http://backend:8000"
+      AURORA_WEB_ORIGIN: "${AURORA_WEB_ORIGIN:-http://localhost:3000}"
     ports:
       - "${AURORA_BIND_IP:-127.0.0.1}:3000:3000"
     depends_on:

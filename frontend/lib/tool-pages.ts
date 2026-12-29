@@ -11,6 +11,8 @@ export const toolPages = {
   manage: { label: "Manage targets", icon: "grid" },
   settings: { label: "Settings", icon: "sliders" },
   profile: { label: "Profile", icon: "user" },
+  users: { label: "Users", icon: "shield" },
 } satisfies Record<string, { label: string; icon: IconName }>;
 
 export type ToolPage = keyof typeof toolPages;
+export const administratorPages: ReadonlySet<ToolPage> = new Set(["users", "manage", "settings", "notifications"]);

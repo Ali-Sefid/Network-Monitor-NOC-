@@ -1,13 +1,16 @@
 import Link from "next/link";
 import Icon from "@/components/Icon";
-import { toolPages, type ToolPage } from "@/lib/tool-pages";
+import { administratorPages, toolPages, type ToolPage } from "@/lib/tool-pages";
 
-const tools = ["discover", "topology", "reports", "network-tools", "manage", "settings", "calendar", "notifications", "war-room", "profile"] as const satisfies readonly ToolPage[];
+const tools = ["discover", "topology", "reports", "network-tools", "manage", "settings", "calendar", "notifications", "war-room", "profile", "users"] as const satisfies readonly ToolPage[];
 
-export default function WorkspaceDock({ tool, onDashboardClick }: { tool?: ToolPage; onDashboardClick?: () => void }) {
+export default function WorkspaceDock({ tool, onDashboardClick, administrator }: {
+  tool?: ToolPage; onDashboardClick?: () => void; administrator: boolean;
+}) {
   const destinations = [
     { href: "/", label: "Dashboard", icon: "home" as const, current: !tool },
-    ...tools.map(key => ({ href: `/tools/${key}`, ...toolPages[key], current: tool === key })),
+    ...tools.filter(key => administrator || !administratorPages.has(key))
+      .map(key => ({ href: `/tools/${key}`, ...toolPages[key], current: tool === key })),
   ];
 
   return <nav className="workspace-dock" aria-label="Workspace navigation">
